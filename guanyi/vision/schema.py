@@ -201,7 +201,8 @@ def summarize_observation(value):
     else:
         cards = ["%s（%s%s）" % (show(c["name"]),
                  "诅咒，不能被打出，虚无；规则资料" if c.get("playable") is False
-                 else "费用" + show(c["cost"]), "，已升级" if c["upgraded"] is True else "")
+                 else "费用" + show(c["cost"]), "，已升级" if c["upgraded"] is True else
+                 "，未升级" if c["upgraded"] is False else "，升级状态未识别")
                  for c in value["hand"]]
         lines.append("手牌：" + ("、".join(cards) or "画面显示为空"))
     if value["enemies"] is None:

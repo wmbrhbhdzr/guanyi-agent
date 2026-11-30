@@ -116,6 +116,7 @@ class DecisionPoint:
     model_meta: Dict = field(default_factory=dict)
     result: Dict = field(default_factory=dict)
     created_at: str = field(default_factory=now_iso)
+    integration: Dict = field(default_factory=dict)
 
     def validate(self) -> bool:
         """字段级校验：把错误数据挡在落盘之前（讲义 2.2 的“格式错误”场景）。"""
@@ -137,6 +138,11 @@ class DecisionPoint:
             raise ValidationError("合法动作集必须是字符串列表", field="legal_actions", value=self.legal_actions)
         validate_action(self.suggestion_action, "suggestion_action")
         validate_action(self.player_action, "player_action")
+        if not isinstance(self.integration,dict):
+            raise ValidationError("集成来源必须是对象")
+        if self.integration:
+            if self.integration.get("contract_version")!="decision-integration-1" or not isinstance(self.integration.get("observation"),dict):
+                raise ValidationError("画面决策记录的来源版本不正确")
         return True
 
     def to_dict(self) -> Dict:
@@ -156,6 +162,7 @@ class DecisionPoint:
             "model_meta": self.model_meta,
             "result": self.result,
             "created_at": self.created_at,
+            "integration": self.integration,
         }
 
     @classmethod
@@ -176,6 +183,7 @@ class DecisionPoint:
             model_meta=data.get("model_meta") or {},
             result=data.get("result") or {},
             created_at=data.get("created_at", now_iso()),
+            integration=data.get("integration") or {},
         )
 
     # ---- 领域行为（纯逻辑，不碰 IO）----
@@ -183,12 +191,18 @@ class DecisionPoint:
         """建议动作与玩家实际操作是否一致（按 action_type + card_name 比较）。"""
         if not self.suggestion_action or not self.player_action:
             return False
+        if self.integration:
+            keys = ("action_type", "card_index", "target_index")
+            return all(self.suggestion_action.get(k) == self.player_action.get(k) for k in keys)
         key = lambda a: (a.get("action_type"), a.get("card_name"))  # noqa: E731
         return key(self.suggestion_action) == key(self.player_action)
 
     def is_flagged(self) -> bool:
         """是否被护栏标记（冲突或低置信）。"""
         return bool(self.guardrail) and self.guardrail.get("verdict") == "deny"
+
+    def is_comparable(self) -> bool:
+        return bool(self.suggestion_action and self.player_action)
 
 
 @dataclass

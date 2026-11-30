@@ -22,3 +22,15 @@ def action_key(action):
     kind = str(action.get("action_type", "") or "")
     card = str(action.get("card_name", "") or "")
     return "%s:%s" % (kind, card) if card else kind
+
+
+def action_display(action):
+    """Display identity and target without changing legacy action/whitelist keys."""
+    if not action: return "—"
+    if action.get("action_type") == "end_turn": return "结束回合"
+    label = action_key(action)
+    if type(action.get("card_index")) is int:
+        label = "第%d张【%s】" % (action["card_index"]+1, action.get("card_name") or "名称未知")
+    if type(action.get("target_index")) is int:
+        label += " → 敌人%d【%s】" % (action["target_index"]+1, action.get("target_name") or "名称未知")
+    return label

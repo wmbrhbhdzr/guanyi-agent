@@ -27,7 +27,7 @@ class VisionService:
 
     prepare_image = staticmethod(prepare_image)
 
-    def recognize(self, image_path, timeout_s=config.TIMEOUT_S, save=True, game="generic"):
+    def recognize(self, image_path, timeout_s=config.TIMEOUT_S, save=True, game="generic", cancel=None):
         started = time.monotonic()
         record = {"ok": False, "status": "failed", "observation": None, "summary": "",
                   "warnings": [], "error": None, "prompt_version": PROMPT_VERSION,
@@ -42,6 +42,8 @@ class VisionService:
         folder = None
 
         def finish():
+            if cancel is not None and cancel.is_set():
+                record.update(ok=False,status="stopped",observation=None,summary="本次识别已取消，未采用结果")
             record["elapsed_ms"] = round((time.monotonic() - started) * 1000, 1)
             if folder is not None:
                 target = folder / "result.json"
@@ -78,10 +80,11 @@ class VisionService:
 
         # One deadline covers network retries. Timed-out background requests cannot alter UI/storage.
         deadline = started + timeout_s
+        if cancel is not None and cancel.is_set():return finish()
         detection = None
         if game == "auto":
             try:
-                game, evidence, detection = detect_game(self.client, frame, deadline, wait_call)
+                game, evidence, detection = detect_game(self.client, frame, deadline, wait_call,cancel=cancel)
                 record["game_profile"] = game
                 record["profile_detection"] = {**evidence, "usage": detection.usage, "cost": detection.cost}
                 if not detection.ok:
@@ -98,6 +101,7 @@ class VisionService:
                 record["game_profile"] = game
                 record["profile_detection"] = {"reason": "标题检查未完成，使用通用模式；可手动指定游戏"}
         try:
+            if cancel is not None and cancel.is_set():return finish()
             references = load_references(game)
         except (OSError, ValueError, ImageInputError) as exc:
             record["error"] = {"code": "reference_error", "message": "本地敌人参考图无法读取，尚未请求模型。",
@@ -106,8 +110,9 @@ class VisionService:
         try:
             record["references"] = [{k: v for k, v in entry.items() if k != "frame"} for entry in references]
             messages = build_messages(frame, game=game, references=references)
+            if cancel is not None and cancel.is_set():return finish()
             llm = wait_call(lambda: self.client.chat(messages, temperature=config.TEMPERATURE,
-                            thinking=config.THINKING, max_tokens=config.MAX_TOKENS, timeout=timeout_s, deadline=deadline),
+                            thinking=config.THINKING, max_tokens=config.MAX_TOKENS, timeout=timeout_s, deadline=deadline,cancel=cancel),
                             deadline - time.monotonic())
         except TimeoutError:
             record["status"] = "timeout"
@@ -120,6 +125,9 @@ class VisionService:
 
         record.update(model=llm.model, usage=llm.usage, cost=llm.cost,
                       latency_ms=llm.latency_ms, attempts=llm.attempts, finish_reason=llm.finish_reason)
+        if llm.finish_reason=="content_filter":
+            record["error"]={"code":"model_refusal","message":"模型未处理这次输入，可更换画面或转手工录入。"}
+            return finish()
         if detection is not None:
             record["recognition_cost"] = dict(llm.cost)
             record["cost"] = {**llm.cost, "cost_total_yuan": round(

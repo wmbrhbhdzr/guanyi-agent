@@ -147,8 +147,12 @@ class LlmClient:
         timeout = overrides.get("timeout", self.timeout)
         deadline = overrides.get("deadline")  # Harness 的单调时钟截止时间，含退避与重试。
         attempts = 0
+        cancel = overrides.get("cancel")
         last_error: Dict = {}
         for attempt in range(self.retries + 1):
+            if cancel is not None and cancel.is_set():
+                last_error={"code":"cancelled","message":"调用已取消，不再发起后续网络尝试"}
+                break
             remaining = deadline - time.monotonic() if deadline is not None else timeout
             if remaining <= 0:
                 last_error = {"code": "timeout", "message": "模型调用等待预算已耗尽"}
@@ -188,7 +192,11 @@ class LlmClient:
                 if deadline is not None and time.monotonic() + delay >= deadline:
                     last_error = {"code": "timeout", "message": "剩余预算不足以退避重试"}
                     break
-                time.sleep(delay)                      # 退避后重试
+                if cancel is not None:
+                    if cancel.wait(delay):
+                        last_error={"code":"cancelled","message":"已取消退避，不再重试"}
+                        break
+                else: time.sleep(delay)                # 退避后重试
         return LlmResult(ok=False, error=last_error, attempts=attempts,
                          model=payload["model"])
 

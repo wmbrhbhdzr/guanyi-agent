@@ -1,0 +1,126 @@
+{
+  "timestamp": "2026-11-17T19:19:26.784332+08:00",
+  "network": false,
+  "real_ui_services_files": true,
+  "mocked": [
+    "window pixel provider",
+    "cloud model"
+  ],
+  "count": 16,
+  "failures": 0,
+  "errors": 0,
+  "cases": [
+    {
+      "id": "test_E01_window_to_review_analysis_record_report",
+      "description": "单一游戏窗口→采集识别→确认→分析→采用并保存→查看复盘；1条带来源记录。",
+      "state": "passed",
+      "elapsed_ms": 589.3,
+      "detail": ""
+    },
+    {
+      "id": "test_E02_invalid_image_no_request",
+      "description": "选择不存在的图片→拒绝→识别按钮禁用；模型调用数0。",
+      "state": "passed",
+      "elapsed_ms": 248.5,
+      "detail": ""
+    },
+    {
+      "id": "test_E03_ai_failure_manual_review_and_save",
+      "description": "模拟网络失败→明确提示→转手工填局面→确认→结束回合保存；无虚构建议。",
+      "state": "passed",
+      "elapsed_ms": 672.9,
+      "detail": ""
+    },
+    {
+      "id": "test_E04_repeated_clicks_and_retry_one_record",
+      "description": "重复点击采集、分析与保存→每步一个活动任务→相同记录不重复写入。",
+      "state": "passed",
+      "elapsed_ms": 479.5,
+      "detail": ""
+    },
+    {
+      "id": "test_E05_cancel_old_recognition_then_new_result_arrives_first",
+      "description": "旧识别阻塞→取消→新任务先返回→旧任务后返回；只显示新局面且旧任务保持取消。",
+      "state": "passed",
+      "elapsed_ms": 483.9,
+      "detail": ""
+    },
+    {
+      "id": "test_E06_analysis_timeout_then_manual_save",
+      "description": "分析超时→不给可采用建议→保留局面→玩家手工操作保存；没有无限重试。",
+      "state": "passed",
+      "elapsed_ms": 457.6,
+      "detail": ""
+    },
+    {
+      "id": "test_E07_invalid_proposal_blocked_but_own_record_allowed",
+      "description": "越界手牌建议→程序拦下→采用按钮禁用→真实操作仍能记录。",
+      "state": "passed",
+      "elapsed_ms": 472.1,
+      "detail": ""
+    },
+    {
+      "id": "test_E08_draft_and_cached_analysis_restoration",
+      "description": "新服务加载确认局面和上次成功分析→标记历史结果，不重新调用模型；旧运行态变为中断。",
+      "state": "passed",
+      "elapsed_ms": 445.0,
+      "detail": ""
+    },
+    {
+      "id": "test_E09_saved_record_atomic_failure_then_retry",
+      "description": "模拟写入失败→明确未保存→原输入可重试→成功1条，再次保存不重复。",
+      "state": "passed",
+      "elapsed_ms": 459.1,
+      "detail": ""
+    },
+    {
+      "id": "test_E10_two_confirmed_tasks_reverse_analysis_order",
+      "description": "两个对局的已确认局面交错发起并反序完成；任务、run_id、来源不混用。",
+      "state": "passed",
+      "elapsed_ms": 204.2,
+      "detail": ""
+    },
+    {
+      "id": "test_E11_cancelled_success_never_reenables_review",
+      "description": "取消已排队但未处理的成功返回→丢弃结果，不能把取消内容再次送核对。",
+      "state": "passed",
+      "elapsed_ms": 411.8,
+      "detail": ""
+    },
+    {
+      "id": "test_cancelled_network_backoff_does_not_retry",
+      "description": "",
+      "state": "passed",
+      "elapsed_ms": 0.6,
+      "detail": ""
+    },
+    {
+      "id": "test_model_refusal_is_not_json_parse_error",
+      "description": "",
+      "state": "passed",
+      "elapsed_ms": 10.3,
+      "detail": ""
+    },
+    {
+      "id": "test_terminal_cancel_and_interrupted_restore",
+      "description": "",
+      "state": "passed",
+      "elapsed_ms": 6.1,
+      "detail": ""
+    },
+    {
+      "id": "test_titles_cancel_stops_second_model_request",
+      "description": "",
+      "state": "passed",
+      "elapsed_ms": 9.5,
+      "detail": ""
+    },
+    {
+      "id": "test_unadopted_success_can_be_cancelled",
+      "description": "",
+      "state": "passed",
+      "elapsed_ms": 6.0,
+      "detail": ""
+    }
+  ]
+}

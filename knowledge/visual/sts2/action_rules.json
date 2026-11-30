@@ -1,0 +1,191 @@
+[
+  {
+    "id": "UPPERCUT",
+    "name": "上勾拳",
+    "target": "AnyEnemy",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#UPPERCUT"
+  },
+  {
+    "id": "CINDER",
+    "name": "余烬",
+    "target": "AnyEnemy",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#CINDER"
+  },
+  {
+    "id": "BODY_SLAM",
+    "name": "全身撞击",
+    "target": "AnyEnemy",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#BODY_SLAM"
+  },
+  {
+    "id": "POMMEL_STRIKE",
+    "name": "剑柄打击",
+    "target": "AnyEnemy",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#POMMEL_STRIKE"
+  },
+  {
+    "id": "TWIN_STRIKE",
+    "name": "双重打击",
+    "target": "AnyEnemy",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#TWIN_STRIKE"
+  },
+  {
+    "id": "TRUE_GRIT",
+    "name": "坚毅",
+    "target": "Self",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#TRUE_GRIT"
+  },
+  {
+    "id": "HEADBUTT",
+    "name": "头槌",
+    "target": "AnyEnemy",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#HEADBUTT"
+  },
+  {
+    "id": "PERFECTED_STRIKE",
+    "name": "完美打击",
+    "target": "AnyEnemy",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#PERFECTED_STRIKE"
+  },
+  {
+    "id": "IMPERVIOUS",
+    "name": "岿然不动",
+    "target": "Self",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#IMPERVIOUS"
+  },
+  {
+    "id": "DEMON_FORM",
+    "name": "恶魔形态",
+    "target": "Self",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#DEMON_FORM"
+  },
+  {
+    "id": "ANGER",
+    "name": "愤怒",
+    "target": "AnyEnemy",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#ANGER"
+  },
+  {
+    "id": "TREMBLE",
+    "name": "战栗",
+    "target": "AnyEnemy",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#TREMBLE"
+  },
+  {
+    "id": "STRIKE_IRONCLAD",
+    "name": "打击",
+    "target": "AnyEnemy",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#STRIKE_IRONCLAD"
+  },
+  {
+    "id": "BLOODLETTING",
+    "name": "放血",
+    "target": "Self",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#BLOODLETTING"
+  },
+  {
+    "id": "ARMAMENTS",
+    "name": "武装",
+    "target": "Self",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#ARMAMENTS"
+  },
+  {
+    "id": "MOLTEN_FIST",
+    "name": "熔融之拳",
+    "target": "AnyEnemy",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#MOLTEN_FIST"
+  },
+  {
+    "id": "BASH",
+    "name": "痛击",
+    "target": "AnyEnemy",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#BASH"
+  },
+  {
+    "id": "HAVOC",
+    "name": "破灭",
+    "target": "Self",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#HAVOC"
+  },
+  {
+    "id": "BREAKTHROUGH",
+    "name": "突破",
+    "target": "AllEnemies",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#BREAKTHROUGH"
+  },
+  {
+    "id": "CLUMSY",
+    "name": "笨拙",
+    "target": "None",
+    "unplayable": true,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#CLUMSY"
+  },
+  {
+    "id": "SHRUG_IT_OFF",
+    "name": "耸肩无视",
+    "target": "Self",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#SHRUG_IT_OFF"
+  },
+  {
+    "id": "BLOOD_WALL",
+    "name": "血墙",
+    "target": "Self",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#BLOOD_WALL"
+  },
+  {
+    "id": "IRON_WAVE",
+    "name": "铁斩波",
+    "target": "AnyEnemy",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#IRON_WAVE"
+  },
+  {
+    "id": "THUNDERCLAP",
+    "name": "闪电霹雳",
+    "target": "AllEnemies",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#THUNDERCLAP"
+  },
+  {
+    "id": "DEFEND_IRONCLAD",
+    "name": "防御",
+    "target": "Self",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#DEFEND_IRONCLAD"
+  },
+  {
+    "id": "SETUP_STRIKE",
+    "name": "预备打击",
+    "target": "AnyEnemy",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#SETUP_STRIKE"
+  },
+  {
+    "id": "SWORD_BOOMERANG",
+    "name": "飞剑回旋镖",
+    "target": "RandomEnemy",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#SWORD_BOOMERANG"
+  }
+]

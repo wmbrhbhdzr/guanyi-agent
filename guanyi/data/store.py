@@ -18,10 +18,13 @@
 
 import json
 import shutil
+import os
+import threading
+import uuid
 from pathlib import Path
 from typing import Dict, List, Tuple
 
-from ..core.errors import NotFoundError, StorageError, ValidationError
+from ..core.errors import NotFoundError, StorageError, ValidationError, DuplicateError
 from ..core.models import DecisionPoint, Run
 
 
@@ -31,6 +34,41 @@ class JsonlStore:
     def __init__(self, root="data/runs"):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
+
+    _record_lock = threading.RLock()
+
+    def append_integrated_once(self, point):
+        """Atomic file replacement with in-process idempotency across selected runs."""
+        with self._record_lock:
+            self.load_run(point.run_id)
+            # A stable observation ID must not be written into a different run on retry.
+            for directory in self.root.iterdir():
+                if not directory.is_dir(): continue
+                existing, problems = self.scan_decisions(directory.name)
+                if problems:
+                    raise StorageError("已有决策记录损坏，先核对文件再重试，未写入新记录", run_id=directory.name)
+                for saved in existing:
+                    if saved.dp_id == point.dp_id:
+                        if saved.integration.get("submission_fingerprint") != point.integration["submission_fingerprint"]:
+                            raise DuplicateError("该局面已保存为决策记录，不能用不同参数重复提交", dp_id=saved.dp_id)
+                        return saved, True
+            points = self.load_decisions(point.run_id, strict=True)
+            point.seq = max((p.seq for p in points), default=0)+1
+            point.validate()
+            path = self.decisions_file(point.run_id)
+            before = path.read_text(encoding="utf-8") if path.exists() else ""
+            temp = path.with_suffix(".%s.tmp" % uuid.uuid4().hex)
+            try:
+                with temp.open("w", encoding="utf-8", newline="\n") as stream:
+                    stream.write(before + ("\n" if before and not before.endswith("\n") else ""))
+                    stream.write(json.dumps(point.to_dict(), ensure_ascii=False, allow_nan=False)+"\n")
+                    stream.flush(); os.fsync(stream.fileno())
+                os.replace(temp, path)
+            except OSError as exc:
+                raise StorageError("保存决策记录失败，可使用相同输入重试", dp_id=point.dp_id) from exc
+            finally:
+                if temp.exists(): temp.unlink()
+            return point, False
 
     # ---------- 路径 ----------
     def run_dir(self, run_id: str) -> Path:
@@ -90,12 +128,13 @@ class JsonlStore:
 
     # ---------- DecisionPoint ----------
     def append_decision(self, point: DecisionPoint) -> Path:
-        point.validate()
-        path = self.decisions_file(point.run_id)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as fp:
-            fp.write(json.dumps(point.to_dict(), ensure_ascii=False) + "\n")
-        return path
+        with self._record_lock:
+            point.validate()
+            path = self.decisions_file(point.run_id)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as fp:
+                fp.write(json.dumps(point.to_dict(), ensure_ascii=False) + "\n")
+            return path
 
     def scan_decisions(self, run_id: str) -> Tuple[List[DecisionPoint], List[Dict]]:
         """读取决策点：返回 (可用记录, 问题列表)。损坏行被跳过并在问题里给出行号。"""

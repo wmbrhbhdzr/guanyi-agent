@@ -60,7 +60,9 @@ class WindowVisionService:
                 result.update(ok=True, status="captured")
             else:
                 effective = current.profile if game == "auto" and current.supported and current.profile != "generic" else game
-                result = {**self.vision.recognize(path, game=effective),
+                options={"game":effective}
+                if isinstance(self.vision,VisionService):options["cancel"]=cancel
+                result = {**self.vision.recognize(path, **options),
                           "capture_path": str(path), "capture": metadata, "capture_hash": digest}
                 if cancel.is_set():
                     result.update(status="stopped", stopped_after_request=True)

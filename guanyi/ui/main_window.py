@@ -42,7 +42,7 @@ def _ensure_tcl_env():
 _ensure_tcl_env()
 
 from ..app.service import SessionService
-from ..core.actions import action_key
+from ..core.actions import action_key, action_display
 from ..core.errors import GuanyiError, zh_message
 from ..data.store import JsonlStore
 from .theme import install_theme, polish_classic_widgets, page_heading
@@ -54,13 +54,16 @@ CARDS = ["防御", "打击", "重击", "痛击", "铁斩波"]
 class GuanyiApp(tk.Tk):
     """观弈主窗口。"""
 
-    def __init__(self, service=None, qa=None, agent_client=None, vision=None):
+    def __init__(self, service=None, qa=None, agent_client=None, vision=None, observations=None, analysis=None):
         super().__init__()
         self.ui_style = install_theme(self)
         self.service = service or SessionService(JsonlStore())
         self._qa = qa                      # 答疑服务（实验5）；None 时首次使用再创建
         self._agent_client = agent_client  # Agent 用的模型客户端（实验6）；None 时用真实客户端
         self._vision = vision             # 可注入截图识别服务，方便不联网验证界面。
+        from ..app.observation_service import ObservationService
+        self.observations = observations if observations is not None else ObservationService()
+        self._analysis=analysis
         self.title("观弈 GuanYi · 游戏观察与复盘")
         self.geometry("1280x900")
         self.minsize(1100, 800)
@@ -124,7 +127,10 @@ class GuanyiApp(tk.Tk):
         self.nb.add(self.tab_qa, text="答疑（知识库）")
         self.nb.add(self.tab_agent, text="复盘 Agent")
         from .vision_tab import VisionPanel
-        self.vision_panel = VisionPanel(self.nb, service=self._vision)
+        self.vision_panel = VisionPanel(self.nb, service=self._vision, observation_service=self.observations,
+                                       context_provider=lambda: self.run_var.get() or None,analysis_service=self._analysis,
+                                       sessions=self.service,on_record_saved=self.on_integrated_record,
+                                       on_report=lambda run_id:self.on_integrated_report(run_id))
         self.nb.add(self.vision_panel, text="游戏画面识别")
         for parent, title, description in [
             (self.tab_task, "记录一次决策", "填写局面，查看规则建议，再记录你实际采取的操作。"),
@@ -281,6 +287,14 @@ class GuanyiApp(tk.Tk):
         self.refresh_list()
         self.status_var.set("切换到对局 %s" % self.run_var.get())
 
+    def on_integrated_record(self, run_id):
+        self.refresh_runs();self.run_var.set(run_id);self.refresh_list()
+        self.status_var.set("画面决策已保存到%s，可在对局记录中查看" % run_id)
+
+    def on_integrated_report(self, run_id):
+        self.run_var.set(run_id)
+        self.on_report()
+
     def current_run(self):
         run_id = self.run_var.get()
         if not run_id:
@@ -398,8 +412,9 @@ class GuanyiApp(tk.Tk):
                                                 "—", "—", "—"))
         for p in points:
             self.tree.insert("", "end", values=(
-                p.turn, p.state_summary, action_key(p.suggestion_action) or "—",
-                action_key(p.player_action) or "—", "✓" if p.is_consistent else "✗",
+                "%s / #%s" % (p.turn,p.seq) if p.integration else p.turn,
+                p.state_summary.replace("\n","；"), action_display(p.suggestion_action),
+                action_display(p.player_action), "—" if not p.is_comparable() else "✓" if p.is_consistent else "✗",
                 p.guardrail.get("verdict", "—"),
                 "；".join("%s=%s" % kv for kv in p.result.items()) or "—"))
         self.problems_var.set("⚠ %d 行记录损坏已跳过（行号：%s）"

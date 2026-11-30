@@ -33,10 +33,11 @@ class SessionService:
         return get_logger(run_id, root=self.log_root)
 
     # ---------- 对局 ----------
-    def start_run(self, run_id: Optional[str] = None, seed: str = "", tier: str = "仅复盘") -> Run:
+    def start_run(self, run_id: Optional[str] = None, seed: str = "", tier: str = "仅复盘", game_title: Optional[str] = None) -> Run:
         """新建一局（此时还没有任何决策点，用于空数据场景）。"""
         run = Run(run_id=run_id or new_id("run"), seed=seed, status="running",
                   config_snapshot={"tier": tier})
+        if game_title: run.game_title=game_title
         self.store.save_run(run)
         self.logger(run.run_id).info("开始对局 run_id=%s 档位=%s 种子=%s",
                                      run.run_id, tier, seed or "未记录")
@@ -143,11 +144,13 @@ class SessionService:
         path = self.store.save_report(run_id, text)
         total = len(points)
         consistent = sum(1 for p in points if p.is_consistent)
+        comparable = sum(p.is_comparable() for p in points)
         summary = {
             "run_id": run_id,
             "decision_count": total,
             "consistent": consistent,
-            "consistent_rate": round(consistent * 100.0 / total, 1) if total else 0.0,
+            "consistent_rate": round(consistent * 100.0 / comparable, 1) if comparable else 0.0,
+            "comparable_count": comparable,
             "flagged": sum(1 for p in points if p.is_flagged()),
         }
         self.logger(run_id).info("生成复盘报告 path=%s 决策点=%d 一致=%d 损坏行=%d",

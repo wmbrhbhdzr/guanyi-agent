@@ -5,7 +5,7 @@ import re
 from . import config
 
 
-def detect_game(client, frame, deadline, wait_call):
+def detect_game(client, frame, deadline, wait_call,cancel=None):
     messages = [{"role": "system", "content": (
         '只检查图像中可见的游戏窗口标题或游戏自身标题文字。返回JSON {"game":"sts2或generic","title":"抄写可见标题或空字符串"}。'
         '仅标题明确是Slay the Spire 2或杀戮尖塔2（允许空格）才选sts2；不能仅凭画面像卡牌游戏判断。其他或看不清选generic。')},
@@ -13,7 +13,7 @@ def detect_game(client, frame, deadline, wait_call):
             {"type": "image_url", "image_url": {"url": frame.data_uri}}]}]
     import time
     response = wait_call(lambda: client.chat(messages, thinking=config.THINKING,
-        temperature=config.TEMPERATURE, max_tokens=config.TITLE_MAX_TOKENS, timeout=max(0, deadline - time.monotonic()), deadline=deadline),
+        temperature=config.TEMPERATURE, max_tokens=config.TITLE_MAX_TOKENS, timeout=max(0, deadline - time.monotonic()), deadline=deadline,cancel=cancel),
         deadline - time.monotonic())
     if not response.ok:
         return "generic", {"reason": "标题识别未成功，未启用专用规则", "error_code": (response.error or {}).get("code")}, response

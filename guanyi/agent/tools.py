@@ -106,8 +106,9 @@ def build_registry(service: Optional[SessionService] = None,
             raise _to_tool_error(exc)
         total = len(points)
         consistent = sum(1 for p in points if p.is_consistent)
+        comparable = sum(p.is_comparable() for p in points)
         flagged = sum(1 for p in points if p.is_flagged())
-        inconsistent_turns = [p.turn for p in points if not p.is_consistent]
+        inconsistent_turns = sorted(set(p.turn for p in points if p.is_comparable() and not p.is_consistent))
         hp_lost = 0
         for p in points:
             value = (p.result or {}).get("hp_delta")
@@ -117,7 +118,8 @@ def build_registry(service: Optional[SessionService] = None,
             "ok": True, "run_id": run_id,
             "decision_count": total,
             "consistent": consistent,
-            "consistent_rate": round(consistent * 100.0 / total, 1) if total else 0.0,
+            "consistent_rate": round(consistent * 100.0 / comparable, 1) if comparable else 0.0,
+            "comparable_count": comparable,
             "flagged": flagged,
             "inconsistent_turns": inconsistent_turns,
             "hp_lost_total": hp_lost,

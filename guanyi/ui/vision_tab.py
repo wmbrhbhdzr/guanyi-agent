@@ -5,6 +5,7 @@ import json
 import queue
 import math
 import threading
+from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, ttk
 
@@ -14,13 +15,25 @@ from ..app.vision_service import VisionService
 from ..vision.images import ImageInputError
 from ..app.window_vision_service import WindowVisionService
 from .theme import page_heading
+from .observation_editor import ObservationEditor
+from ..app.observation_service import ObservationService
+from ..app.analysis_service import AnalysisService
+from .analysis_panel import AnalysisPanel
+from .decision_record_panel import DecisionRecordPanel
+from ..app.task_service import TaskService
 
 
 class VisionPanel(ttk.Frame):
-    def __init__(self, parent, service=None, window_service=None):
+    def __init__(self, parent, service=None, window_service=None, observation_service=None, context_provider=None, analysis_service=None,
+                 sessions=None,on_record_saved=None,on_report=None):
         super().__init__(parent, padding=10)
         self.service = service if service is not None else VisionService()
         self.window_service = window_service if window_service is not None else WindowVisionService(vision=self.service)
+        self.observation_service = observation_service if observation_service is not None else ObservationService()
+        self.tasks=TaskService(self.observation_service.out_dir.parent/"tasks")
+        self.task_id=None
+        self.analysis_service = analysis_service if analysis_service is not None else AnalysisService(self.observation_service)
+        self.context_provider = context_provider or (lambda: None)
         self.windows = []
         self.selected_window = None
         self.continuous = False
@@ -38,6 +51,7 @@ class VisionPanel(ttk.Frame):
         self.game_var = tk.StringVar(value="自动（按标题）")
         page_heading(self, "观察当前游戏", "连接窗口后先预览画面，再识别局面。你的游戏操作始终由你决定。")
         source_card = ttk.LabelFrame(self, text="01  画面来源", padding=(14, 10))
+        self.source_card = source_card
         source_card.pack(fill="x", pady=(0, 12))
         connection = ttk.Frame(source_card)
         connection.pack(fill="x", pady=(0, 8))
@@ -75,8 +89,8 @@ class VisionPanel(ttk.Frame):
         ttk.Label(top, textvariable=self.path_var, wraplength=650).pack(side="left", fill="x", expand=True)
         ttk.Label(source_card, text="只采集所选窗口 · 预览免费 · 连续识别跳过未变化的画面",
                   style="Muted.TLabel").pack(anchor="w", pady=(10, 0))
-        ttk.Label(self, textvariable=self.status_var, style="Badge.TLabel",
-                  wraplength=1040).pack(anchor="w", fill="x", pady=(0, 8))
+        self.status_label = ttk.Label(self, textvariable=self.status_var, style="Badge.TLabel", wraplength=1040)
+        self.status_label.pack(anchor="w", fill="x", pady=(0, 8))
         body = ttk.Panedwindow(self, orient="horizontal")
         body.pack(fill="both", expand=True, pady=6)
         preview = ttk.LabelFrame(body, text="02  当前画面", padding=12)
@@ -89,13 +103,35 @@ class VisionPanel(ttk.Frame):
         self.tabs.pack(fill="both", expand=True)
         self.summary_text = self._text_tab("局面摘要")
         self.json_text = self._text_tab("完整结果")
+        self.editor = ObservationEditor(self.tabs, self.observation_service, on_state=self._review_changed,
+                                        can_open=lambda: not self.busy and not self.analysis_busy)
+        self.tabs.add(self.editor, text="核对 / 编辑")
+        self.analysis_panel=AnalysisPanel(self.tabs,self.analysis_service,on_busy=self._analysis_changed,
+                                         can_start=lambda:not self.busy and not self.editor.editing)
+        self.tabs.add(self.analysis_panel,text="操作分析")
+        from ..app.service import SessionService
+        self.record_panel=DecisionRecordPanel(self.tabs,self.observation_service,self.analysis_service,
+            sessions if sessions is not None else SessionService(),on_record_saved,on_report,
+            can_save=lambda:not self.busy and not self.analysis_busy and not self.editor.editing)
+        self.tabs.add(self.record_panel,text="实际操作 / 保存")
+        self.tabs.bind("<<NotebookTabChanged>>",lambda _event:self._tab_changed())
+        review_bar = ttk.Frame(self)
+        review_bar.pack(fill="x", pady=(4, 8), before=body)
+        self.review_button = ttk.Button(review_bar, text="核对当前结果", style="Primary.TButton", command=self.begin_review)
+        self.review_button.pack(side="left")
+        self.manual_button = ttk.Button(review_bar, text="转手工录入", command=self.begin_manual)
+        self.manual_button.pack(side="left", padx=6)
+        self.analyze_button=ttk.Button(review_bar,text="分析已确认局面",command=self.open_analysis)
+        self.analyze_button.pack(side="left",padx=(0,6))
+        ttk.Label(review_bar, text="核对时暂停连续识别；草稿保留原始值和修改记录。", style="Muted.TLabel").pack(side="left")
         self.saved_var = tk.StringVar(value="识别记录会保存在 data/vision 中")
         ttk.Label(self, textvariable=self.saved_var, wraplength=980,
                   foreground="#607D8B").pack(anchor="w")
         self._controls()
 
     def _controls(self):
-        idle = not self.busy and not self.continuous
+        reviewing = hasattr(self, "editor") and self.editor.editing
+        idle = not self.busy and not self.continuous and not reviewing and not self.analysis_busy
         for button in (self.connect_button, self.refresh_button, self.choose_button):
             button.configure(state="normal" if idle else "disabled")
         self.window_box.configure(state="readonly" if idle else "disabled")
@@ -105,9 +141,99 @@ class VisionPanel(ttk.Frame):
             button.configure(state="normal" if idle and self.selected_window else "disabled")
         self.run_button.configure(state="normal" if idle and self.path else "disabled")
         self.stop_button.configure(state="normal" if self.continuous or self.busy else "disabled")
+        if hasattr(self, "review_button"):
+            self.review_button.configure(state="normal" if not self.busy and not self.analysis_busy and not reviewing and self.result and self.result.get("ok") and self.result.get("observation") else "disabled")
+            self.manual_button.configure(state="normal" if not self.busy and not self.analysis_busy and not reviewing else "disabled")
+            confirmed=bool(self.editor.task and self.editor.task["state"]=="confirmed")
+            self.analyze_button.configure(state="normal" if confirmed and not self.busy and not self.analysis_busy else "disabled")
+
+    @property
+    def analysis_busy(self):
+        return hasattr(self,"analysis_panel") and self.analysis_panel.busy
+
+    def _analysis_changed(self):
+        if self.analysis_busy:
+            self.continuous=False
+            if self._cycle_id is not None:self.after_cancel(self._cycle_id);self._cycle_id=None
+            self.source_card.pack_forget()
+            self.status_var.set("正在分析已确认的局面，采集暂停；可在操作分析页取消。")
+        elif hasattr(self,"analysis_panel") and self.analysis_panel.analysis_id:
+            self.status_var.set("操作分析已结束：%s；采集不会自动恢复。" % self.analysis_panel.status_var.get())
+        self._sync_source_visibility()
+        self._controls()
+        self._sync_record()
+
+    def _sync_record(self):
+        if hasattr(self,"record_panel"):
+            self.record_panel.bind_task(self.editor.task,self.analysis_panel.analysis_id)
+
+    def _tab_changed(self):
+        if hasattr(self,"record_panel") and self.editor.task and self.tabs.select() in (
+                str(self.record_panel),str(self.analysis_panel),str(self.editor)):
+            self._review_changed()
+        self._sync_record()
+        self._sync_source_visibility()
+
+    def _sync_source_visibility(self):
+        if not hasattr(self,"analysis_panel"):return
+        compact=self.editor.editing or self.analysis_busy or self.tabs.select() in (str(self.analysis_panel),str(self.record_panel))
+        if compact:self.source_card.pack_forget()
+        elif not self.source_card.winfo_manager():self.source_card.pack(fill="x",pady=(0,12),before=self.status_label)
+
+    def open_analysis(self):
+        if self.editor.task:
+            self.analysis_panel.bind_observation(self.editor.task)
+        self.tabs.select(self.analysis_panel)
+        self.analysis_panel.start()
+
+    def _review_changed(self):
+        if hasattr(self,"analysis_panel"):
+            self.analysis_panel.bind_observation(self.editor.task)
+        self._sync_record()
+        if self.editor.editing:
+            self.source_card.pack_forget()
+            self.status_var.set("正在核对局面，采集已暂停；保存草稿、确认或放弃后可继续采集。")
+            self.continuous = False
+            if self._cycle_id is not None:
+                self.after_cancel(self._cycle_id)
+                self._cycle_id = None
+        elif not self.source_card.winfo_manager():
+            self.source_card.pack(fill="x", pady=(0, 12), before=self.status_label)
+        if self.editor.task:
+            source = self.editor.task["source"]
+            image_path = source.get("image_path")
+            if image_path and Path(image_path).is_file():
+                try:
+                    self._preview_path(image_path)
+                    self.path_var.set("核对任务来源：" + image_path)
+                except (OSError, ValueError):
+                    self.preview_label.configure(image="", text="原始图片暂不可用，已保存的局面仍可核对")
+            elif source["kind"] == "manual":
+                self.preview_label.configure(image="", text="手工录入局面\n本任务没有来源图片")
+            else:
+                self.preview_label.configure(image="", text="原始图片暂不可用\n不会显示其他任务的图片")
+        if hasattr(self, "stop_button"):
+            self._sync_source_visibility()
+            self._controls()
+
+    def begin_review(self):
+        if self.busy or self.analysis_busy or not self.result or not self.result.get("observation"):
+            return
+        self.stop_continuous()
+        if self.editor.begin(self.result, run_id=self.result.get("review_run_id")):
+            self.tabs.select(self.editor)
+        self._controls()
+
+    def begin_manual(self):
+        if self.busy or self.analysis_busy: return
+        self.stop_continuous()
+        game = "sts2" if self.game_var.get() == "杀戮尖塔2" else "generic"
+        if self.editor.begin(run_id=self.context_provider(), game=game):
+            self.tabs.select(self.editor)
+        self._controls()
 
     def refresh_windows(self, auto=False):
-        if self.busy or self.continuous:
+        if self.busy or self.analysis_busy or self.continuous or self.editor.editing:
             return
         self.selected_window = None
         self._last_hash = None
@@ -130,7 +256,7 @@ class VisionPanel(ttk.Frame):
         self._controls()
 
     def select_window(self, _event=None):
-        if self.busy or self.continuous:
+        if self.busy or self.analysis_busy or self.continuous or self.editor.editing:
             return
         self.selected_window = next((w for w in self.windows if w.label == self.window_var.get()), None)
         self._last_hash = None
@@ -139,28 +265,36 @@ class VisionPanel(ttk.Frame):
         self._controls()
 
     def capture_window(self, recognize=True):
-        if self.busy or self.selected_window is None:
+        if self.busy or self.analysis_busy or self.selected_window is None or self.editor.editing:
             return
         self._cancel = threading.Event()
         cancel = self._cancel
         window = self.selected_window
         game = {"杀戮尖塔2": "sts2", "通用识别": "generic"}.get(self.game_var.get(), "auto")
         previous = self._last_hash if self.continuous and recognize else None
+        run_id = self.context_provider()  # Snapshot context before async work.
+        task_id=self.tasks.start("window_recognition" if recognize else "window_preview",{"run_id":run_id,"window":window.to_dict()})["task_id"]
+        self.task_id=task_id
+        self.result=None
+        self._set_text(self.summary_text,"");self._set_text(self.json_text,"")
         self.busy = True
         self._controls()
         self.status_var.set("正在采集%s……" % window.title)
         def worker():
+            if not self.tasks.running(task_id):return
             try:
                 result = self.window_service.run_once(window, game=game, recognize=recognize,
                                                      previous_hash=previous, cancel=cancel)
             except Exception:
                 result = {"ok": False, "error": {"code": "capture_failed", "message": "采集未完成，请重新选择窗口"}}
-            self._queue.put(result)
+            result["review_run_id"] = run_id
+            self.tasks.finish(task_id,result)
+            self._queue.put((task_id,result))
         threading.Thread(target=worker, daemon=True).start()
         self._poll_id = self.after(50, self._poll)
 
     def start_continuous(self):
-        if self.busy or self.continuous or not self.selected_window:
+        if self.busy or self.analysis_busy or self.continuous or not self.selected_window or self.editor.editing:
             return
         try:
             interval = float(self.interval_var.get())
@@ -176,10 +310,17 @@ class VisionPanel(ttk.Frame):
     def stop_continuous(self):
         self.continuous = False
         self._cancel.set()
+        was_busy=self.busy
+        if was_busy and self.task_id:
+            self.tasks.cancel(self.task_id)
+            self.task_id=None;self.busy=False;self.result=None
+            if self._poll_id is not None:self.after_cancel(self._poll_id);self._poll_id=None
+            self._set_text(self.summary_text,"本次任务已取消，未采用结果。可重新识别或转手工录入；远端请求仍可能产生用量。")
+            self._set_text(self.json_text,"")
         if self._cycle_id is not None:
             self.after_cancel(self._cycle_id)
             self._cycle_id = None
-        self.status_var.set("已停止后续采集；已发出的模型请求无法保证取消" if self.busy else "连续采集已停止，可重新开始")
+        self.status_var.set("已停止采用结果；已发出的模型请求无法保证取消" if was_busy else "连续采集已停止，可重新开始")
         self._controls()
 
     def _schedule_next(self):
@@ -188,7 +329,7 @@ class VisionPanel(ttk.Frame):
 
     def _next_cycle(self):
         self._cycle_id = None
-        if self.continuous:
+        if self.continuous and not self.editor.editing and not self.analysis_busy:
             self.capture_window(True)
 
     def _preview_path(self, path):
@@ -223,7 +364,7 @@ class VisionPanel(ttk.Frame):
 
     def set_image(self, path):
         """Load/preview locally; this operation does not call a model."""
-        if self.busy:
+        if self.busy or self.analysis_busy or self.editor.editing:
             return False
         self.stop_continuous()
         self.path = None
@@ -251,10 +392,11 @@ class VisionPanel(ttk.Frame):
             return False
 
     def recognize(self):
-        if self.busy or self.path is None:
+        if self.busy or self.analysis_busy or self.path is None or self.editor.editing:
             return
         self.busy = True
         self._cancel = threading.Event()
+        cancel=self._cancel
         self.result = None
         self.game_box.configure(state="disabled")
         self.choose_button.configure(state="disabled")
@@ -264,14 +406,22 @@ class VisionPanel(ttk.Frame):
         self._set_text(self.summary_text, "")
         self._set_text(self.json_text, "")
         path = self.path
+        run_id = self.context_provider()
         game = {"杀戮尖塔2": "sts2", "通用识别": "generic"}.get(self.game_var.get(), "auto")
+        task_id=self.tasks.start("image_recognition",{"run_id":run_id,"image_path":path,"game":game})["task_id"]
+        self.task_id=task_id
 
         def worker():
+            if not self.tasks.running(task_id):return
             try:
-                result = self.service.recognize(path, game=game)
+                options={"game":game}
+                if isinstance(self.service,VisionService):options["cancel"]=cancel
+                result = self.service.recognize(path, **options)
             except Exception:
                 result = {"ok": False, "error": {"code": "internal_error", "message": "识别未能完成，请检查图片或服务配置"}}
-            self._queue.put(result)
+            result["review_run_id"] = run_id
+            self.tasks.finish(task_id,result)
+            self._queue.put((task_id,result))
 
         threading.Thread(target=worker, daemon=True).start()
         self._poll_id = self.after(50, self._poll)
@@ -279,17 +429,26 @@ class VisionPanel(ttk.Frame):
     def _poll(self):
         self._poll_id = None
         try:
-            result = self._queue.get_nowait()
+            task_id,result = self._queue.get_nowait()
         except queue.Empty:
             self._poll_id = self.after(50, self._poll)
+            return
+        if task_id!=self.task_id:
+            if self.busy:self._poll_id=self.after(50,self._poll)
+            return
+        if self.tasks.snapshot(task_id)["state"]=="cancelled":
+            self.result=None;self.busy=False;self.continuous=False
+            self._controls()
             return
         self.result = result
         self.busy = False
         if self._cancel.is_set() or result.get("status") == "stopped":
+            self.result=None
             self.continuous = False
             self.status_var.set("已停止，未采用停止后返回的结果；可重新开始")
             self._controls()
             return
+        self.tasks.adopted(task_id)
         if result.get("capture_path"):
             self._preview_path(result["capture_path"])
             self.path_var.set("窗口客户区：" + result.get("capture", {}).get("title", ""))
@@ -333,6 +492,8 @@ class VisionPanel(ttk.Frame):
         self._schedule_next()
 
     def destroy(self):
+        if self.busy and self.task_id:self.tasks.cancel(self.task_id)
+        self.analysis_panel.cancel()
         self.continuous = False
         self._cancel.set()
         if self._cycle_id is not None:
