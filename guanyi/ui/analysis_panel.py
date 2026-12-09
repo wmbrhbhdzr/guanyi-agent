@@ -12,8 +12,10 @@ class AnalysisPanel(ttk.Frame):
         self.observation_id=None; self.observation_revision=None; self.analysis_id=None
         self.busy=False; self._poll_id=None
         self.status_var=tk.StringVar(value="先在核对页确认局面，再分析下一步操作。")
+        self.backend_var = tk.StringVar(value="云端")
         ttk.Label(self,textvariable=self.status_var,wraplength=650,style="Muted.TLabel").pack(fill="x")
         bar=ttk.Frame(self);bar.pack(fill="x",pady=8)
+        self.backend_box = self.backend_selector(bar)
         self.start_button=ttk.Button(bar,text="分析下一步",style="Primary.TButton",command=self.start)
         self.start_button.pack(side="left")
         self.cancel_button=ttk.Button(bar,text="取消分析",command=self.cancel);self.cancel_button.pack(side="left",padx=6)
@@ -25,12 +27,19 @@ class AnalysisPanel(ttk.Frame):
         scroll.pack(side="right",fill="y");self.text.pack(fill="both",expand=True)
         self.controls()
 
+    def backend_selector(self, parent):
+        box = ttk.Combobox(parent, textvariable=self.backend_var, values=("本地", "云端"),
+                           width=5, state="readonly")
+        box.pack(side="left", padx=(0, 6))
+        return box
+
     def controls(self):
         enabled=False
         if self.observation_id and not self.busy and self.can_start():
             try: enabled=self.service.observations.snapshot(self.observation_id)["state"]=="confirmed"
             except Exception: pass
         self.start_button.configure(state="normal" if enabled else "disabled")
+        self.backend_box.configure(state="disabled" if self.busy else "readonly")
         self.cancel_button.configure(state="normal" if self.busy else "disabled")
         self.restore_button.configure(state="normal" if self.observation_id and not self.busy and self.can_start() else "disabled")
 
@@ -55,7 +64,7 @@ class AnalysisPanel(ttk.Frame):
 
     def start(self):
         if self.busy or not self.observation_id or not self.can_start():return
-        try: job=self.service.start(self.observation_id)
+        try: job=self.service.start(self.observation_id, backend="local" if self.backend_var.get()=="本地" else "cloud")
         except Exception as exc:
             self.status_var.set(str(exc));self.controls();return
         self.analysis_id=job["analysis_id"];self.busy=True;self.set_text("")
@@ -84,7 +93,10 @@ class AnalysisPanel(ttk.Frame):
                 "unsupported":"该游戏尚未接入操作分析","blocked":"建议被检查拦下","failed":"分析失败",
                 "timeout":"等待超时","cancelled":"已取消","stale":"旧局面已失效","interrupted":"旧请求已中断，请重新分析"}
         cost=(job.get("cost") or {}).get("cost_total_yuan",0)
-        self.status_var.set("%s · %.1f秒 · 估算%.4f元"%(labels.get(job["state"],job["state"]),job["elapsed_ms"]/1000,cost))
+        backend = {"local":"本地", "cloud":"云端"}.get(job.get("backend"), "历史记录")
+        model = job.get("model") or job.get("settings", {}).get("model", "")
+        status = "%s · %s %s · %.2f秒"%(labels.get(job["state"],job["state"]), backend, model, job["elapsed_ms"]/1000)
+        self.status_var.set(status if backend == "本地" else status + " · 估算%.4f元"%cost)
         if job.get("restored"):self.status_var.set("已保存的历史结果 · "+self.status_var.get())
         text=job["summary"]
         if job.get("error",{}):text+="\n\n错误："+job["error"]["code"]

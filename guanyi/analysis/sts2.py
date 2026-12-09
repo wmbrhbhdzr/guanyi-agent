@@ -43,6 +43,30 @@ def known_path(payload, path):
 
 
 class Sts2AnalysisAdapter:
+    def reviewed_payload(self, payload, edits):
+        """Drop resolved recognition notes from model input only."""
+        paths = [e.get("path") or [] for e in edits]
+        notes = payload.get("uncertainties", [])
+        if not paths or any(p[:1] == ["uncertainties"] for p in paths):
+            return payload
+        statuses = payload["player"].get("statuses") or []
+        names_reviewed = (any(p[:2] == ["player", "statuses"] and p[-1] == "name" for p in paths)
+                          and statuses and all(s.get("name") for s in statuses))
+        hand = payload.get("hand") or []
+        reviewed_cards = {hand[p[1]]["name"] for p in paths
+                          if len(p) == 3 and p[0] == "hand" and p[2] == "upgraded"
+                          and type(p[1]) is int and 0 <= p[1] < len(hand)}
+        resolved = set()
+        for note in notes:
+            if names_reviewed and re.fullmatch(r"玩家[^，。；]*状态图标名称未知[。]?", note):
+                resolved.add(note)
+            match = re.fullmatch(r"手牌[“「](.+?)[”」]的升级状态无法确定[。]?", note)
+            if match and match[1] in reviewed_cards and all(
+                c.get("upgraded") is not None for c in hand if c.get("name") == match[1]
+            ):
+                resolved.add(note)
+        return {**payload, "uncertainties": [n for n in notes if n not in resolved]}
+
     def __init__(self):
         items = json.loads((ROOT/"knowledge/visual/sts2/action_rules.json").read_text(encoding="utf-8"))
         self.rules = {r["name"]:r for r in items}

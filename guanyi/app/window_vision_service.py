@@ -28,7 +28,7 @@ class WindowVisionService:
     def list_windows(self):
         return self.backend.list_windows()
 
-    def run_once(self, window, game="auto", recognize=True, previous_hash=None, cancel=None):
+    def run_once(self, window, game="auto", recognize=True, previous_hash=None, cancel=None, backend="cloud"):
         if not self._lock.acquire(blocking=False):
             return {"ok": False, "status": "failed", "error": {"code": "capture_busy", "message": "采集识别仍在进行，请等待完成"}}
         started = time.monotonic()
@@ -61,7 +61,7 @@ class WindowVisionService:
             else:
                 effective = current.profile if game == "auto" and current.supported and current.profile != "generic" else game
                 options={"game":effective}
-                if isinstance(self.vision,VisionService):options["cancel"]=cancel
+                if isinstance(self.vision,VisionService):options.update(cancel=cancel, backend=backend)
                 result = {**self.vision.recognize(path, **options),
                           "capture_path": str(path), "capture": metadata, "capture_hash": digest}
                 if cancel.is_set():

@@ -1,0 +1,434 @@
+[
+  {
+    "id": "L01",
+    "analysis_id": "analysis-6a962844a4f547608c6f75992b727297",
+    "observation_revision": 1,
+    "backend": "local",
+    "model": "qwen3-1.7b",
+    "settings": {
+      "model": "qwen3-1.7b",
+      "max_tokens": 384,
+      "thinking": "disabled",
+      "timeout_s": 45.0
+    },
+    "prompt_version": "analysis-v2",
+    "sources": [
+      {
+        "id": "K1",
+        "title": "【耸肩无视】SHRUG_IT_OFF",
+        "source": "spire-codex `/api/cards?lang=zhs`（id=SHRUG_IT_OFF，版权 Mega Crit Games）",
+        "text": "## 【耸肩无视】SHRUG_IT_OFF\n\n- 基本：费用 1　类型 技能　稀有度 普通　目标 自己\n- 效果：获得8点格挡。 抽1张牌。\n- 数值：格挡 8，抽牌 1\n- 升级后：获得11点格挡。 抽1张牌。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=SHRUG_IT_OFF，版权 Mega Crit Games）\n"
+      },
+      {
+        "id": "K2",
+        "title": "【打击】STRIKE_IRONCLAD",
+        "source": "spire-codex `/api/cards?lang=zhs`（id=STRIKE_IRONCLAD，版权 Mega Crit Games）",
+        "text": "## 【打击】STRIKE_IRONCLAD\n\n- 基本：费用 1　类型 攻击　稀有度 基础　目标 单体敌人\n- 效果：造成6点伤害。\n- 数值：伤害 6\n- 升级后：造成9点伤害。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=STRIKE_IRONCLAD，版权 Mega Crit Games）\n"
+      },
+      {
+        "id": "K3",
+        "title": "【势不可当】JUGGERNAUT",
+        "source": "spire-codex `/api/cards?lang=zhs`（id=JUGGERNAUT，版权 Mega Crit Games）",
+        "text": "## 【势不可当】JUGGERNAUT\n\n- 基本：费用 2　类型 能力　稀有度 稀有　目标 自己\n- 效果：每当你获得格挡时，对随机敌人造成6点伤害。\n- 施加：势不可当 6 层\n- 升级后：每当你获得格挡时，对随机敌人造成8点伤害。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=JUGGERNAUT，版权 Mega Crit Games）\n"
+      },
+      {
+        "id": "K4",
+        "title": "【力量】STRENGTH",
+        "source": "spire-codex `/api/powers?lang=zhs`（id=STRENGTH）",
+        "text": "## 【力量】STRENGTH\n\n- 效果：增加攻击牌造成的伤害值点。\n- 来源：spire-codex `/api/powers?lang=zhs`（id=STRENGTH）\n"
+      }
+    ],
+    "input_hash": "1cf335628d79aace9876579f8c5ba62605c3f9201056f1385ec86f8d14884444",
+    "image_status": "confirmed_text_only",
+    "attempts": 1,
+    "state": "succeeded",
+    "proposal": {
+      "action": "play_card",
+      "card_index": 2,
+      "target_index": null,
+      "reason": "选择势不可当（JUGGERNAUT）卡牌，因其可对随机敌人造成伤害，且当前己方有格挡效果，可触发其效果。同时，己方有力量增益，可进一步提升伤害值。",
+      "evidence": [
+        "payload.player.statuses[0].name",
+        "payload.player.statuses[0].amount",
+        "payload.hand[2].name",
+        "payload.hand[2].cost"
+      ],
+      "citations": [
+        "K3"
+      ],
+      "cautions": [
+        "仍需核对第二只外骨骼虫的增益意图效果"
+      ]
+    },
+    "candidate": {
+      "action": "play_card",
+      "card_index": 2,
+      "target_index": null,
+      "reason": "选择势不可当（JUGGERNAUT）卡牌，因其可对随机敌人造成伤害，且当前己方有格挡效果，可触发其效果。同时，己方有力量增益，可进一步提升伤害值。",
+      "evidence": [
+        "payload.player.statuses[0].name",
+        "payload.player.statuses[0].amount",
+        "payload.hand[2].name",
+        "payload.hand[2].cost"
+      ],
+      "citations": [
+        "K3"
+      ],
+      "cautions": [
+        "仍需核对第二只外骨骼虫的增益意图效果"
+      ]
+    },
+    "check": {
+      "ok": true,
+      "errors": [],
+      "warnings": [
+        "仅检查索引、已知费用和基础目标规则，未模拟遗物、临时效果或战斗结果。"
+      ],
+      "scope": "basic_checks_only"
+    },
+    "error": null,
+    "elapsed_ms": 3140.6,
+    "usage": {
+      "completion_tokens": 168,
+      "prompt_tokens": 2282,
+      "total_tokens": 2450,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "player_rating": null
+  },
+  {
+    "id": "L02",
+    "analysis_id": "analysis-9e4e8f74517a4bd3acba4f8471e79605",
+    "observation_revision": 4,
+    "backend": "local",
+    "model": "qwen3-1.7b",
+    "settings": {
+      "model": "qwen3-1.7b",
+      "max_tokens": 384,
+      "thinking": "disabled",
+      "timeout_s": 45.0
+    },
+    "prompt_version": "analysis-v2",
+    "sources": [
+      {
+        "id": "K1",
+        "title": "【薪火之源】PYRE",
+        "source": "spire-codex `/api/cards?lang=zhs`（id=PYRE，版权 Mega Crit Games）",
+        "text": "## 【薪火之源】PYRE\n\n- 基本：费用 2　类型 能力　稀有度 稀有　目标 自己\n- 效果：在回合开始时，获得1 点能量。\n- 数值：获得能量 1\n- 升级后：在回合开始时，获得2 点能量。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=PYRE，版权 Mega Crit Games）\n"
+      },
+      {
+        "id": "K2",
+        "title": "【耸肩无视】SHRUG_IT_OFF",
+        "source": "spire-codex `/api/cards?lang=zhs`（id=SHRUG_IT_OFF，版权 Mega Crit Games）",
+        "text": "## 【耸肩无视】SHRUG_IT_OFF\n\n- 基本：费用 1　类型 技能　稀有度 普通　目标 自己\n- 效果：获得8点格挡。 抽1张牌。\n- 数值：格挡 8，抽牌 1\n- 升级后：获得11点格挡。 抽1张牌。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=SHRUG_IT_OFF，版权 Mega Crit Games）\n"
+      },
+      {
+        "id": "K3",
+        "title": "【防御】DEFEND_IRONCLAD",
+        "source": "spire-codex `/api/cards?lang=zhs`（id=DEFEND_IRONCLAD，版权 Mega Crit Games）",
+        "text": "## 【防御】DEFEND_IRONCLAD\n\n- 基本：费用 1　类型 技能　稀有度 基础　目标 自己\n- 效果：获得5点格挡。\n- 数值：格挡 5\n- 升级后：获得8点格挡。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=DEFEND_IRONCLAD，版权 Mega Crit Games）\n"
+      },
+      {
+        "id": "K4",
+        "title": "【力量】STRENGTH",
+        "source": "spire-codex `/api/powers?lang=zhs`（id=STRENGTH）",
+        "text": "## 【力量】STRENGTH\n\n- 效果：增加攻击牌造成的伤害值点。\n- 来源：spire-codex `/api/powers?lang=zhs`（id=STRENGTH）\n"
+      },
+      {
+        "id": "K5",
+        "title": "【势不可当】JUGGERNAUT",
+        "source": "spire-codex `/api/powers?lang=zhs`（id=JUGGERNAUT）",
+        "text": "## 【势不可当】JUGGERNAUT\n\n- 效果：每当你获得格挡时，对随机敌人造成6点伤害。\n- 来源：spire-codex `/api/powers?lang=zhs`（id=JUGGERNAUT）\n"
+      }
+    ],
+    "input_hash": "687105e8806c2a9dbbaf82f5d29d4aa95571d3d6ef7e14818c76e26d9763904e",
+    "image_status": "confirmed_text_only",
+    "attempts": 1,
+    "state": "succeeded",
+    "proposal": {
+      "action": "play_card",
+      "card_index": 0,
+      "target_index": null,
+      "reason": "玩家手牌中有【薪火之源】PYRE，费用为2，当前能量为4，可出此卡牌以增加能量，为后续使用提供资源。",
+      "evidence": [
+        "payload.player.energy",
+        "payload.player.max_energy",
+        "payload.player.statuses[0].name",
+        "payload.player.statuses[0].amount"
+      ],
+      "citations": [
+        "K1"
+      ],
+      "cautions": [
+        "敌人名称按外形匹配，待核对"
+      ]
+    },
+    "candidate": {
+      "action": "play_card",
+      "card_index": 0,
+      "target_index": null,
+      "reason": "玩家手牌中有【薪火之源】PYRE，费用为2，当前能量为4，可出此卡牌以增加能量，为后续使用提供资源。",
+      "evidence": [
+        "payload.player.energy",
+        "payload.player.max_energy",
+        "payload.player.statuses[0].name",
+        "payload.player.statuses[0].amount"
+      ],
+      "citations": [
+        "K1"
+      ],
+      "cautions": [
+        "敌人名称按外形匹配，待核对"
+      ]
+    },
+    "check": {
+      "ok": true,
+      "errors": [],
+      "warnings": [
+        "仅检查索引、已知费用和基础目标规则，未模拟遗物、临时效果或战斗结果。"
+      ],
+      "scope": "basic_checks_only"
+    },
+    "error": null,
+    "elapsed_ms": 1487.9,
+    "usage": {
+      "completion_tokens": 144,
+      "prompt_tokens": 2425,
+      "total_tokens": 2569,
+      "prompt_tokens_details": {
+        "cached_tokens": 458
+      }
+    },
+    "player_rating": null
+  },
+  {
+    "id": "L03",
+    "analysis_id": "analysis-c0fb14043eba4367a4ff6f4679fcdca2",
+    "observation_revision": 3,
+    "backend": "local",
+    "model": "qwen3-1.7b",
+    "settings": {
+      "model": "qwen3-1.7b",
+      "max_tokens": 384,
+      "thinking": "disabled",
+      "timeout_s": 45.0
+    },
+    "prompt_version": "analysis-v2",
+    "sources": [
+      {
+        "id": "K1",
+        "title": "【火焰屏障】FLAME_BARRIER",
+        "source": "spire-codex `/api/cards?lang=zhs`（id=FLAME_BARRIER，版权 Mega Crit Games）",
+        "text": "## 【火焰屏障】FLAME_BARRIER\n\n- 基本：费用 2　类型 技能　稀有度 罕见　目标 自己\n- 效果：获得12点格挡。 你在这个回合每受到一次攻击，都会对攻击者造成4点伤害。\n- 数值：格挡 12\n- 升级后：获得16点格挡。 你在这个回合每受到一次攻击，都会对攻击者造成6点伤害。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=FLAME_BARRIER，版权 Mega Crit Games）\n"
+      },
+      {
+        "id": "K2",
+        "title": "【愤怒】ANGER",
+        "source": "spire-codex `/api/cards?lang=zhs`（id=ANGER，版权 Mega Crit Games）",
+        "text": "## 【愤怒】ANGER\n\n- 基本：费用 0　类型 攻击　稀有度 普通　目标 单体敌人\n- 效果：造成6点伤害。 将一张此牌的复制品加入你的弃牌堆。\n- 数值：伤害 6\n- 升级后：造成8点伤害。 将一张此牌的复制品加入你的弃牌堆。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=ANGER，版权 Mega Crit Games）\n"
+      },
+      {
+        "id": "K3",
+        "title": "【打击】STRIKE_IRONCLAD",
+        "source": "spire-codex `/api/cards?lang=zhs`（id=STRIKE_IRONCLAD，版权 Mega Crit Games）",
+        "text": "## 【打击】STRIKE_IRONCLAD\n\n- 基本：费用 1　类型 攻击　稀有度 基础　目标 单体敌人\n- 效果：造成6点伤害。\n- 数值：伤害 6\n- 升级后：造成9点伤害。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=STRIKE_IRONCLAD，版权 Mega Crit Games）\n"
+      },
+      {
+        "id": "K4",
+        "title": "【防御】DEFEND_IRONCLAD",
+        "source": "spire-codex `/api/cards?lang=zhs`（id=DEFEND_IRONCLAD，版权 Mega Crit Games）",
+        "text": "## 【防御】DEFEND_IRONCLAD\n\n- 基本：费用 1　类型 技能　稀有度 基础　目标 自己\n- 效果：获得5点格挡。\n- 数值：格挡 5\n- 升级后：获得8点格挡。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=DEFEND_IRONCLAD，版权 Mega Crit Games）\n"
+      },
+      {
+        "id": "K5",
+        "title": "【力量】STRENGTH",
+        "source": "spire-codex `/api/powers?lang=zhs`（id=STRENGTH）",
+        "text": "## 【力量】STRENGTH\n\n- 效果：增加攻击牌造成的伤害值点。\n- 来源：spire-codex `/api/powers?lang=zhs`（id=STRENGTH）\n"
+      },
+      {
+        "id": "K6",
+        "title": "【势不可当】JUGGERNAUT",
+        "source": "spire-codex `/api/powers?lang=zhs`（id=JUGGERNAUT）",
+        "text": "## 【势不可当】JUGGERNAUT\n\n- 效果：每当你获得格挡时，对随机敌人造成6点伤害。\n- 来源：spire-codex `/api/powers?lang=zhs`（id=JUGGERNAUT）\n"
+      },
+      {
+        "id": "K7",
+        "title": "【薪火之源】PYRE",
+        "source": "spire-codex `/api/powers?lang=zhs`（id=PYRE）",
+        "text": "## 【薪火之源】PYRE\n\n- 效果：在每回合开始时获得1 点能量。\n- 来源：spire-codex `/api/powers?lang=zhs`（id=PYRE）\n"
+      }
+    ],
+    "input_hash": "31976d8cc34214a62acf7d5b459b7fc71d3fe1f91dfd8df99c57fc9166aadc76",
+    "image_status": "confirmed_text_only",
+    "attempts": 1,
+    "state": "succeeded",
+    "proposal": {
+      "action": "play_card",
+      "card_index": 0,
+      "target_index": null,
+      "reason": "玩家持有火焰屏障（FLAME_BARRIER），当前回合可有效提升自身格挡，且敌方外骨骼虫已处于难以杀灭状态，可优先使用火焰屏障进行防御。",
+      "evidence": [
+        "payload.player.hp",
+        "payload.player.max_hp",
+        "payload.player.energy",
+        "payload.player.max_energy"
+      ],
+      "citations": [
+        "K1"
+      ],
+      "cautions": [
+        "敌人名称按外形匹配，待核对"
+      ]
+    },
+    "candidate": {
+      "action": "play_card",
+      "card_index": 0,
+      "target_index": null,
+      "reason": "玩家持有火焰屏障（FLAME_BARRIER），当前回合可有效提升自身格挡，且敌方外骨骼虫已处于难以杀灭状态，可优先使用火焰屏障进行防御。",
+      "evidence": [
+        "payload.player.hp",
+        "payload.player.max_hp",
+        "payload.player.energy",
+        "payload.player.max_energy"
+      ],
+      "citations": [
+        "K1"
+      ],
+      "cautions": [
+        "敌人名称按外形匹配，待核对"
+      ]
+    },
+    "check": {
+      "ok": true,
+      "errors": [],
+      "warnings": [
+        "仅检查索引、已知费用和基础目标规则，未模拟遗物、临时效果或战斗结果。"
+      ],
+      "scope": "basic_checks_only"
+    },
+    "error": null,
+    "elapsed_ms": 1469.3,
+    "usage": {
+      "completion_tokens": 138,
+      "prompt_tokens": 2758,
+      "total_tokens": 2896,
+      "prompt_tokens_details": {
+        "cached_tokens": 458
+      }
+    },
+    "player_rating": null
+  },
+  {
+    "id": "L04",
+    "analysis_id": "analysis-5a0a81b18e224ed7bb03b0d373d046a8",
+    "observation_revision": 3,
+    "backend": "local",
+    "model": "qwen3-1.7b",
+    "settings": {
+      "model": "qwen3-1.7b",
+      "max_tokens": 384,
+      "thinking": "disabled",
+      "timeout_s": 45.0
+    },
+    "prompt_version": "analysis-v2",
+    "sources": [
+      {
+        "id": "K1",
+        "title": "【打击】STRIKE_IRONCLAD",
+        "source": "spire-codex `/api/cards?lang=zhs`（id=STRIKE_IRONCLAD，版权 Mega Crit Games）",
+        "text": "## 【打击】STRIKE_IRONCLAD\n\n- 基本：费用 1　类型 攻击　稀有度 基础　目标 单体敌人\n- 效果：造成6点伤害。\n- 数值：伤害 6\n- 升级后：造成9点伤害。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=STRIKE_IRONCLAD，版权 Mega Crit Games）\n"
+      },
+      {
+        "id": "K2",
+        "title": "【防御】DEFEND_IRONCLAD",
+        "source": "spire-codex `/api/cards?lang=zhs`（id=DEFEND_IRONCLAD，版权 Mega Crit Games）",
+        "text": "## 【防御】DEFEND_IRONCLAD\n\n- 基本：费用 1　类型 技能　稀有度 基础　目标 自己\n- 效果：获得5点格挡。\n- 数值：格挡 5\n- 升级后：获得8点格挡。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=DEFEND_IRONCLAD，版权 Mega Crit Games）\n"
+      },
+      {
+        "id": "K3",
+        "title": "【耸肩无视】SHRUG_IT_OFF",
+        "source": "spire-codex `/api/cards?lang=zhs`（id=SHRUG_IT_OFF，版权 Mega Crit Games）",
+        "text": "## 【耸肩无视】SHRUG_IT_OFF\n\n- 基本：费用 1　类型 技能　稀有度 普通　目标 自己\n- 效果：获得8点格挡。 抽1张牌。\n- 数值：格挡 8，抽牌 1\n- 升级后：获得11点格挡。 抽1张牌。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=SHRUG_IT_OFF，版权 Mega Crit Games）\n"
+      },
+      {
+        "id": "K4",
+        "title": "【力量】STRENGTH",
+        "source": "spire-codex `/api/powers?lang=zhs`（id=STRENGTH）",
+        "text": "## 【力量】STRENGTH\n\n- 效果：增加攻击牌造成的伤害值点。\n- 来源：spire-codex `/api/powers?lang=zhs`（id=STRENGTH）\n"
+      },
+      {
+        "id": "K5",
+        "title": "【势不可当】JUGGERNAUT",
+        "source": "spire-codex `/api/powers?lang=zhs`（id=JUGGERNAUT）",
+        "text": "## 【势不可当】JUGGERNAUT\n\n- 效果：每当你获得格挡时，对随机敌人造成6点伤害。\n- 来源：spire-codex `/api/powers?lang=zhs`（id=JUGGERNAUT）\n"
+      },
+      {
+        "id": "K6",
+        "title": "【薪火之源】PYRE",
+        "source": "spire-codex `/api/powers?lang=zhs`（id=PYRE）",
+        "text": "## 【薪火之源】PYRE\n\n- 效果：在每回合开始时获得1 点能量。\n- 来源：spire-codex `/api/powers?lang=zhs`（id=PYRE）\n"
+      }
+    ],
+    "input_hash": "bd1dbba5ce0c5fff75d6fd2d41db8fbf82a10b0b07dc9c58baf454c1ca5c40ab",
+    "image_status": "confirmed_text_only",
+    "attempts": 1,
+    "state": "succeeded",
+    "proposal": {
+      "action": "play_card",
+      "card_index": 0,
+      "target_index": 0,
+      "reason": "玩家手牌中有『打击』（ID: STRIKE_IRONCLAD）卡牌，可对敌方第一只外骨骼虫造成6点伤害。当前敌方第一只外骨骼虫处于攻击状态，且拥有『难以杀灭』状态，可有效提升伤害输出。",
+      "evidence": [
+        "payload.player.hp",
+        "payload.player.max_hp",
+        "payload.player.energy",
+        "payload.player.max_energy"
+      ],
+      "citations": [
+        "K1"
+      ],
+      "cautions": [
+        "敌人名称按外形匹配，待核对"
+      ]
+    },
+    "candidate": {
+      "action": "play_card",
+      "card_index": 0,
+      "target_index": 0,
+      "reason": "玩家手牌中有『打击』（ID: STRIKE_IRONCLAD）卡牌，可对敌方第一只外骨骼虫造成6点伤害。当前敌方第一只外骨骼虫处于攻击状态，且拥有『难以杀灭』状态，可有效提升伤害输出。",
+      "evidence": [
+        "payload.player.hp",
+        "payload.player.max_hp",
+        "payload.player.energy",
+        "payload.player.max_energy"
+      ],
+      "citations": [
+        "K1"
+      ],
+      "cautions": [
+        "敌人名称按外形匹配，待核对"
+      ]
+    },
+    "check": {
+      "ok": true,
+      "errors": [],
+      "warnings": [
+        "仅检查索引、已知费用和基础目标规则，未模拟遗物、临时效果或战斗结果。"
+      ],
+      "scope": "basic_checks_only"
+    },
+    "error": null,
+    "elapsed_ms": 1593.1,
+    "usage": {
+      "completion_tokens": 160,
+      "prompt_tokens": 2429,
+      "total_tokens": 2589,
+      "prompt_tokens_details": {
+        "cached_tokens": 458
+      }
+    },
+    "player_rating": null
+  }
+]

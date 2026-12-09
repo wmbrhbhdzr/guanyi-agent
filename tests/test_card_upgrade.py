@@ -30,7 +30,22 @@ class UpgradeTests(unittest.TestCase):
         self.assertNotIn('绿色名称并带',generic)
         for phrase in ('绿色名称并带','upgraded=false','外框','遮挡'):
             self.assertIn(phrase,adapted)
-        self.assertEqual(PROMPT_VERSION,'vision-v5')
+        self.assertEqual(PROMPT_VERSION,'vision-v7')
+
+    def test_transcribed_plus_consistent_on_both_sts2_backends(self):
+        from guanyi.vision.profiles import apply_rules
+        for name, before in (("愤怒+", False), ("防御＋", None)):
+            for game, local in (("sts2", True), ("sts2", False), ("generic", False)):
+                with self.subTest(name=name, game=game, local=local):
+                    value = valid_observation()
+                    card = {"name":name, "cost":0, "upgraded":before}
+                    value["hand"] = [card]
+                    changes = apply_rules(value, game, check_enemy_names=local)
+                    if game == "sts2":
+                        self.assertIs(card["upgraded"], True)
+                        self.assertEqual(changes[0]["previous"], before)
+                    else:
+                        self.assertIs(card["upgraded"], before)
 
     def test_03_upgraded_suffix_resolves_base_target_rule(self):
         adapter=Sts2AnalysisAdapter()

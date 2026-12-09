@@ -91,7 +91,9 @@ Copy-Item .env.example .env
 
 ## 模型说明
 
-运行时决策模型调用名为 `deepseek-flash`。旧名称
+桌面「游戏画面识别」默认通过本机 llama.cpp 运行 Qwen3.5-4B，从游戏截图提取局面。玩家核对后，可让同一模型读取确认后的文本并建议下一步。识图和操作分析均可单独切换到云端。服务启动命令和复测步骤见[本地模型部署与训练指南](docs/本地模型部署与训练指南.md)。
+
+云端模型调用名为 `deepseek-flash`。旧名称
 `deepseek-v4-flash` / `deepseek-v4-flash-vision-exp` 为别名，
 实际由 DeepSeek-V4.1-Flash 提供服务，按 Flash 价格计费。
 

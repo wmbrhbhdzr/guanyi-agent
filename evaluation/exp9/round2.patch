@@ -1,0 +1,15 @@
+--- a/guanyi/app/analysis_service.py
++++ b/guanyi/app/analysis_service.py
+@@ -124,8 +124,11 @@
+             self.retriever=Retriever(kb_dir=str(Path(__file__).resolve().parents[2]/"knowledge"))
+         cards = [(c["name"].rstrip("+＋"), "铁甲战士 · 卡牌")
+                  for c in payload["hand"] or [] if c.get("name")]
++        statuses = [(s["name"], "机制 · 关键词与状态")
++                    for owner in [payload["player"], *(payload["enemies"] or [])]
++                    for s in owner.get("statuses") or [] if s.get("name")]
+         sources = []
+-        for name, section in dict.fromkeys(cards):
++        for name, section in dict.fromkeys(cards + statuses):
+             hits = self.retriever.search(name, top_k=6)
+             for hit in hits.get("hits", []) if hits.get("ok") else []:
+                 title = hit["title"]

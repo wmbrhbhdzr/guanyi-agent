@@ -4,7 +4,7 @@ import base64
 import hashlib
 import io
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -22,6 +22,7 @@ class ImageFrame:
     original_size: tuple
     size: tuple
     source_sha256: str
+    source_bytes: bytes = field(default=b"", repr=False, compare=False)
 
     @property
     def sha256(self):
@@ -36,8 +37,19 @@ class ImageFrame:
                 "submitted_size": list(self.size), "source_sha256": self.source_sha256,
                 "submitted_sha256": self.sha256, "submitted_bytes": len(self.png)}
 
+    def native_image(self):
+        """Same-frame RGB source, in the same EXIF orientation as the preview."""
+        with Image.open(io.BytesIO(self.source_bytes or self.png)) as source:
+            oriented = ImageOps.exif_transpose(source)
+            if oriented.mode == "RGB":
+                return oriented
+            oriented = oriented.convert("RGBA")
+        image = Image.new("RGB", oriented.size, "white")
+        image.paste(oriented, mask=oriented.getchannel("A"))
+        return image
 
-def prepare_image(path, max_edge=MAX_EDGE):
+
+def prepare_image(path, max_edge=MAX_EDGE, *, keep_source=False):
     """Limit file/pixel size, apply orientation, remove metadata, encode PNG."""
     try:
         path = Path(path)
@@ -69,7 +81,7 @@ def prepare_image(path, max_edge=MAX_EDGE):
                 buffer = io.BytesIO()
                 image.save(buffer, format="PNG")
         return ImageFrame(buffer.getvalue(), path.name, original_size, image.size,
-                          hashlib.sha256(raw).hexdigest())
+                          hashlib.sha256(raw).hexdigest(), raw if keep_source else b"")
     except ImageInputError:
         raise
     except (OSError, ValueError, TypeError, UnidentifiedImageError,

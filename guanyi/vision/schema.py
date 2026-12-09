@@ -19,6 +19,37 @@ OBSERVATION_EXAMPLE = {
 SCENES = {"combat", "map", "reward", "menu", "unknown"}
 
 
+def observation_response_format():
+    """Constrain small local models to the input contract checked by parse_observation."""
+    def integer(minimum):
+        return {"anyOf":[{"type":"integer", "minimum":minimum, "maximum":1000000}, {"type":"null"}]}
+
+    number = integer(0)
+    positive = integer(1)
+    name = {"type": ["string", "null"], "maxLength": 120}
+
+    def obj(**fields):
+        return {"type": "object", "properties": fields, "required": list(fields),
+                "additionalProperties": False}
+
+    def items(shape, limit, nullable=True):
+        return {"type": ["array", "null"] if nullable else "array", "items": shape, "maxItems": limit}
+
+    statuses = items(obj(name=name, amount=integer(-1000000)), 40)
+    player = obj(hp=number, max_hp=positive, energy=number, max_energy=number, block=number, statuses=statuses)
+    card = obj(name=name, cost={"anyOf":[number, {"const":"X"}]}, upgraded={"type":["boolean","null"]})
+    enemy = obj(name=name, hp=number, max_hp=positive, block=number, intent=name,
+                intent_damage=number, intent_hits=positive, statuses=statuses)
+    tooltip = obj(owner={"enum":["enemy","player","unknown"]}, owner_index={"type":"null"},
+                  title=name, text={"type":["string","null"], "maxLength":500})
+    schema = obj(scene={"enum": sorted(SCENES)}, turn=positive, player=player,
+                 hand=items(card, 30), enemies=items(enemy, 20),
+                 uncertainties=items({"type":"string","maxLength":150}, 8, False),
+                 tooltips=items(tooltip, 20, False))
+    schema["required"].remove("tooltips")  # Pixel-only local pass may omit ambiguous tooltip associations.
+    return {"type":"json_schema", "json_schema":{"name":"observation", "schema":schema, "strict":True}}
+
+
 class ObservationError(ValueError):
     pass
 

@@ -1,0 +1,522 @@
+[
+  {
+    "id": "L01",
+    "revision": 1,
+    "payload": {
+      "scene": "combat",
+      "turn": 2,
+      "player": {
+        "hp": 101,
+        "max_hp": 107,
+        "energy": 3,
+        "max_energy": 3,
+        "block": 0,
+        "statuses": [
+          {
+            "name": "力量",
+            "amount": 2
+          }
+        ]
+      },
+      "hand": [
+        {
+          "name": "耸肩无视",
+          "cost": 1,
+          "upgraded": false
+        },
+        {
+          "name": "打击",
+          "cost": 1,
+          "upgraded": false
+        },
+        {
+          "name": "势不可当",
+          "cost": 2,
+          "upgraded": false
+        },
+        {
+          "name": "打击",
+          "cost": 1,
+          "upgraded": false
+        },
+        {
+          "name": "打击",
+          "cost": 1,
+          "upgraded": false
+        }
+      ],
+      "enemies": [
+        {
+          "name": "外骨骼虫",
+          "hp": 16,
+          "max_hp": 24,
+          "block": 0,
+          "intent": "攻击",
+          "intent_damage": 8,
+          "intent_hits": 1,
+          "statuses": [
+            {
+              "name": "难以杀灭",
+              "amount": 9
+            }
+          ]
+        },
+        {
+          "name": "外骨骼虫",
+          "hp": 25,
+          "max_hp": 25,
+          "block": 0,
+          "intent": "蓝色向上箭头，增益",
+          "intent_damage": null,
+          "intent_hits": null,
+          "statuses": [
+            {
+              "name": "难以杀灭",
+              "amount": 9
+            }
+          ]
+        },
+        {
+          "name": "外骨骼虫",
+          "hp": 19,
+          "max_hp": 28,
+          "block": 0,
+          "intent": "攻击",
+          "intent_damage": 3,
+          "intent_hits": 3,
+          "statuses": [
+            {
+              "name": "难以杀灭",
+              "amount": 9
+            },
+            {
+              "name": "力量",
+              "amount": 2
+            }
+          ]
+        }
+      ],
+      "uncertainties": [
+        "敌人名称按外形匹配，待核对",
+        "第二只外骨骼虫的增益意图效果未知"
+      ],
+      "tooltips": []
+    },
+    "edits": []
+  },
+  {
+    "id": "L02",
+    "revision": 4,
+    "payload": {
+      "scene": "combat",
+      "turn": 3,
+      "player": {
+        "hp": 92,
+        "max_hp": 107,
+        "energy": 4,
+        "max_energy": 3,
+        "block": 0,
+        "statuses": [
+          {
+            "name": "力量",
+            "amount": 2
+          },
+          {
+            "name": "势不可当",
+            "amount": 6
+          }
+        ]
+      },
+      "hand": [
+        {
+          "name": "薪火之源",
+          "cost": 2,
+          "upgraded": false
+        },
+        {
+          "name": "耸肩无视+",
+          "cost": 1,
+          "upgraded": true
+        },
+        {
+          "name": "耸肩无视",
+          "cost": 1,
+          "upgraded": false
+        },
+        {
+          "name": "防御",
+          "cost": 1,
+          "upgraded": false
+        },
+        {
+          "name": "防御",
+          "cost": 1,
+          "upgraded": false
+        }
+      ],
+      "enemies": [
+        {
+          "name": "外骨骼虫",
+          "hp": 10,
+          "max_hp": 24,
+          "block": 0,
+          "intent": "蓝色向上箭头，增益",
+          "intent_damage": null,
+          "intent_hits": null,
+          "statuses": [
+            {
+              "name": "难以杀灭",
+              "amount": 9
+            }
+          ]
+        },
+        {
+          "name": "外骨骼虫",
+          "hp": 25,
+          "max_hp": 25,
+          "block": 0,
+          "intent": "攻击",
+          "intent_damage": 10,
+          "intent_hits": 1,
+          "statuses": [
+            {
+              "name": "难以杀灭",
+              "amount": 9
+            },
+            {
+              "name": "力量",
+              "amount": 2
+            }
+          ]
+        },
+        {
+          "name": "外骨骼虫",
+          "hp": 19,
+          "max_hp": 28,
+          "block": 0,
+          "intent": "攻击",
+          "intent_damage": 10,
+          "intent_hits": 1,
+          "statuses": [
+            {
+              "name": "难以杀灭",
+              "amount": 9
+            },
+            {
+              "name": "力量",
+              "amount": 2
+            }
+          ]
+        }
+      ],
+      "uncertainties": [
+        "玩家血条下方两个状态图标名称未知",
+        "手牌“薪火之源”的升级状态无法确定",
+        "敌人名称按外形匹配，待核对"
+      ],
+      "tooltips": []
+    },
+    "edits": [
+      {
+        "action": "set",
+        "path": [
+          "player",
+          "statuses",
+          1,
+          "name"
+        ],
+        "before": null,
+        "after": "势不可当"
+      },
+      {
+        "action": "set",
+        "path": [
+          "player",
+          "statuses",
+          0,
+          "name"
+        ],
+        "before": null,
+        "after": "力量"
+      },
+      {
+        "action": "set",
+        "path": [
+          "hand",
+          0,
+          "upgraded"
+        ],
+        "before": null,
+        "after": false
+      }
+    ]
+  },
+  {
+    "id": "L03",
+    "revision": 3,
+    "payload": {
+      "scene": "combat",
+      "turn": 4,
+      "player": {
+        "hp": 91,
+        "max_hp": 107,
+        "energy": 4,
+        "max_energy": 4,
+        "block": 0,
+        "statuses": [
+          {
+            "name": "力量",
+            "amount": 2
+          },
+          {
+            "name": "势不可当",
+            "amount": 6
+          },
+          {
+            "name": "薪火之源",
+            "amount": 1
+          }
+        ]
+      },
+      "hand": [
+        {
+          "name": "火焰屏障",
+          "cost": 2,
+          "upgraded": false
+        },
+        {
+          "name": "愤怒+",
+          "cost": 0,
+          "upgraded": true
+        },
+        {
+          "name": "打击",
+          "cost": 1,
+          "upgraded": false
+        },
+        {
+          "name": "愤怒+",
+          "cost": 0,
+          "upgraded": true
+        },
+        {
+          "name": "防御",
+          "cost": 1,
+          "upgraded": false
+        }
+      ],
+      "enemies": [
+        {
+          "name": "外骨骼虫",
+          "hp": 4,
+          "max_hp": 24,
+          "block": 0,
+          "intent": "攻击",
+          "intent_damage": 10,
+          "intent_hits": 1,
+          "statuses": [
+            {
+              "name": "难以杀灭",
+              "amount": 9
+            },
+            {
+              "name": "力量",
+              "amount": 2
+            }
+          ]
+        },
+        {
+          "name": "外骨骼虫",
+          "hp": 19,
+          "max_hp": 25,
+          "block": 0,
+          "intent": "蓝色向上箭头，增益",
+          "intent_damage": null,
+          "intent_hits": null,
+          "statuses": [
+            {
+              "name": "难以杀灭",
+              "amount": 9
+            },
+            {
+              "name": "力量",
+              "amount": 2
+            }
+          ]
+        },
+        {
+          "name": "外骨骼虫",
+          "hp": 19,
+          "max_hp": 28,
+          "block": 0,
+          "intent": "蓝色向上箭头，增益",
+          "intent_damage": null,
+          "intent_hits": null,
+          "statuses": [
+            {
+              "name": "难以杀灭",
+              "amount": 9
+            },
+            {
+              "name": "力量",
+              "amount": 2
+            }
+          ]
+        }
+      ],
+      "uncertainties": [
+        "玩家第二个和第三个状态图标名称未知",
+        "敌人名称按外形匹配，待核对"
+      ],
+      "tooltips": []
+    },
+    "edits": [
+      {
+        "action": "set",
+        "path": [
+          "player",
+          "statuses",
+          1,
+          "name"
+        ],
+        "before": null,
+        "after": "势不可当"
+      },
+      {
+        "action": "set",
+        "path": [
+          "player",
+          "statuses",
+          2,
+          "name"
+        ],
+        "before": null,
+        "after": "薪火之源"
+      }
+    ]
+  },
+  {
+    "id": "L04",
+    "revision": 3,
+    "payload": {
+      "scene": "combat",
+      "turn": 5,
+      "player": {
+        "hp": 91,
+        "max_hp": 107,
+        "energy": 4,
+        "max_energy": 4,
+        "block": 0,
+        "statuses": [
+          {
+            "name": "力量",
+            "amount": 2
+          },
+          {
+            "name": "势不可当",
+            "amount": 6
+          },
+          {
+            "name": "薪火之源",
+            "amount": 1
+          }
+        ]
+      },
+      "hand": [
+        {
+          "name": "打击",
+          "cost": 1,
+          "upgraded": false
+        },
+        {
+          "name": "防御",
+          "cost": 1,
+          "upgraded": false
+        },
+        {
+          "name": "耸肩无视",
+          "cost": 1,
+          "upgraded": false
+        },
+        {
+          "name": "打击",
+          "cost": 1,
+          "upgraded": false
+        },
+        {
+          "name": "耸肩无视+",
+          "cost": 1,
+          "upgraded": true
+        }
+      ],
+      "enemies": [
+        {
+          "name": "外骨骼虫",
+          "hp": 5,
+          "max_hp": 25,
+          "block": 0,
+          "intent": "攻击",
+          "intent_damage": 5,
+          "intent_hits": 3,
+          "statuses": [
+            {
+              "name": "难以杀灭",
+              "amount": 9
+            },
+            {
+              "name": "力量",
+              "amount": 4
+            }
+          ]
+        },
+        {
+          "name": "外骨骼虫",
+          "hp": 4,
+          "max_hp": 28,
+          "block": 0,
+          "intent": "攻击",
+          "intent_damage": 5,
+          "intent_hits": 3,
+          "statuses": [
+            {
+              "name": "难以杀灭",
+              "amount": 9
+            },
+            {
+              "name": "力量",
+              "amount": 4
+            }
+          ]
+        }
+      ],
+      "uncertainties": [
+        "敌人名称按外形匹配，待核对"
+      ],
+      "tooltips": []
+    },
+    "edits": [
+      {
+        "action": "set",
+        "path": [
+          "player",
+          "statuses",
+          1,
+          "name"
+        ],
+        "before": "敏捷",
+        "after": "势不可当"
+      },
+      {
+        "action": "set",
+        "path": [
+          "player",
+          "statuses",
+          2,
+          "name"
+        ],
+        "before": "荆棘",
+        "after": "薪火之源"
+      }
+    ]
+  }
+]

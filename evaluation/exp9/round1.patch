@@ -1,0 +1,30 @@
+--- a/guanyi/app/analysis_service.py
++++ b/guanyi/app/analysis_service.py
+@@ -122,10 +122,23 @@
+         if self.retriever is None:
+             from ..knowledge import Retriever
+             self.retriever=Retriever(kb_dir=str(Path(__file__).resolve().parents[2]/"knowledge"))
+-        query=" ".join(c["name"] for c in payload["hand"] or [] if c["name"])
+-        result=self.retriever.search(query,top_k=3) if query else {"ok":False}
+-        return [{"id":"K%d"%(i+1),"title":h["title"],"source":h.get("source",""),"text":h["text"][:1400]}
+-                for i,h in enumerate(result.get("hits",[]) if result.get("ok") else [])]
++        cards = [(c["name"].rstrip("+＋"), "铁甲战士 · 卡牌")
++                 for c in payload["hand"] or [] if c.get("name")]
++        sources = []
++        for name, section in dict.fromkeys(cards):
++            hits = self.retriever.search(name, top_k=6)
++            for hit in hits.get("hits", []) if hits.get("ok") else []:
++                title = hit["title"]
++                if hit.get("section", section) != section:
++                    continue
++                if title != name and not title.startswith("【" + name + "】"):
++                    continue
++                sources.append({"id": f"K{len(sources)+1}", "title":title,
++                                "source":hit.get("source",""), "text":hit["text"][:1400]})
++                break
++            if len(sources) == 10:
++                break
++        return sources
+ 
+     def run(self, analysis_id):
+         started=time.monotonic(); deadline=started+self.timeout_s

@@ -42,12 +42,12 @@ KB_DIR = os.path.join(ROOT, "knowledge")
 
 #: 覆盖范围：铁甲战士的**基础牌 + 全部普通牌**（日常最常遇到，最适合解释“为什么这样打”），
 #: 再补 3 张有代表性的高级牌。合计约 26 张，符合“条目不用很多”。
-EXTRA_CARDS = ["UPPERCUT", "IMPERVIOUS", "DEMON_FORM"]
+EXTRA_CARDS = ["UPPERCUT", "IMPERVIOUS", "DEMON_FORM", "JUGGERNAUT", "FLAME_BARRIER", "PYRE"]
 #: 需要一并收录的关键词（技能关键词，见 /api/keywords）；None = 全部收录
 KEYWORDS_KEEP = None
 #: 需要收录的增益与减益（解释“为什么这样打更好”的核心概念，id 已按 STS2 实际数据核对）
 POWERS_KEEP = ["VULNERABLE", "WEAK", "STRENGTH", "DEXTERITY", "FRAIL", "THORNS",
-               "DEMON_FORM", "JUGGERNAUT", "REGEN", "BLOCK_NEXT_TURN", "FLAME_BARRIER"]
+               "DEMON_FORM", "JUGGERNAUT", "PYRE", "REGEN", "BLOCK_NEXT_TURN", "FLAME_BARRIER"]
 #: 敌人：自动从“第一章遭遇”里挑（普通 2 + 精英 1 + Boss 1），见 pick_monsters()
 ACT1_PREFIX = "Act 1"
 MONSTER_LIMIT = 6

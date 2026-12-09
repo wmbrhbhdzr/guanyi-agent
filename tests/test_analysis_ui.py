@@ -15,6 +15,20 @@ from test_observation_review import recognition
 
 
 class AnalysisUITests(unittest.TestCase):
+    def test_local_selected_before_open_uses_confirmed_text_and_shows_model(self):
+        client = Client()
+        client.model = "qwen3-1.7b"
+        self.service.local_client = client
+        self.panel.analysis_backend.set("本地")
+        self.panel.open_analysis()
+        self.pump()
+        job = self.service.snapshot(self.view.analysis_id)
+        self.assertEqual((job["backend"], job["image_status"]), ("local", "confirmed_text_only"))
+        self.assertEqual(job["settings"]["model"], client.model)
+        self.assertIn("本地 fake", self.view.status_var.get())
+        self.assertEqual(self.client.messages, [])
+        self.assertEqual([p["type"] for p in client.messages[0][1]["content"]], ["text"])
+
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory(prefix="guanyi-analysis-ui-");self.addCleanup(self.temp.cleanup)
         root=Path(self.temp.name);self.obs=ObservationService(root/"obs");self.client=Client()

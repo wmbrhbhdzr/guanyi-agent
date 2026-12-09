@@ -235,7 +235,7 @@ def cmd_vision(args, service):
     """Pixel-only screenshot recognition; no game state, knowledge or run history."""
     from .app.vision_service import VisionService
     result = VisionService(out_dir=args.vision_dir).recognize(
-        args.image, timeout_s=args.timeout, save=not args.no_save, game=args.game)
+        args.image, timeout_s=args.timeout, save=not args.no_save, game=args.game, backend=args.backend)
     _print(result)
     return 0 if result["ok"] else 2
 
@@ -253,7 +253,7 @@ def cmd_windows(args, service):
             _print({"ok": False, "error": {"code": "window_selection_required",
                     "message": "无法唯一确定游戏窗口，请先用windows --list查看，再用--hwnd指定"}})
             return 2
-        result = window_service.run_once(candidates[0], game=args.game, recognize=args.recognize)
+        result = window_service.run_once(candidates[0], game=args.game, recognize=args.recognize, backend=args.backend)
         _print(result)
         return 0 if result["ok"] else 2
     except CaptureError as exc:
@@ -353,6 +353,7 @@ def build_parser():
     p.add_argument("--no-save", action="store_true", help="仅输出结果，不在本地保存截图或记录")
     p.add_argument("--game", choices=["auto", "generic", "sts2"], default="auto", help="游戏适配，默认按图片可见标题选择")
     p.set_defaults(func=cmd_vision)
+    p.add_argument("--backend", choices=["local","cloud"], default="local", help="识图后端，默认本地 llama.cpp 视觉模型")
 
     p = sub.add_parser("windows", help="检测游戏窗口，默认只采集预览；--recognize才请求模型")
     p.add_argument("--list", action="store_true", help="仅列出窗口与进程元信息")
@@ -360,6 +361,7 @@ def build_parser():
     p.add_argument("--recognize", action="store_true", help="采集后实际请求模型")
     p.add_argument("--game", choices=["auto", "generic", "sts2"], default="auto")
     p.set_defaults(func=cmd_windows)
+    p.add_argument("--backend", choices=["local","cloud"], default="local", help="窗口识图后端，默认本地")
     return parser
 
 

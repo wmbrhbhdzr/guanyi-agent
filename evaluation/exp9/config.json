@@ -1,0 +1,19 @@
+{
+  "base": "37b9b7cc2bdeb2fb851c72bba2838fdcf41960d4",
+  "versions": {
+    "baseline": [],
+    "round1": [
+      "round1.patch"
+    ],
+    "round2": [
+      "round1.patch",
+      "round2.patch"
+    ]
+  },
+  "repeat_cases": [
+    "R06",
+    "R14",
+    "R18"
+  ],
+  "repetitions": 3
+}

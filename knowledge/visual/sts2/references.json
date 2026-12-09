@@ -122,5 +122,31 @@
     "file": "power_poison.webp",
     "source": "https://spire-codex.com/static/images/powers/poison_power.webp",
     "sha256": "bb0aa6e6cdc1944dd3b80107786846e877a397c31351299658a52f4289c1c05e"
+  },
+  {
+    "id": "JUGGERNAUT",
+    "name": "势不可当",
+    "kind": "power",
+    "effect_type": "Buff",
+    "stack_type": "Counter",
+    "allow_negative": null,
+    "description": "每当你获得[gold]格挡[/gold]时，对随机敌人造成[blue]6[/blue]点伤害。",
+    "file": "power_juggernaut.webp",
+    "source": "https://spire-codex.com/static/images/powers/juggernaut_power.webp",
+    "sha256": "0c591c80d3038ba2eb1ead5d303159c90be72164883afa05114157b39b31c394",
+    "metadata_source": "https://github.com/ptrlrd/spire-codex/blob/a21551eda6a00159155988bcea3b95e8d39fb836/data/zhs/powers.json"
+  },
+  {
+    "id": "PYRE",
+    "name": "薪火之源",
+    "kind": "power",
+    "effect_type": "Buff",
+    "stack_type": "Counter",
+    "allow_negative": null,
+    "description": "在每回合开始时获得[energy:1]。",
+    "file": "power_pyre.webp",
+    "source": "https://spire-codex.com/static/images/powers/pyre_power.webp",
+    "sha256": "f56c21eddfda9ee5e5091aa1118f3b07ec0fae4819029a8c69fc1ff6e4144eec",
+    "metadata_source": "https://github.com/ptrlrd/spire-codex/blob/a21551eda6a00159155988bcea3b95e8d39fb836/data/zhs/powers.json"
   }
 ]

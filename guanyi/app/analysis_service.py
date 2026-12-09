@@ -13,6 +13,7 @@ from pathlib import Path
 
 from ..agent.runtime import wait_call
 from ..ai.llm_client import LlmClient
+from ..ai.llamacpp import LlamaCppTextClient
 from ..analysis import config
 from ..analysis.sts2 import Sts2AnalysisAdapter, parse_proposal, proposal_summary
 from ..core.errors import ValidationError, StorageError
@@ -22,15 +23,19 @@ from .observation_service import timestamp
 
 
 class AnalysisService:
-    def __init__(self, observations, client=None, retriever=None, out_dir="data/analysis", timeout_s=config.TIMEOUT_S):
+    def __init__(self, observations, client=None, retriever=None, out_dir="data/analysis", timeout_s=config.TIMEOUT_S, local_client=None):
         self.observations=observations
         self.client=client if client is not None else LlmClient(model=config.MODEL, max_tokens=config.MAX_TOKENS)
+        self.local_client = local_client if local_client is not None else LlamaCppTextClient()
         self.retriever=retriever
         self.out_dir=Path(out_dir); self.timeout_s=timeout_s
         if not math.isfinite(timeout_s) or timeout_s<=0: raise ValueError("分析等待时间必须大于0")
         self._jobs={}; self._lock=threading.RLock();self._cancels={}
 
-    def start(self, observation_id):
+    def start(self, observation_id, backend="cloud"):
+        if backend not in ("local", "cloud"):
+            raise ValidationError("请选择本地或云端分析")
+        client = self.local_client if backend == "local" else self.client
         confirmed=self.observations.confirmed_input(observation_id)
         with self._lock:
             if any(j["state"] in ("queued","running") and j["observation_id"]==observation_id for j in self._jobs.values()):
@@ -38,7 +43,7 @@ class AnalysisService:
             job={"analysis_id":"analysis-"+uuid.uuid4().hex,"observation_id":observation_id,
                  "observation_revision":confirmed["revision"],"run_id":confirmed["run_id"],"game":confirmed["game"],
                  "state":"queued","created_at":timestamp(),"updated_at":timestamp(),"input":confirmed,
-                 "prompt_version":config.PROMPT_VERSION,"settings":{"model":config.MODEL,"max_tokens":config.MAX_TOKENS,
+                 "backend":backend, "prompt_version":config.PROMPT_VERSION,"settings":{"model":getattr(client,"model",config.MODEL),"max_tokens":getattr(client,"max_tokens",config.MAX_TOKENS),
                  "thinking":"disabled","timeout_s":self.timeout_s},"sources":[],"proposal":None,
                  "candidate":None,"summary":"","check":None,"error":None,"usage":{},"cost":{},"elapsed_ms":0}
             self._jobs[job["analysis_id"]]=job
@@ -122,10 +127,26 @@ class AnalysisService:
         if self.retriever is None:
             from ..knowledge import Retriever
             self.retriever=Retriever(kb_dir=str(Path(__file__).resolve().parents[2]/"knowledge"))
-        query=" ".join(c["name"] for c in payload["hand"] or [] if c["name"])
-        result=self.retriever.search(query,top_k=3) if query else {"ok":False}
-        return [{"id":"K%d"%(i+1),"title":h["title"],"source":h.get("source",""),"text":h["text"][:1400]}
-                for i,h in enumerate(result.get("hits",[]) if result.get("ok") else [])]
+        cards = [(c["name"].rstrip("+＋"), "铁甲战士 · 卡牌")
+                 for c in payload["hand"] or [] if c.get("name")]
+        statuses = [(s["name"], "机制 · 关键词与状态")
+                    for owner in [payload["player"], *(payload["enemies"] or [])]
+                    for s in owner.get("statuses") or [] if s.get("name")]
+        sources = []
+        for name, section in dict.fromkeys(cards + statuses):
+            hits = self.retriever.search(name, top_k=6)
+            for hit in hits.get("hits", []) if hits.get("ok") else []:
+                title = hit["title"]
+                if hit.get("section", section) != section:
+                    continue
+                if title != name and not title.startswith("【" + name + "】"):
+                    continue
+                sources.append({"id": f"K{len(sources)+1}", "title":title,
+                                "source":hit.get("source",""), "text":hit["text"][:1400]})
+                break
+            if len(sources) == 10:
+                break
+        return sources
 
     def run(self, analysis_id):
         started=time.monotonic(); deadline=started+self.timeout_s
@@ -134,6 +155,8 @@ class AnalysisService:
             if job["state"]!="queued": return copy.deepcopy(job)
             job.update(state="running",updated_at=timestamp()); self._persist(job)
             confirmed=copy.deepcopy(job["input"])
+            local = job["backend"] == "local"
+            client = self.local_client if local else self.client
         try:
             payload=confirmed["payload"]
             if confirmed["game"]!="sts2":
@@ -144,11 +167,12 @@ class AnalysisService:
             sources=self._sources(payload)
             if not sources:
                 return self._finish(analysis_id,"insufficient",started,summary="资料库没有命中当前手牌，不能据此编造效果。可修改局面或转人工处理。")
+            payload = adapter.reviewed_payload(payload, confirmed.get("edits", []))
             content=[{"type":"text","text":json.dumps({"visual_observation":payload,
                         "public_target_rules":adapter.context(payload),"knowledge":sources},ensure_ascii=False)}]
             source=confirmed["source"]; path=source.get("image_path")
-            image_status="manual_or_unavailable"
-            if path:
+            image_status="confirmed_text_only" if local else "manual_or_unavailable"
+            if path and not local:
                 frame=prepare_image(path)
                 expected=(source.get("image") or {}).get("submitted_sha256")
                 if expected and frame.sha256!=expected:
@@ -163,8 +187,8 @@ class AnalysisService:
                 job.update(sources=sources,image_status=image_status,input_hash=hashlib.sha256(
                     json.dumps(payload,sort_keys=True,ensure_ascii=False).encode()).hexdigest())
                 self._persist(job)
-            llm=wait_call(lambda:self.client.chat(messages,temperature=0,thinking={"type":"disabled"},
-                    max_tokens=config.MAX_TOKENS,timeout=self.timeout_s,deadline=deadline,cancel=self._cancels[analysis_id]),deadline-time.monotonic())
+            llm=wait_call(lambda:client.chat(messages,temperature=0,thinking={"type":"disabled"},
+                    max_tokens=job["settings"]["max_tokens"],timeout=self.timeout_s,deadline=deadline,cancel=self._cancels[analysis_id]),deadline-time.monotonic())
             # Do not mutate terminal/cancelled jobs even if a request eventually returns.
             if self.snapshot(analysis_id)["state"]=="cancelled": return self.snapshot(analysis_id)
             metadata={"usage":llm.usage,"cost":llm.cost,"model":llm.model,"finish_reason":llm.finish_reason,
@@ -173,7 +197,14 @@ class AnalysisService:
                 return self._finish(analysis_id,"failed",started,error={"code":"model_refusal","message":"模型未提供此次分析，可转人工记录。"},
                                     summary="模型未提供建议；原局面保留，可手工记录实际操作。",**metadata)
             if not llm.ok or llm.finish_reason=="length":
-                error=model_error(llm,config.MAX_TOKENS)
+                error=model_error(llm,job["settings"]["max_tokens"])
+                if local:
+                    error["message"] = {
+                        "network_error":"连接不到本地模型。请按《本地模型部署与训练指南》第 1 节启动 llama-server，确认 18080 端口就绪后重试。",
+                        "output_limit":"本地模型输出达到长度上限。",
+                        "timeout":"本地模型响应超时。",
+                    }.get(error["code"], "本地模型请求失败：" + (llm.error or {}).get("message", error["code"]))
+                    error["action"] = "查看本地 llama-server 的状态和日志。"
                 return self._finish(analysis_id,"timeout" if error["code"]=="timeout" else "failed",started,
                                     error=error,summary=error["message"],**metadata)
             try: proposal=parse_proposal(llm.text)
@@ -189,7 +220,7 @@ class AnalysisService:
             return self._finish(analysis_id,"abstained" if proposal["action"]=="abstain" else "succeeded",started,
                                 proposal=proposal,candidate=proposal,check=check,summary=summary,**metadata)
         except TimeoutError:
-            return self._finish(analysis_id,"timeout",started,summary="分析等待超时，可重新分析或转人工处理；远端可能仍计费。",
+            return self._finish(analysis_id,"timeout",started,summary="分析等待超时，可重新分析或转人工处理。",
                                 error={"code":"timeout","message":"分析等待时间已到，不采用迟到结果"})
         except Exception:
             return self._finish(analysis_id,"failed",started,summary="分析未完成，请检查来源图片或本地资料；可回到核对页修改。",

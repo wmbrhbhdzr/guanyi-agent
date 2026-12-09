@@ -187,5 +187,26 @@
     "target": "RandomEnemy",
     "unplayable": false,
     "source": "https://spire-codex.com/api/cards?lang=zhs#SWORD_BOOMERANG"
+  },
+  {
+    "id": "JUGGERNAUT",
+    "name": "势不可当",
+    "target": "Self",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#JUGGERNAUT"
+  },
+  {
+    "id": "FLAME_BARRIER",
+    "name": "火焰屏障",
+    "target": "Self",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#FLAME_BARRIER"
+  },
+  {
+    "id": "PYRE",
+    "name": "薪火之源",
+    "target": "Self",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#PYRE"
   }
 ]

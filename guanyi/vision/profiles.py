@@ -1,11 +1,14 @@
 """Game-specific visual conventions and public identity reference images."""
 
 import json
+import re
 from pathlib import Path
 
 from .images import prepare_image
 
 ROOT = Path(__file__).resolve().parents[2]
+INTENT_AND_UPGRADE = """逐只看敌人头顶，记录可见意图：红剑及数字表示攻击；D×N要分别抄单次伤害D和次数N，清晰完整的单个数字表示攻击1次。蓝色向上箭头可记为增益；没有攻击数字时，伤害和次数都填null。只看得出图标时仍写可见图形，遮挡或看不清才留未知。
+先抄完整牌名。名称末尾可见+或＋时，name必须带这个后缀，upgraded同时填true。只有名称及末尾完整且没有升级标记时才可填false。玩家血条下方区域完整且没有图标时statuses填[]；不要把手牌、牌费或敌人的状态填到玩家状态里。"""
 PROFILE_RULES = """当前由用户选择《杀戮尖塔2》适配。以下为该游戏显示约定，不是对局真值：
 战斗中攻击意图的数字若完整可见，只有伤害D、没有×N，表示单次攻击，intent_hits=1；D×N则分别填D和N。
 玩家或敌人的血条周围区域完整可见且没有格挡盾牌/数值时，block=0；被遮挡、裁掉或图标不清才填null。
@@ -22,6 +25,7 @@ PROFILE_RULES = """当前由用户选择《杀戮尖塔2》适配。以下为该
 上述由显示约定可以确定的0、单次攻击1，以及不可打出牌没有费用，均不是“不确定”；
 只有真实被遮挡、模糊或效果未展示时才列入uncertainties。参考图匹配名称可注明“外形匹配，待核对”。
 状态证据包括血条下方图标和悬停详情窗口；必须优先读取悬停窗口的标题、说明与其中数值。
+玩家血条下的图标要逐个与参考图比较，特别注意势不可当、薪火之源与敏捷、荆棘之间的区别。区分不清时只记录可见数字，名称留空等玩家悬停核对。
 例如详情说明“受到的所有伤害和生命减少效果不会超过N点”，该状态amount=N；不是把N称作层数。
 根据窗口位置、指向、鼠标和对应血条确定详情所属敌人；同名敌人不一定有相同状态，不能只因同名而复制详情到所有敌人。
 其他敌人必须分别查看血条下的图标及数字；若图标与悬停标题旁图标一致，可用本张图的配对关系认出其名称。
@@ -42,12 +46,25 @@ def load_references(game):
             for entry in entries]
 
 
-def apply_rules(value, game):
+def apply_rules(value, game, *, check_enemy_names=False):
     """Keep normalization traceable; never overwrite historical raw responses."""
     changes = []
     if game == "sts2":
         references = json.loads((ROOT / "knowledge/visual/sts2/references.json").read_text(encoding="utf-8"))
         powers = {r["name"]: r for r in references if r.get("kind") == "power"}
+        if check_enemy_names:
+            monster_names = {r["name"] for r in references if r.get("kind") != "power"}
+            for i, enemy in enumerate(value["enemies"] or []):
+                name = enemy["name"]
+                reason = None
+                if name in powers and name not in monster_names:
+                    reason = "模型把已知状态当作敌人名，需悬停核对本名"
+                elif name and re.fullmatch(r"E[1-9][0-9]*", name.strip(), re.IGNORECASE):
+                    reason = "模型抄入了状态栏局部图的敌人序号，需悬停核对本名"
+                if reason:
+                    enemy["name"] = None
+                    changes.append({"field":f"enemies[{i}].name", "previous":name,
+                                    "reason":reason})
         for owner in [value["player"]] + (value["enemies"] or []):
             for status in owner.get("statuses") or []:
                 rule = powers.get(status["name"])
@@ -57,6 +74,10 @@ def apply_rules(value, game):
         rules = json.loads((ROOT / "knowledge/visual/sts2/card_rules.json").read_text(encoding="utf-8"))
         by_name = {rule["name"]: rule for rule in rules}
         for index, card in enumerate(value["hand"] or []):
+            if (card["name"] or "").rstrip().endswith(("+", "＋")) and card["upgraded"] is not True:
+                changes.append({"field":f"hand[{index}].upgraded", "previous":card["upgraded"],
+                                "reason":"转录的牌名末尾有升级标记"})
+                card["upgraded"] = True
             if card["name"] in by_name:
                 rule = by_name[card["name"]]
                 before = card["cost"]

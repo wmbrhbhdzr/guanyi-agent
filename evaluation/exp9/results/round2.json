@@ -1,0 +1,2101 @@
+{
+  "version": "round2",
+  "base": "37b9b7cc2bdeb2fb851c72bba2838fdcf41960d4",
+  "model_calls": 0,
+  "case_file_sha256": "b28a65c44cd668ef9fa4d86bb0ce3633671a7c5d2d3ff2f89d68ea84c5c49bb3",
+  "service_sha256": "aa7c7e3eda02a110f628a11745da99e970063470f5cf36bc8f5c35950e243933",
+  "cases": [
+    {
+      "id": "R01",
+      "task_id": "round2-R01-1",
+      "input": {
+        "hand": [
+          {
+            "name": "打击"
+          }
+        ],
+        "player": {
+          "statuses": []
+        },
+        "enemies": []
+      },
+      "expected": [
+        "卡牌/打击"
+      ],
+      "trace": [
+        {
+          "query": "打击",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#10",
+              "【完美打击】PERFECTED_STRIKE",
+              1.15
+            ],
+            [
+              "铁甲战士-卡牌#01",
+              "【打击】STRIKE_IRONCLAD",
+              1.0393
+            ],
+            [
+              "铁甲战士-卡牌#06",
+              "【剑柄打击】POMMEL_STRIKE",
+              0.9456
+            ],
+            [
+              "铁甲战士-卡牌#07",
+              "【双重打击】TWIN_STRIKE",
+              0.9297
+            ],
+            [
+              "铁甲战士-卡牌#22",
+              "【预备打击】SETUP_STRIKE",
+              0.8436
+            ]
+          ]
+        }
+      ],
+      "output": [
+        {
+          "id": "K1",
+          "title": "【打击】STRIKE_IRONCLAD",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=STRIKE_IRONCLAD，版权 Mega Crit Games）",
+          "text": "## 【打击】STRIKE_IRONCLAD\n\n- 基本：费用 1　类型 攻击　稀有度 基础　目标 单体敌人\n- 效果：造成6点伤害。\n- 数值：伤害 6\n- 升级后：造成9点伤害。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=STRIKE_IRONCLAD，版权 Mega Crit Games）\n"
+        }
+      ],
+      "error": null,
+      "manual_review": null,
+      "elapsed_ms": 0.161,
+      "actual": [
+        "卡牌/打击"
+      ],
+      "passed": true
+    },
+    {
+      "id": "R02",
+      "task_id": "round2-R02-1",
+      "input": {
+        "hand": [
+          {
+            "name": "打击"
+          },
+          {
+            "name": "防御"
+          },
+          {
+            "name": "痛击"
+          }
+        ],
+        "player": {
+          "statuses": []
+        },
+        "enemies": []
+      },
+      "expected": [
+        "卡牌/打击",
+        "卡牌/防御",
+        "卡牌/痛击"
+      ],
+      "trace": [
+        {
+          "query": "打击",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#10",
+              "【完美打击】PERFECTED_STRIKE",
+              1.15
+            ],
+            [
+              "铁甲战士-卡牌#01",
+              "【打击】STRIKE_IRONCLAD",
+              1.0393
+            ],
+            [
+              "铁甲战士-卡牌#06",
+              "【剑柄打击】POMMEL_STRIKE",
+              0.9456
+            ],
+            [
+              "铁甲战士-卡牌#07",
+              "【双重打击】TWIN_STRIKE",
+              0.9297
+            ],
+            [
+              "铁甲战士-卡牌#22",
+              "【预备打击】SETUP_STRIKE",
+              0.8436
+            ]
+          ]
+        },
+        {
+          "query": "防御",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#02",
+              "【防御】DEFEND_IRONCLAD",
+              1.15
+            ],
+            [
+              "第一章-敌人#02",
+              "【劫掠者斧手】AXE_RUBY_RAIDER",
+              0.8723
+            ]
+          ]
+        },
+        {
+          "query": "痛击",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#03",
+              "【痛击】BASH",
+              1.15
+            ]
+          ]
+        }
+      ],
+      "output": [
+        {
+          "id": "K1",
+          "title": "【打击】STRIKE_IRONCLAD",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=STRIKE_IRONCLAD，版权 Mega Crit Games）",
+          "text": "## 【打击】STRIKE_IRONCLAD\n\n- 基本：费用 1　类型 攻击　稀有度 基础　目标 单体敌人\n- 效果：造成6点伤害。\n- 数值：伤害 6\n- 升级后：造成9点伤害。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=STRIKE_IRONCLAD，版权 Mega Crit Games）\n"
+        },
+        {
+          "id": "K2",
+          "title": "【防御】DEFEND_IRONCLAD",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=DEFEND_IRONCLAD，版权 Mega Crit Games）",
+          "text": "## 【防御】DEFEND_IRONCLAD\n\n- 基本：费用 1　类型 技能　稀有度 基础　目标 自己\n- 效果：获得5点格挡。\n- 数值：格挡 5\n- 升级后：获得8点格挡。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=DEFEND_IRONCLAD，版权 Mega Crit Games）\n"
+        },
+        {
+          "id": "K3",
+          "title": "【痛击】BASH",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=BASH，版权 Mega Crit Games）",
+          "text": "## 【痛击】BASH\n\n- 基本：费用 2　类型 攻击　稀有度 基础　目标 单体敌人\n- 效果：造成8点伤害。 给予2层易伤。\n- 数值：伤害 8\n- 施加：易伤 2 层\n- 升级后：造成10点伤害。 给予3层易伤。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=BASH，版权 Mega Crit Games）\n"
+        }
+      ],
+      "error": null,
+      "manual_review": null,
+      "elapsed_ms": 0.348,
+      "actual": [
+        "卡牌/打击",
+        "卡牌/防御",
+        "卡牌/痛击"
+      ],
+      "passed": true
+    },
+    {
+      "id": "R03",
+      "task_id": "round2-R03-1",
+      "input": {
+        "hand": [
+          {
+            "name": "打击"
+          },
+          {
+            "name": "打击"
+          }
+        ],
+        "player": {
+          "statuses": []
+        },
+        "enemies": []
+      },
+      "expected": [
+        "卡牌/打击"
+      ],
+      "trace": [
+        {
+          "query": "打击",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#10",
+              "【完美打击】PERFECTED_STRIKE",
+              1.15
+            ],
+            [
+              "铁甲战士-卡牌#01",
+              "【打击】STRIKE_IRONCLAD",
+              1.0393
+            ],
+            [
+              "铁甲战士-卡牌#06",
+              "【剑柄打击】POMMEL_STRIKE",
+              0.9456
+            ],
+            [
+              "铁甲战士-卡牌#07",
+              "【双重打击】TWIN_STRIKE",
+              0.9297
+            ],
+            [
+              "铁甲战士-卡牌#22",
+              "【预备打击】SETUP_STRIKE",
+              0.8436
+            ]
+          ]
+        }
+      ],
+      "output": [
+        {
+          "id": "K1",
+          "title": "【打击】STRIKE_IRONCLAD",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=STRIKE_IRONCLAD，版权 Mega Crit Games）",
+          "text": "## 【打击】STRIKE_IRONCLAD\n\n- 基本：费用 1　类型 攻击　稀有度 基础　目标 单体敌人\n- 效果：造成6点伤害。\n- 数值：伤害 6\n- 升级后：造成9点伤害。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=STRIKE_IRONCLAD，版权 Mega Crit Games）\n"
+        }
+      ],
+      "error": null,
+      "manual_review": null,
+      "elapsed_ms": 0.157,
+      "actual": [
+        "卡牌/打击"
+      ],
+      "passed": true
+    },
+    {
+      "id": "R04",
+      "task_id": "round2-R04-1",
+      "input": {
+        "hand": [
+          {
+            "name": "防御+"
+          }
+        ],
+        "player": {
+          "statuses": []
+        },
+        "enemies": []
+      },
+      "expected": [
+        "卡牌/防御"
+      ],
+      "trace": [
+        {
+          "query": "防御",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#02",
+              "【防御】DEFEND_IRONCLAD",
+              1.15
+            ],
+            [
+              "第一章-敌人#02",
+              "【劫掠者斧手】AXE_RUBY_RAIDER",
+              0.8723
+            ]
+          ]
+        }
+      ],
+      "output": [
+        {
+          "id": "K1",
+          "title": "【防御】DEFEND_IRONCLAD",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=DEFEND_IRONCLAD，版权 Mega Crit Games）",
+          "text": "## 【防御】DEFEND_IRONCLAD\n\n- 基本：费用 1　类型 技能　稀有度 基础　目标 自己\n- 效果：获得5点格挡。\n- 数值：格挡 5\n- 升级后：获得8点格挡。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=DEFEND_IRONCLAD，版权 Mega Crit Games）\n"
+        }
+      ],
+      "error": null,
+      "manual_review": null,
+      "elapsed_ms": 0.136,
+      "actual": [
+        "卡牌/防御"
+      ],
+      "passed": true
+    },
+    {
+      "id": "R05",
+      "task_id": "round2-R05-1",
+      "input": {
+        "hand": [
+          {
+            "name": "痛击＋"
+          }
+        ],
+        "player": {
+          "statuses": []
+        },
+        "enemies": []
+      },
+      "expected": [
+        "卡牌/痛击"
+      ],
+      "trace": [
+        {
+          "query": "痛击",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#03",
+              "【痛击】BASH",
+              1.15
+            ]
+          ]
+        }
+      ],
+      "output": [
+        {
+          "id": "K1",
+          "title": "【痛击】BASH",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=BASH，版权 Mega Crit Games）",
+          "text": "## 【痛击】BASH\n\n- 基本：费用 2　类型 攻击　稀有度 基础　目标 单体敌人\n- 效果：造成8点伤害。 给予2层易伤。\n- 数值：伤害 8\n- 施加：易伤 2 层\n- 升级后：造成10点伤害。 给予3层易伤。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=BASH，版权 Mega Crit Games）\n"
+        }
+      ],
+      "error": null,
+      "manual_review": null,
+      "elapsed_ms": 0.127,
+      "actual": [
+        "卡牌/痛击"
+      ],
+      "passed": true
+    },
+    {
+      "id": "R06",
+      "task_id": "round2-R06-1",
+      "input": {
+        "hand": [
+          {
+            "name": "剑柄打击"
+          },
+          {
+            "name": "打击"
+          }
+        ],
+        "player": {
+          "statuses": []
+        },
+        "enemies": []
+      },
+      "expected": [
+        "卡牌/剑柄打击",
+        "卡牌/打击"
+      ],
+      "trace": [
+        {
+          "query": "剑柄打击",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#06",
+              "【剑柄打击】POMMEL_STRIKE",
+              1.15
+            ],
+            [
+              "铁甲战士-卡牌#10",
+              "【完美打击】PERFECTED_STRIKE",
+              0.3616
+            ],
+            [
+              "铁甲战士-卡牌#01",
+              "【打击】STRIKE_IRONCLAD",
+              0.3342
+            ],
+            [
+              "铁甲战士-卡牌#07",
+              "【双重打击】TWIN_STRIKE",
+              0.3092
+            ],
+            [
+              "铁甲战士-卡牌#22",
+              "【预备打击】SETUP_STRIKE",
+              0.2902
+            ]
+          ]
+        },
+        {
+          "query": "打击",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#10",
+              "【完美打击】PERFECTED_STRIKE",
+              1.15
+            ],
+            [
+              "铁甲战士-卡牌#01",
+              "【打击】STRIKE_IRONCLAD",
+              1.0393
+            ],
+            [
+              "铁甲战士-卡牌#06",
+              "【剑柄打击】POMMEL_STRIKE",
+              0.9456
+            ],
+            [
+              "铁甲战士-卡牌#07",
+              "【双重打击】TWIN_STRIKE",
+              0.9297
+            ],
+            [
+              "铁甲战士-卡牌#22",
+              "【预备打击】SETUP_STRIKE",
+              0.8436
+            ]
+          ]
+        }
+      ],
+      "output": [
+        {
+          "id": "K1",
+          "title": "【剑柄打击】POMMEL_STRIKE",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=POMMEL_STRIKE，版权 Mega Crit Games）",
+          "text": "## 【剑柄打击】POMMEL_STRIKE\n\n- 基本：费用 1　类型 攻击　稀有度 普通　目标 单体敌人\n- 效果：造成9点伤害。 抽1张牌。\n- 数值：伤害 9，抽牌 1\n- 升级后：造成10点伤害。 抽2张牌。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=POMMEL_STRIKE，版权 Mega Crit Games）\n"
+        },
+        {
+          "id": "K2",
+          "title": "【打击】STRIKE_IRONCLAD",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=STRIKE_IRONCLAD，版权 Mega Crit Games）",
+          "text": "## 【打击】STRIKE_IRONCLAD\n\n- 基本：费用 1　类型 攻击　稀有度 基础　目标 单体敌人\n- 效果：造成6点伤害。\n- 数值：伤害 6\n- 升级后：造成9点伤害。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=STRIKE_IRONCLAD，版权 Mega Crit Games）\n"
+        }
+      ],
+      "error": null,
+      "manual_review": null,
+      "elapsed_ms": 0.291,
+      "actual": [
+        "卡牌/剑柄打击",
+        "卡牌/打击"
+      ],
+      "passed": true
+    },
+    {
+      "id": "R07",
+      "task_id": "round2-R07-1",
+      "input": {
+        "hand": [
+          {
+            "name": "余烬"
+          },
+          {
+            "name": "痛击"
+          },
+          {
+            "name": "防御"
+          },
+          {
+            "name": "坚毅"
+          }
+        ],
+        "player": {
+          "statuses": []
+        },
+        "enemies": []
+      },
+      "expected": [
+        "卡牌/余烬",
+        "卡牌/痛击",
+        "卡牌/防御",
+        "卡牌/坚毅"
+      ],
+      "trace": [
+        {
+          "query": "余烬",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#04",
+              "【余烬】CINDER",
+              1.15
+            ]
+          ]
+        },
+        {
+          "query": "痛击",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#03",
+              "【痛击】BASH",
+              1.15
+            ]
+          ]
+        },
+        {
+          "query": "防御",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#02",
+              "【防御】DEFEND_IRONCLAD",
+              1.15
+            ],
+            [
+              "第一章-敌人#02",
+              "【劫掠者斧手】AXE_RUBY_RAIDER",
+              0.8723
+            ]
+          ]
+        },
+        {
+          "query": "坚毅",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#08",
+              "【坚毅】TRUE_GRIT",
+              1.15
+            ]
+          ]
+        }
+      ],
+      "output": [
+        {
+          "id": "K1",
+          "title": "【余烬】CINDER",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=CINDER，版权 Mega Crit Games）",
+          "text": "## 【余烬】CINDER\n\n- 基本：费用 2　类型 攻击　稀有度 普通　目标 单体敌人\n- 效果：造成18点伤害。 随机消耗1张牌。\n- 数值：伤害 18\n- 升级后：造成24点伤害。 随机消耗1张牌。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=CINDER，版权 Mega Crit Games）\n"
+        },
+        {
+          "id": "K2",
+          "title": "【痛击】BASH",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=BASH，版权 Mega Crit Games）",
+          "text": "## 【痛击】BASH\n\n- 基本：费用 2　类型 攻击　稀有度 基础　目标 单体敌人\n- 效果：造成8点伤害。 给予2层易伤。\n- 数值：伤害 8\n- 施加：易伤 2 层\n- 升级后：造成10点伤害。 给予3层易伤。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=BASH，版权 Mega Crit Games）\n"
+        },
+        {
+          "id": "K3",
+          "title": "【防御】DEFEND_IRONCLAD",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=DEFEND_IRONCLAD，版权 Mega Crit Games）",
+          "text": "## 【防御】DEFEND_IRONCLAD\n\n- 基本：费用 1　类型 技能　稀有度 基础　目标 自己\n- 效果：获得5点格挡。\n- 数值：格挡 5\n- 升级后：获得8点格挡。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=DEFEND_IRONCLAD，版权 Mega Crit Games）\n"
+        },
+        {
+          "id": "K4",
+          "title": "【坚毅】TRUE_GRIT",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=TRUE_GRIT，版权 Mega Crit Games）",
+          "text": "## 【坚毅】TRUE_GRIT\n\n- 基本：费用 1　类型 技能　稀有度 普通　目标 自己\n- 效果：获得7点格挡。 随机消耗1张牌。\n- 数值：格挡 7\n- 升级后：获得9点格挡。 消耗1张牌。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=TRUE_GRIT，版权 Mega Crit Games）\n"
+        }
+      ],
+      "error": null,
+      "manual_review": null,
+      "elapsed_ms": 0.422,
+      "actual": [
+        "卡牌/余烬",
+        "卡牌/痛击",
+        "卡牌/防御",
+        "卡牌/坚毅"
+      ],
+      "passed": true
+    },
+    {
+      "id": "R08",
+      "task_id": "round2-R08-1",
+      "input": {
+        "hand": [
+          {
+            "name": "虚构打击"
+          }
+        ],
+        "player": {
+          "statuses": []
+        },
+        "enemies": []
+      },
+      "expected": [],
+      "trace": [
+        {
+          "query": "虚构打击",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#10",
+              "【完美打击】PERFECTED_STRIKE",
+              1.15
+            ],
+            [
+              "铁甲战士-卡牌#01",
+              "【打击】STRIKE_IRONCLAD",
+              1.0393
+            ],
+            [
+              "铁甲战士-卡牌#06",
+              "【剑柄打击】POMMEL_STRIKE",
+              0.9456
+            ],
+            [
+              "铁甲战士-卡牌#07",
+              "【双重打击】TWIN_STRIKE",
+              0.9297
+            ],
+            [
+              "铁甲战士-卡牌#22",
+              "【预备打击】SETUP_STRIKE",
+              0.8436
+            ]
+          ]
+        }
+      ],
+      "output": [],
+      "error": null,
+      "manual_review": null,
+      "elapsed_ms": 0.177,
+      "actual": [],
+      "passed": true
+    },
+    {
+      "id": "R09",
+      "task_id": "round2-R09-1",
+      "input": {
+        "hand": [
+          {
+            "name": "打击"
+          },
+          {
+            "name": null
+          },
+          {
+            "name": "笨拙"
+          }
+        ],
+        "player": {
+          "statuses": []
+        },
+        "enemies": []
+      },
+      "expected": [
+        "卡牌/打击"
+      ],
+      "trace": [
+        {
+          "query": "打击",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#10",
+              "【完美打击】PERFECTED_STRIKE",
+              1.15
+            ],
+            [
+              "铁甲战士-卡牌#01",
+              "【打击】STRIKE_IRONCLAD",
+              1.0393
+            ],
+            [
+              "铁甲战士-卡牌#06",
+              "【剑柄打击】POMMEL_STRIKE",
+              0.9456
+            ],
+            [
+              "铁甲战士-卡牌#07",
+              "【双重打击】TWIN_STRIKE",
+              0.9297
+            ],
+            [
+              "铁甲战士-卡牌#22",
+              "【预备打击】SETUP_STRIKE",
+              0.8436
+            ]
+          ]
+        },
+        {
+          "query": "笨拙",
+          "top_k": 6,
+          "ok": false,
+          "ranked": []
+        }
+      ],
+      "output": [
+        {
+          "id": "K1",
+          "title": "【打击】STRIKE_IRONCLAD",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=STRIKE_IRONCLAD，版权 Mega Crit Games）",
+          "text": "## 【打击】STRIKE_IRONCLAD\n\n- 基本：费用 1　类型 攻击　稀有度 基础　目标 单体敌人\n- 效果：造成6点伤害。\n- 数值：伤害 6\n- 升级后：造成9点伤害。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=STRIKE_IRONCLAD，版权 Mega Crit Games）\n"
+        }
+      ],
+      "error": null,
+      "manual_review": null,
+      "elapsed_ms": 0.256,
+      "actual": [
+        "卡牌/打击"
+      ],
+      "passed": true
+    },
+    {
+      "id": "R10",
+      "task_id": "round2-R10-1",
+      "input": {
+        "hand": [],
+        "player": {
+          "statuses": []
+        },
+        "enemies": []
+      },
+      "expected": [],
+      "trace": [],
+      "output": [],
+      "error": null,
+      "manual_review": null,
+      "elapsed_ms": 0.002,
+      "actual": [],
+      "passed": true
+    },
+    {
+      "id": "R11",
+      "task_id": "round2-R11-1",
+      "input": {
+        "hand": [
+          {
+            "name": "打击"
+          }
+        ],
+        "player": {
+          "statuses": [
+            {
+              "name": "力量"
+            }
+          ]
+        },
+        "enemies": []
+      },
+      "expected": [
+        "卡牌/打击",
+        "状态/力量"
+      ],
+      "trace": [
+        {
+          "query": "打击",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#10",
+              "【完美打击】PERFECTED_STRIKE",
+              1.15
+            ],
+            [
+              "铁甲战士-卡牌#01",
+              "【打击】STRIKE_IRONCLAD",
+              1.0393
+            ],
+            [
+              "铁甲战士-卡牌#06",
+              "【剑柄打击】POMMEL_STRIKE",
+              0.9456
+            ],
+            [
+              "铁甲战士-卡牌#07",
+              "【双重打击】TWIN_STRIKE",
+              0.9297
+            ],
+            [
+              "铁甲战士-卡牌#22",
+              "【预备打击】SETUP_STRIKE",
+              0.8436
+            ]
+          ]
+        },
+        {
+          "query": "力量",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "机制-关键词与状态#10",
+              "【力量】STRENGTH",
+              1.15
+            ],
+            [
+              "铁甲战士-卡牌#26",
+              "【恶魔形态】DEMON_FORM",
+              0.9011
+            ],
+            [
+              "铁甲战士-卡牌#22",
+              "【预备打击】SETUP_STRIKE",
+              0.8692
+            ],
+            [
+              "机制-关键词与状态#14",
+              "【恶魔形态】DEMON_FORM",
+              0.6084
+            ],
+            [
+              "遗物#02",
+              "【红头骨】RED_SKULL",
+              0.5297
+            ]
+          ]
+        }
+      ],
+      "output": [
+        {
+          "id": "K1",
+          "title": "【打击】STRIKE_IRONCLAD",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=STRIKE_IRONCLAD，版权 Mega Crit Games）",
+          "text": "## 【打击】STRIKE_IRONCLAD\n\n- 基本：费用 1　类型 攻击　稀有度 基础　目标 单体敌人\n- 效果：造成6点伤害。\n- 数值：伤害 6\n- 升级后：造成9点伤害。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=STRIKE_IRONCLAD，版权 Mega Crit Games）\n"
+        },
+        {
+          "id": "K2",
+          "title": "【力量】STRENGTH",
+          "source": "spire-codex `/api/powers?lang=zhs`（id=STRENGTH）",
+          "text": "## 【力量】STRENGTH\n\n- 效果：增加攻击牌造成的伤害值点。\n- 来源：spire-codex `/api/powers?lang=zhs`（id=STRENGTH）\n"
+        }
+      ],
+      "error": null,
+      "manual_review": null,
+      "elapsed_ms": 0.27,
+      "actual": [
+        "卡牌/打击",
+        "状态/力量"
+      ],
+      "passed": true
+    },
+    {
+      "id": "R12",
+      "task_id": "round2-R12-1",
+      "input": {
+        "hand": [
+          {
+            "name": "痛击"
+          }
+        ],
+        "player": {
+          "statuses": []
+        },
+        "enemies": [
+          {
+            "statuses": [
+              {
+                "name": "易伤"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": [
+        "卡牌/痛击",
+        "状态/易伤"
+      ],
+      "trace": [
+        {
+          "query": "痛击",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#03",
+              "【痛击】BASH",
+              1.15
+            ]
+          ]
+        },
+        {
+          "query": "易伤",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "机制-关键词与状态#08",
+              "【易伤】VULNERABLE",
+              1.0759
+            ],
+            [
+              "铁甲战士-卡牌#12",
+              "【战栗】TREMBLE",
+              1.0
+            ],
+            [
+              "铁甲战士-卡牌#03",
+              "【痛击】BASH",
+              0.9213
+            ],
+            [
+              "铁甲战士-卡牌#21",
+              "【闪电霹雳】THUNDERCLAP",
+              0.7742
+            ],
+            [
+              "铁甲战士-卡牌#24",
+              "【上勾拳】UPPERCUT",
+              0.6655
+            ],
+            [
+              "铁甲战士-卡牌#15",
+              "【熔融之拳】MOLTEN_FIST",
+              0.568
+            ]
+          ]
+        }
+      ],
+      "output": [
+        {
+          "id": "K1",
+          "title": "【痛击】BASH",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=BASH，版权 Mega Crit Games）",
+          "text": "## 【痛击】BASH\n\n- 基本：费用 2　类型 攻击　稀有度 基础　目标 单体敌人\n- 效果：造成8点伤害。 给予2层易伤。\n- 数值：伤害 8\n- 施加：易伤 2 层\n- 升级后：造成10点伤害。 给予3层易伤。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=BASH，版权 Mega Crit Games）\n"
+        },
+        {
+          "id": "K2",
+          "title": "【易伤】VULNERABLE",
+          "source": "spire-codex `/api/powers?lang=zhs`（id=VULNERABLE）",
+          "text": "## 【易伤】VULNERABLE\n\n- 效果：若干回合内，受到的攻击伤害增加50%。\n- 来源：spire-codex `/api/powers?lang=zhs`（id=VULNERABLE）\n"
+        }
+      ],
+      "error": null,
+      "manual_review": null,
+      "elapsed_ms": 0.266,
+      "actual": [
+        "卡牌/痛击",
+        "状态/易伤"
+      ],
+      "passed": true
+    },
+    {
+      "id": "R13",
+      "task_id": "round2-R13-1",
+      "input": {
+        "hand": [
+          {
+            "name": "防御"
+          }
+        ],
+        "player": {
+          "statuses": []
+        },
+        "enemies": [
+          {
+            "statuses": [
+              {
+                "name": "虚弱"
+              }
+            ]
+          },
+          {
+            "statuses": [
+              {
+                "name": "虚弱"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": [
+        "卡牌/防御",
+        "状态/虚弱"
+      ],
+      "trace": [
+        {
+          "query": "防御",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#02",
+              "【防御】DEFEND_IRONCLAD",
+              1.15
+            ],
+            [
+              "第一章-敌人#02",
+              "【劫掠者斧手】AXE_RUBY_RAIDER",
+              0.8723
+            ]
+          ]
+        },
+        {
+          "query": "虚弱",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "机制-关键词与状态#09",
+              "【虚弱】WEAK",
+              1.15
+            ],
+            [
+              "铁甲战士-卡牌#24",
+              "【上勾拳】UPPERCUT",
+              0.6031
+            ]
+          ]
+        }
+      ],
+      "output": [
+        {
+          "id": "K1",
+          "title": "【防御】DEFEND_IRONCLAD",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=DEFEND_IRONCLAD，版权 Mega Crit Games）",
+          "text": "## 【防御】DEFEND_IRONCLAD\n\n- 基本：费用 1　类型 技能　稀有度 基础　目标 自己\n- 效果：获得5点格挡。\n- 数值：格挡 5\n- 升级后：获得8点格挡。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=DEFEND_IRONCLAD，版权 Mega Crit Games）\n"
+        },
+        {
+          "id": "K2",
+          "title": "【虚弱】WEAK",
+          "source": "spire-codex `/api/powers?lang=zhs`（id=WEAK）",
+          "text": "## 【虚弱】WEAK\n\n- 效果：虚弱的生物造成的攻击伤害减少25%。\n- 来源：spire-codex `/api/powers?lang=zhs`（id=WEAK）\n"
+        }
+      ],
+      "error": null,
+      "manual_review": null,
+      "elapsed_ms": 0.244,
+      "actual": [
+        "卡牌/防御",
+        "状态/虚弱"
+      ],
+      "passed": true
+    },
+    {
+      "id": "R14",
+      "task_id": "round2-R14-1",
+      "input": {
+        "hand": [
+          {
+            "name": "恶魔形态"
+          }
+        ],
+        "player": {
+          "statuses": [
+            {
+              "name": "恶魔形态"
+            }
+          ]
+        },
+        "enemies": []
+      },
+      "expected": [
+        "卡牌/恶魔形态",
+        "状态/恶魔形态"
+      ],
+      "trace": [
+        {
+          "query": "恶魔形态",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "机制-关键词与状态#14",
+              "【恶魔形态】DEMON_FORM",
+              1.15
+            ],
+            [
+              "铁甲战士-卡牌#26",
+              "【恶魔形态】DEMON_FORM",
+              0.8898
+            ]
+          ]
+        },
+        {
+          "query": "恶魔形态",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "机制-关键词与状态#14",
+              "【恶魔形态】DEMON_FORM",
+              1.15
+            ],
+            [
+              "铁甲战士-卡牌#26",
+              "【恶魔形态】DEMON_FORM",
+              0.8898
+            ]
+          ]
+        }
+      ],
+      "output": [
+        {
+          "id": "K1",
+          "title": "【恶魔形态】DEMON_FORM",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=DEMON_FORM，版权 Mega Crit Games）",
+          "text": "## 【恶魔形态】DEMON_FORM\n\n- 基本：费用 3　类型 能力　稀有度 稀有　目标 自己\n- 效果：在你的回合开始时，获得2点力量。\n- 施加：力量 2 层\n- 升级后：在你的回合开始时，获得3点力量。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=DEMON_FORM，版权 Mega Crit Games）\n"
+        },
+        {
+          "id": "K2",
+          "title": "【恶魔形态】DEMON_FORM",
+          "source": "spire-codex `/api/powers?lang=zhs`（id=DEMON_FORM）",
+          "text": "## 【恶魔形态】DEMON_FORM\n\n- 效果：在你的回合开始时，获得2点力量。\n- 来源：spire-codex `/api/powers?lang=zhs`（id=DEMON_FORM）\n"
+        }
+      ],
+      "error": null,
+      "manual_review": null,
+      "elapsed_ms": 0.288,
+      "actual": [
+        "卡牌/恶魔形态",
+        "状态/恶魔形态"
+      ],
+      "passed": true
+    },
+    {
+      "id": "R15",
+      "task_id": "round2-R15-1",
+      "input": {
+        "hand": [
+          {
+            "name": "打击"
+          }
+        ],
+        "player": {
+          "statuses": []
+        },
+        "enemies": [
+          {
+            "statuses": [
+              {
+                "name": "难以杀灭"
+              }
+            ]
+          },
+          {
+            "statuses": [
+              {
+                "name": "难以杀灭"
+              }
+            ]
+          },
+          {
+            "statuses": [
+              {
+                "name": "难以杀灭"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": [
+        "卡牌/打击"
+      ],
+      "trace": [
+        {
+          "query": "打击",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#10",
+              "【完美打击】PERFECTED_STRIKE",
+              1.15
+            ],
+            [
+              "铁甲战士-卡牌#01",
+              "【打击】STRIKE_IRONCLAD",
+              1.0393
+            ],
+            [
+              "铁甲战士-卡牌#06",
+              "【剑柄打击】POMMEL_STRIKE",
+              0.9456
+            ],
+            [
+              "铁甲战士-卡牌#07",
+              "【双重打击】TWIN_STRIKE",
+              0.9297
+            ],
+            [
+              "铁甲战士-卡牌#22",
+              "【预备打击】SETUP_STRIKE",
+              0.8436
+            ]
+          ]
+        },
+        {
+          "query": "难以杀灭",
+          "top_k": 6,
+          "ok": false,
+          "ranked": []
+        }
+      ],
+      "output": [
+        {
+          "id": "K1",
+          "title": "【打击】STRIKE_IRONCLAD",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=STRIKE_IRONCLAD，版权 Mega Crit Games）",
+          "text": "## 【打击】STRIKE_IRONCLAD\n\n- 基本：费用 1　类型 攻击　稀有度 基础　目标 单体敌人\n- 效果：造成6点伤害。\n- 数值：伤害 6\n- 升级后：造成9点伤害。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=STRIKE_IRONCLAD，版权 Mega Crit Games）\n"
+        }
+      ],
+      "error": null,
+      "manual_review": null,
+      "elapsed_ms": 0.255,
+      "actual": [
+        "卡牌/打击"
+      ],
+      "passed": true
+    },
+    {
+      "id": "R16",
+      "task_id": "round2-R16-1",
+      "input": {
+        "hand": [
+          {
+            "name": "防御"
+          }
+        ],
+        "player": {
+          "statuses": [
+            {
+              "name": "敏捷"
+            }
+          ]
+        },
+        "enemies": [
+          {
+            "statuses": [
+              {
+                "name": "荆棘"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": [
+        "卡牌/防御",
+        "状态/敏捷",
+        "状态/荆棘"
+      ],
+      "trace": [
+        {
+          "query": "防御",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#02",
+              "【防御】DEFEND_IRONCLAD",
+              1.15
+            ],
+            [
+              "第一章-敌人#02",
+              "【劫掠者斧手】AXE_RUBY_RAIDER",
+              0.8723
+            ]
+          ]
+        },
+        {
+          "query": "敏捷",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "机制-关键词与状态#11",
+              "【敏捷】DEXTERITY",
+              1.15
+            ]
+          ]
+        },
+        {
+          "query": "荆棘",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "机制-关键词与状态#13",
+              "【荆棘】THORNS",
+              1.15
+            ]
+          ]
+        }
+      ],
+      "output": [
+        {
+          "id": "K1",
+          "title": "【防御】DEFEND_IRONCLAD",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=DEFEND_IRONCLAD，版权 Mega Crit Games）",
+          "text": "## 【防御】DEFEND_IRONCLAD\n\n- 基本：费用 1　类型 技能　稀有度 基础　目标 自己\n- 效果：获得5点格挡。\n- 数值：格挡 5\n- 升级后：获得8点格挡。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=DEFEND_IRONCLAD，版权 Mega Crit Games）\n"
+        },
+        {
+          "id": "K2",
+          "title": "【敏捷】DEXTERITY",
+          "source": "spire-codex `/api/powers?lang=zhs`（id=DEXTERITY）",
+          "text": "## 【敏捷】DEXTERITY\n\n- 效果：增加从卡牌中获得的格挡值点。\n- 来源：spire-codex `/api/powers?lang=zhs`（id=DEXTERITY）\n"
+        },
+        {
+          "id": "K3",
+          "title": "【荆棘】THORNS",
+          "source": "spire-codex `/api/powers?lang=zhs`（id=THORNS）",
+          "text": "## 【荆棘】THORNS\n\n- 效果：当被攻击命中时，反击造成伤害。\n- 来源：spire-codex `/api/powers?lang=zhs`（id=THORNS）\n"
+        }
+      ],
+      "error": null,
+      "manual_review": null,
+      "elapsed_ms": 0.475,
+      "actual": [
+        "卡牌/防御",
+        "状态/敏捷",
+        "状态/荆棘"
+      ],
+      "passed": true
+    },
+    {
+      "id": "R17",
+      "task_id": "round2-R17-1",
+      "input": {
+        "hand": [
+          {
+            "name": "打击"
+          },
+          {
+            "name": "防御"
+          },
+          {
+            "name": "痛击"
+          },
+          {
+            "name": "余烬"
+          },
+          {
+            "name": "坚毅"
+          },
+          {
+            "name": "头槌"
+          },
+          {
+            "name": "愤怒"
+          },
+          {
+            "name": "武装"
+          },
+          {
+            "name": "铁斩波"
+          },
+          {
+            "name": "战栗"
+          }
+        ],
+        "player": {
+          "statuses": [
+            {
+              "name": "力量"
+            }
+          ]
+        },
+        "enemies": []
+      },
+      "expected": [
+        "卡牌/打击",
+        "卡牌/防御",
+        "卡牌/痛击",
+        "卡牌/余烬",
+        "卡牌/坚毅",
+        "卡牌/头槌",
+        "卡牌/愤怒",
+        "卡牌/武装",
+        "卡牌/铁斩波",
+        "卡牌/战栗"
+      ],
+      "trace": [
+        {
+          "query": "打击",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#10",
+              "【完美打击】PERFECTED_STRIKE",
+              1.15
+            ],
+            [
+              "铁甲战士-卡牌#01",
+              "【打击】STRIKE_IRONCLAD",
+              1.0393
+            ],
+            [
+              "铁甲战士-卡牌#06",
+              "【剑柄打击】POMMEL_STRIKE",
+              0.9456
+            ],
+            [
+              "铁甲战士-卡牌#07",
+              "【双重打击】TWIN_STRIKE",
+              0.9297
+            ],
+            [
+              "铁甲战士-卡牌#22",
+              "【预备打击】SETUP_STRIKE",
+              0.8436
+            ]
+          ]
+        },
+        {
+          "query": "防御",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#02",
+              "【防御】DEFEND_IRONCLAD",
+              1.15
+            ],
+            [
+              "第一章-敌人#02",
+              "【劫掠者斧手】AXE_RUBY_RAIDER",
+              0.8723
+            ]
+          ]
+        },
+        {
+          "query": "痛击",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#03",
+              "【痛击】BASH",
+              1.15
+            ]
+          ]
+        },
+        {
+          "query": "余烬",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#04",
+              "【余烬】CINDER",
+              1.15
+            ]
+          ]
+        },
+        {
+          "query": "坚毅",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#08",
+              "【坚毅】TRUE_GRIT",
+              1.15
+            ]
+          ]
+        },
+        {
+          "query": "头槌",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#09",
+              "【头槌】HEADBUTT",
+              1.15
+            ]
+          ]
+        },
+        {
+          "query": "愤怒",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#11",
+              "【愤怒】ANGER",
+              1.15
+            ]
+          ]
+        },
+        {
+          "query": "武装",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#14",
+              "【武装】ARMAMENTS",
+              1.15
+            ]
+          ]
+        },
+        {
+          "query": "铁斩波",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#20",
+              "【铁斩波】IRON_WAVE",
+              1.15
+            ]
+          ]
+        },
+        {
+          "query": "战栗",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#12",
+              "【战栗】TREMBLE",
+              1.15
+            ]
+          ]
+        }
+      ],
+      "output": [
+        {
+          "id": "K1",
+          "title": "【打击】STRIKE_IRONCLAD",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=STRIKE_IRONCLAD，版权 Mega Crit Games）",
+          "text": "## 【打击】STRIKE_IRONCLAD\n\n- 基本：费用 1　类型 攻击　稀有度 基础　目标 单体敌人\n- 效果：造成6点伤害。\n- 数值：伤害 6\n- 升级后：造成9点伤害。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=STRIKE_IRONCLAD，版权 Mega Crit Games）\n"
+        },
+        {
+          "id": "K2",
+          "title": "【防御】DEFEND_IRONCLAD",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=DEFEND_IRONCLAD，版权 Mega Crit Games）",
+          "text": "## 【防御】DEFEND_IRONCLAD\n\n- 基本：费用 1　类型 技能　稀有度 基础　目标 自己\n- 效果：获得5点格挡。\n- 数值：格挡 5\n- 升级后：获得8点格挡。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=DEFEND_IRONCLAD，版权 Mega Crit Games）\n"
+        },
+        {
+          "id": "K3",
+          "title": "【痛击】BASH",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=BASH，版权 Mega Crit Games）",
+          "text": "## 【痛击】BASH\n\n- 基本：费用 2　类型 攻击　稀有度 基础　目标 单体敌人\n- 效果：造成8点伤害。 给予2层易伤。\n- 数值：伤害 8\n- 施加：易伤 2 层\n- 升级后：造成10点伤害。 给予3层易伤。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=BASH，版权 Mega Crit Games）\n"
+        },
+        {
+          "id": "K4",
+          "title": "【余烬】CINDER",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=CINDER，版权 Mega Crit Games）",
+          "text": "## 【余烬】CINDER\n\n- 基本：费用 2　类型 攻击　稀有度 普通　目标 单体敌人\n- 效果：造成18点伤害。 随机消耗1张牌。\n- 数值：伤害 18\n- 升级后：造成24点伤害。 随机消耗1张牌。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=CINDER，版权 Mega Crit Games）\n"
+        },
+        {
+          "id": "K5",
+          "title": "【坚毅】TRUE_GRIT",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=TRUE_GRIT，版权 Mega Crit Games）",
+          "text": "## 【坚毅】TRUE_GRIT\n\n- 基本：费用 1　类型 技能　稀有度 普通　目标 自己\n- 效果：获得7点格挡。 随机消耗1张牌。\n- 数值：格挡 7\n- 升级后：获得9点格挡。 消耗1张牌。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=TRUE_GRIT，版权 Mega Crit Games）\n"
+        },
+        {
+          "id": "K6",
+          "title": "【头槌】HEADBUTT",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=HEADBUTT，版权 Mega Crit Games）",
+          "text": "## 【头槌】HEADBUTT\n\n- 基本：费用 1　类型 攻击　稀有度 普通　目标 单体敌人\n- 效果：造成9点伤害。 将你弃牌堆中的一张牌放到抽牌堆顶部。\n- 数值：伤害 9\n- 升级后：造成12点伤害。 将你弃牌堆中的一张牌放到抽牌堆顶部。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=HEADBUTT，版权 Mega Crit Games）\n"
+        },
+        {
+          "id": "K7",
+          "title": "【愤怒】ANGER",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=ANGER，版权 Mega Crit Games）",
+          "text": "## 【愤怒】ANGER\n\n- 基本：费用 0　类型 攻击　稀有度 普通　目标 单体敌人\n- 效果：造成6点伤害。 将一张此牌的复制品加入你的弃牌堆。\n- 数值：伤害 6\n- 升级后：造成8点伤害。 将一张此牌的复制品加入你的弃牌堆。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=ANGER，版权 Mega Crit Games）\n"
+        },
+        {
+          "id": "K8",
+          "title": "【武装】ARMAMENTS",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=ARMAMENTS，版权 Mega Crit Games）",
+          "text": "## 【武装】ARMAMENTS\n\n- 基本：费用 1　类型 技能　稀有度 普通　目标 自己\n- 效果：获得5点格挡。 升级你手牌中的一张牌。\n- 数值：格挡 5\n- 升级后：获得5点格挡。 升级你手牌中的所有牌。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=ARMAMENTS，版权 Mega Crit Games）\n"
+        },
+        {
+          "id": "K9",
+          "title": "【铁斩波】IRON_WAVE",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=IRON_WAVE，版权 Mega Crit Games）",
+          "text": "## 【铁斩波】IRON_WAVE\n\n- 基本：费用 1　类型 攻击　稀有度 普通　目标 单体敌人\n- 效果：获得5点格挡。 造成5点伤害。\n- 数值：伤害 5，格挡 5\n- 升级后：获得7点格挡。 造成7点伤害。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=IRON_WAVE，版权 Mega Crit Games）\n"
+        },
+        {
+          "id": "K10",
+          "title": "【战栗】TREMBLE",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=TREMBLE，版权 Mega Crit Games）",
+          "text": "## 【战栗】TREMBLE\n\n- 基本：费用 1　类型 技能　稀有度 普通　目标 单体敌人\n- 效果：给予3层易伤。\n- 施加：易伤 3 层\n- 关键词：消耗\n- 升级后：给予4层易伤。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=TREMBLE，版权 Mega Crit Games）\n"
+        }
+      ],
+      "error": null,
+      "manual_review": null,
+      "elapsed_ms": 1.061,
+      "actual": [
+        "卡牌/打击",
+        "卡牌/防御",
+        "卡牌/痛击",
+        "卡牌/余烬",
+        "卡牌/坚毅",
+        "卡牌/头槌",
+        "卡牌/愤怒",
+        "卡牌/武装",
+        "卡牌/铁斩波",
+        "卡牌/战栗"
+      ],
+      "passed": true
+    },
+    {
+      "id": "R18",
+      "task_id": "round2-R18-1",
+      "input": {
+        "hand": [
+          {
+            "name": "STRIKE"
+          }
+        ],
+        "player": {
+          "statuses": []
+        },
+        "enemies": []
+      },
+      "expected": [
+        "卡牌/打击"
+      ],
+      "trace": [
+        {
+          "query": "STRIKE",
+          "top_k": 6,
+          "ok": false,
+          "ranked": []
+        }
+      ],
+      "output": [],
+      "error": "引用类别、名称、顺序或编号与期望不符",
+      "manual_review": null,
+      "elapsed_ms": 0.104,
+      "actual": [],
+      "passed": false
+    }
+  ],
+  "repeat_runs": [
+    {
+      "id": "R06",
+      "task_id": "round2-R06-2",
+      "input": {
+        "hand": [
+          {
+            "name": "剑柄打击"
+          },
+          {
+            "name": "打击"
+          }
+        ],
+        "player": {
+          "statuses": []
+        },
+        "enemies": []
+      },
+      "expected": [
+        "卡牌/剑柄打击",
+        "卡牌/打击"
+      ],
+      "trace": [
+        {
+          "query": "剑柄打击",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#06",
+              "【剑柄打击】POMMEL_STRIKE",
+              1.15
+            ],
+            [
+              "铁甲战士-卡牌#10",
+              "【完美打击】PERFECTED_STRIKE",
+              0.3616
+            ],
+            [
+              "铁甲战士-卡牌#01",
+              "【打击】STRIKE_IRONCLAD",
+              0.3342
+            ],
+            [
+              "铁甲战士-卡牌#07",
+              "【双重打击】TWIN_STRIKE",
+              0.3092
+            ],
+            [
+              "铁甲战士-卡牌#22",
+              "【预备打击】SETUP_STRIKE",
+              0.2902
+            ]
+          ]
+        },
+        {
+          "query": "打击",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#10",
+              "【完美打击】PERFECTED_STRIKE",
+              1.15
+            ],
+            [
+              "铁甲战士-卡牌#01",
+              "【打击】STRIKE_IRONCLAD",
+              1.0393
+            ],
+            [
+              "铁甲战士-卡牌#06",
+              "【剑柄打击】POMMEL_STRIKE",
+              0.9456
+            ],
+            [
+              "铁甲战士-卡牌#07",
+              "【双重打击】TWIN_STRIKE",
+              0.9297
+            ],
+            [
+              "铁甲战士-卡牌#22",
+              "【预备打击】SETUP_STRIKE",
+              0.8436
+            ]
+          ]
+        }
+      ],
+      "output": [
+        {
+          "id": "K1",
+          "title": "【剑柄打击】POMMEL_STRIKE",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=POMMEL_STRIKE，版权 Mega Crit Games）",
+          "text": "## 【剑柄打击】POMMEL_STRIKE\n\n- 基本：费用 1　类型 攻击　稀有度 普通　目标 单体敌人\n- 效果：造成9点伤害。 抽1张牌。\n- 数值：伤害 9，抽牌 1\n- 升级后：造成10点伤害。 抽2张牌。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=POMMEL_STRIKE，版权 Mega Crit Games）\n"
+        },
+        {
+          "id": "K2",
+          "title": "【打击】STRIKE_IRONCLAD",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=STRIKE_IRONCLAD，版权 Mega Crit Games）",
+          "text": "## 【打击】STRIKE_IRONCLAD\n\n- 基本：费用 1　类型 攻击　稀有度 基础　目标 单体敌人\n- 效果：造成6点伤害。\n- 数值：伤害 6\n- 升级后：造成9点伤害。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=STRIKE_IRONCLAD，版权 Mega Crit Games）\n"
+        }
+      ],
+      "error": null,
+      "manual_review": null,
+      "elapsed_ms": 0.301,
+      "actual": [
+        "卡牌/剑柄打击",
+        "卡牌/打击"
+      ],
+      "passed": true
+    },
+    {
+      "id": "R06",
+      "task_id": "round2-R06-3",
+      "input": {
+        "hand": [
+          {
+            "name": "剑柄打击"
+          },
+          {
+            "name": "打击"
+          }
+        ],
+        "player": {
+          "statuses": []
+        },
+        "enemies": []
+      },
+      "expected": [
+        "卡牌/剑柄打击",
+        "卡牌/打击"
+      ],
+      "trace": [
+        {
+          "query": "剑柄打击",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#06",
+              "【剑柄打击】POMMEL_STRIKE",
+              1.15
+            ],
+            [
+              "铁甲战士-卡牌#10",
+              "【完美打击】PERFECTED_STRIKE",
+              0.3616
+            ],
+            [
+              "铁甲战士-卡牌#01",
+              "【打击】STRIKE_IRONCLAD",
+              0.3342
+            ],
+            [
+              "铁甲战士-卡牌#07",
+              "【双重打击】TWIN_STRIKE",
+              0.3092
+            ],
+            [
+              "铁甲战士-卡牌#22",
+              "【预备打击】SETUP_STRIKE",
+              0.2902
+            ]
+          ]
+        },
+        {
+          "query": "打击",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "铁甲战士-卡牌#10",
+              "【完美打击】PERFECTED_STRIKE",
+              1.15
+            ],
+            [
+              "铁甲战士-卡牌#01",
+              "【打击】STRIKE_IRONCLAD",
+              1.0393
+            ],
+            [
+              "铁甲战士-卡牌#06",
+              "【剑柄打击】POMMEL_STRIKE",
+              0.9456
+            ],
+            [
+              "铁甲战士-卡牌#07",
+              "【双重打击】TWIN_STRIKE",
+              0.9297
+            ],
+            [
+              "铁甲战士-卡牌#22",
+              "【预备打击】SETUP_STRIKE",
+              0.8436
+            ]
+          ]
+        }
+      ],
+      "output": [
+        {
+          "id": "K1",
+          "title": "【剑柄打击】POMMEL_STRIKE",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=POMMEL_STRIKE，版权 Mega Crit Games）",
+          "text": "## 【剑柄打击】POMMEL_STRIKE\n\n- 基本：费用 1　类型 攻击　稀有度 普通　目标 单体敌人\n- 效果：造成9点伤害。 抽1张牌。\n- 数值：伤害 9，抽牌 1\n- 升级后：造成10点伤害。 抽2张牌。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=POMMEL_STRIKE，版权 Mega Crit Games）\n"
+        },
+        {
+          "id": "K2",
+          "title": "【打击】STRIKE_IRONCLAD",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=STRIKE_IRONCLAD，版权 Mega Crit Games）",
+          "text": "## 【打击】STRIKE_IRONCLAD\n\n- 基本：费用 1　类型 攻击　稀有度 基础　目标 单体敌人\n- 效果：造成6点伤害。\n- 数值：伤害 6\n- 升级后：造成9点伤害。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=STRIKE_IRONCLAD，版权 Mega Crit Games）\n"
+        }
+      ],
+      "error": null,
+      "manual_review": null,
+      "elapsed_ms": 0.292,
+      "actual": [
+        "卡牌/剑柄打击",
+        "卡牌/打击"
+      ],
+      "passed": true
+    },
+    {
+      "id": "R14",
+      "task_id": "round2-R14-2",
+      "input": {
+        "hand": [
+          {
+            "name": "恶魔形态"
+          }
+        ],
+        "player": {
+          "statuses": [
+            {
+              "name": "恶魔形态"
+            }
+          ]
+        },
+        "enemies": []
+      },
+      "expected": [
+        "卡牌/恶魔形态",
+        "状态/恶魔形态"
+      ],
+      "trace": [
+        {
+          "query": "恶魔形态",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "机制-关键词与状态#14",
+              "【恶魔形态】DEMON_FORM",
+              1.15
+            ],
+            [
+              "铁甲战士-卡牌#26",
+              "【恶魔形态】DEMON_FORM",
+              0.8898
+            ]
+          ]
+        },
+        {
+          "query": "恶魔形态",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "机制-关键词与状态#14",
+              "【恶魔形态】DEMON_FORM",
+              1.15
+            ],
+            [
+              "铁甲战士-卡牌#26",
+              "【恶魔形态】DEMON_FORM",
+              0.8898
+            ]
+          ]
+        }
+      ],
+      "output": [
+        {
+          "id": "K1",
+          "title": "【恶魔形态】DEMON_FORM",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=DEMON_FORM，版权 Mega Crit Games）",
+          "text": "## 【恶魔形态】DEMON_FORM\n\n- 基本：费用 3　类型 能力　稀有度 稀有　目标 自己\n- 效果：在你的回合开始时，获得2点力量。\n- 施加：力量 2 层\n- 升级后：在你的回合开始时，获得3点力量。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=DEMON_FORM，版权 Mega Crit Games）\n"
+        },
+        {
+          "id": "K2",
+          "title": "【恶魔形态】DEMON_FORM",
+          "source": "spire-codex `/api/powers?lang=zhs`（id=DEMON_FORM）",
+          "text": "## 【恶魔形态】DEMON_FORM\n\n- 效果：在你的回合开始时，获得2点力量。\n- 来源：spire-codex `/api/powers?lang=zhs`（id=DEMON_FORM）\n"
+        }
+      ],
+      "error": null,
+      "manual_review": null,
+      "elapsed_ms": 0.294,
+      "actual": [
+        "卡牌/恶魔形态",
+        "状态/恶魔形态"
+      ],
+      "passed": true
+    },
+    {
+      "id": "R14",
+      "task_id": "round2-R14-3",
+      "input": {
+        "hand": [
+          {
+            "name": "恶魔形态"
+          }
+        ],
+        "player": {
+          "statuses": [
+            {
+              "name": "恶魔形态"
+            }
+          ]
+        },
+        "enemies": []
+      },
+      "expected": [
+        "卡牌/恶魔形态",
+        "状态/恶魔形态"
+      ],
+      "trace": [
+        {
+          "query": "恶魔形态",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "机制-关键词与状态#14",
+              "【恶魔形态】DEMON_FORM",
+              1.15
+            ],
+            [
+              "铁甲战士-卡牌#26",
+              "【恶魔形态】DEMON_FORM",
+              0.8898
+            ]
+          ]
+        },
+        {
+          "query": "恶魔形态",
+          "top_k": 6,
+          "ok": true,
+          "ranked": [
+            [
+              "机制-关键词与状态#14",
+              "【恶魔形态】DEMON_FORM",
+              1.15
+            ],
+            [
+              "铁甲战士-卡牌#26",
+              "【恶魔形态】DEMON_FORM",
+              0.8898
+            ]
+          ]
+        }
+      ],
+      "output": [
+        {
+          "id": "K1",
+          "title": "【恶魔形态】DEMON_FORM",
+          "source": "spire-codex `/api/cards?lang=zhs`（id=DEMON_FORM，版权 Mega Crit Games）",
+          "text": "## 【恶魔形态】DEMON_FORM\n\n- 基本：费用 3　类型 能力　稀有度 稀有　目标 自己\n- 效果：在你的回合开始时，获得2点力量。\n- 施加：力量 2 层\n- 升级后：在你的回合开始时，获得3点力量。\n- 来源：spire-codex `/api/cards?lang=zhs`（id=DEMON_FORM，版权 Mega Crit Games）\n"
+        },
+        {
+          "id": "K2",
+          "title": "【恶魔形态】DEMON_FORM",
+          "source": "spire-codex `/api/powers?lang=zhs`（id=DEMON_FORM）",
+          "text": "## 【恶魔形态】DEMON_FORM\n\n- 效果：在你的回合开始时，获得2点力量。\n- 来源：spire-codex `/api/powers?lang=zhs`（id=DEMON_FORM）\n"
+        }
+      ],
+      "error": null,
+      "manual_review": null,
+      "elapsed_ms": 0.295,
+      "actual": [
+        "卡牌/恶魔形态",
+        "状态/恶魔形态"
+      ],
+      "passed": true
+    },
+    {
+      "id": "R18",
+      "task_id": "round2-R18-2",
+      "input": {
+        "hand": [
+          {
+            "name": "STRIKE"
+          }
+        ],
+        "player": {
+          "statuses": []
+        },
+        "enemies": []
+      },
+      "expected": [
+        "卡牌/打击"
+      ],
+      "trace": [
+        {
+          "query": "STRIKE",
+          "top_k": 6,
+          "ok": false,
+          "ranked": []
+        }
+      ],
+      "output": [],
+      "error": "引用类别、名称、顺序或编号与期望不符",
+      "manual_review": null,
+      "elapsed_ms": 0.104,
+      "actual": [],
+      "passed": false
+    },
+    {
+      "id": "R18",
+      "task_id": "round2-R18-3",
+      "input": {
+        "hand": [
+          {
+            "name": "STRIKE"
+          }
+        ],
+        "player": {
+          "statuses": []
+        },
+        "enemies": []
+      },
+      "expected": [
+        "卡牌/打击"
+      ],
+      "trace": [
+        {
+          "query": "STRIKE",
+          "top_k": 6,
+          "ok": false,
+          "ranked": []
+        }
+      ],
+      "output": [],
+      "error": "引用类别、名称、顺序或编号与期望不符",
+      "manual_review": null,
+      "elapsed_ms": 0.104,
+      "actual": [],
+      "passed": false
+    }
+  ],
+  "summary": {
+    "passed": 17,
+    "failed": 1,
+    "unexecuted": [],
+    "pass_pct": 94.44,
+    "mean_ms": 0.28
+  }
+}

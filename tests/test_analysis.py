@@ -20,8 +20,8 @@ def proposal(**updates):
 
 
 class Retriever:
-    def search(self,*args,**kwargs):
-        return {"ok":True,"hits":[{"title":"打击","text":"打击造成6点伤害，单体敌人。","source":"public-rule"}]}
+    def search(self, name, **kwargs):
+        return {"ok":True,"hits":[{"title":name,"text":f"{name}的模拟公开资料。","source":"public-rule"}]}
 
 
 class Client:
@@ -170,3 +170,33 @@ class AnalysisTests(unittest.TestCase):
     def test_23_snapshot_cannot_mutate_proposal(self):
         job=self.run_job();job["proposal"]["card_index"]=90
         self.assertEqual(self.service.snapshot(job["analysis_id"])["proposal"]["card_index"],0)
+
+    def test_corrected_status_does_not_reintroduce_raw_unknown(self):
+        from guanyi.analysis.sts2 import Sts2AnalysisAdapter
+        payload = copy.deepcopy(self.task["payload"])
+        payload["player"]["statuses"] = [{"name":"薪火之源","amount":1}]
+        payload["uncertainties"] = ["玩家第二个和第三个状态图标名称未知", "敌人名称待核对"]
+        edits = [{"action":"set","path":["player","statuses",0,"name"]}]
+        reviewed = Sts2AnalysisAdapter().reviewed_payload(payload, edits)
+        self.assertEqual(reviewed["uncertainties"], ["敌人名称待核对"])
+        self.assertEqual(len(payload["uncertainties"]), 2)
+        payload["player"]["statuses"][0]["name"] = None
+        self.assertEqual(Sts2AnalysisAdapter().reviewed_payload(payload, edits), payload)
+
+    def test_card_lookup_excludes_similarly_named_cards(self):
+        self.service.retriever = None
+        payload = copy.deepcopy(self.task["payload"])
+        payload["hand"] = [{"name":"打击"}]
+        payload["player"]["statuses"] = [{"name":"薪火之源","amount":1}]
+        titles = [s["title"] for s in self.service._sources(payload)]
+        self.assertIn("【打击】STRIKE_IRONCLAD", titles)
+        self.assertIn("【薪火之源】PYRE", titles)
+        self.assertFalse(any("完美打击" in title for title in titles))
+
+    def test_unavailable_local_service_gives_startup_hint(self):
+        from unittest.mock import patch
+        with patch("urllib.request.OpenerDirector.open", side_effect=ConnectionRefusedError()):
+            job = self.service.run(self.service.start(self.task["task_id"], "local")["analysis_id"])
+        self.assertEqual(job["state"], "failed")
+        self.assertIn("llama-server", job["summary"])
+        self.assertEqual(self.client.messages, [])

@@ -43,6 +43,42 @@ class FakeClient:
 
 
 class VisionTests(unittest.TestCase):
+    def test_local_sts2_full_window_ablation_sends_only_original_frame(self):
+        frame = prepare_image(self.image)
+        single = build_messages(frame, game="sts2", local=True, include_hand_crop=False)
+        usual = build_messages(frame, game="sts2", local=True)
+        def images(messages):
+            return [part["image_url"]["url"] for part in messages[1]["content"] if part["type"] == "image_url"]
+        self.assertEqual(single[0], usual[0])
+        self.assertEqual(images(single), [frame.data_uri])
+        self.assertEqual(len(images(usual)), 2)
+
+    def test_local_vision_preserves_pixels_in_title_and_extraction(self):
+        from unittest.mock import patch
+        from guanyi.ai.llamacpp import LOCAL_MODEL
+        title = LlmResult(ok=True, text='{"game":"sts2","title":"Slay the Spire 2"}')
+        answer = LlmResult(ok=True, text=json.dumps(valid_observation()), model=LOCAL_MODEL)
+        with patch("guanyi.ai.llamacpp._local_chat", side_effect=[title, answer]) as chat:
+            record = self.service.recognize(self.image, game="auto", save=False, backend="local")
+        self.assertTrue(record["ok"], record["error"])
+        self.assertEqual((record["backend"], record["request_settings"]["model"]), ("local", LOCAL_MODEL))
+        self.assertEqual(self.client.messages, [])
+        requests = [call.args[0] for call in chat.call_args_list]
+        for request in requests:
+            self.assertEqual(request["model"], LOCAL_MODEL)
+            self.assertTrue(any(p["type"] == "image_url" for p in request["messages"][1]["content"]))
+        self.assertEqual(record["references"], [])
+        self.assertEqual(record["reference_layout"], "local_power_templates")
+        self.assertEqual(record["icon_gallery"]["gallery_size"], 10)
+        self.assertEqual(record["icon_gallery"]["rows"], [])
+
+    def test_local_vision_failure_never_falls_back_to_cloud(self):
+        self.service.local_client = FakeClient(LlmResult(ok=False, error={"code":"network_error"}))
+        record = self.service.recognize(self.image, backend="local", save=False)
+        self.assertFalse(record["ok"])
+        self.assertIn("mmproj", record["error"]["action"])
+        self.assertEqual(self.client.messages, [])
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="guanyi-vision-test-")
         self.addCleanup(self.temp.cleanup)
@@ -273,11 +309,12 @@ class VisionTests(unittest.TestCase):
         result = self.service.recognize(self.image, game="sts2", save=False)
         self.assertTrue(result["ok"])
         content = self.client.messages[0][1]["content"]
-        self.assertEqual(sum(c["type"] == "image_url" for c in content), 13)
+        self.assertEqual(sum(c["type"] == "image_url" for c in content), 15)
         text = " ".join(c.get("text", "") for c in content)
         self.assertIn("外骨骼虫", text)
         self.assertNotIn("min_hp", text)
-        self.assertEqual(len(result["references"]), 12)
+        self.assertEqual(len(result["references"]), 14)
+        self.assertTrue({"势不可当", "薪火之源"} <= {r["name"] for r in result["references"]})
         self.assertEqual(result["identity_evidence"], "visual_reference_candidates_not_verified")
         self.assertIn("外形比对", result["summary"])
 
