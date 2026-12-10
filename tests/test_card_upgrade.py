@@ -65,3 +65,102 @@ class UpgradeTests(unittest.TestCase):
         value['hand'].append({'name':'笨拙','cost':None,'upgraded':None,'playable':False})
         result=Sts2AnalysisAdapter().check(proposal(),value,[{'id':'K1'}])
         self.assertFalse(any('升级状态未知' in w for w in result['warnings']))
+
+    def test_06_local_sts2_prompt_excludes_frame_and_gold_banner(self):
+        import io
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new('RGB', (320, 180), 'black').save(buf, format='PNG')
+        class Frame:
+            data_uri = 'data:image/png;base64,fixture'
+            png = buf.getvalue()
+        local_sts2 = build_messages(Frame(), game='sts2', local=True)[0]['content']
+        local_generic = build_messages(Frame(), game='generic', local=True)[0]['content']
+        for phrase in ('金色稀有标题底', '外框', '遮挡', 'null'):
+            self.assertIn(phrase, local_sts2)
+        self.assertNotIn('金色稀有标题底', local_generic)
+
+    def test_07_verify_card_upgrades_skips_consistent_hand(self):
+        import time
+        from PIL import Image
+        from guanyi.vision.card_upgrades import verify_card_upgrades
+
+        class FakeFrame:
+            source_sha256 = 'abc'
+            def native_image(self):
+                return Image.new('RGB', (400, 300), 'black')
+
+        class ShouldNotCall:
+            def chat(self, *args, **kwargs):
+                raise AssertionError('should not call client when no contradiction')
+
+        obs = valid_observation()
+        obs['hand'] = [
+            {'name': '势不可当', 'cost': 2, 'upgraded': False},
+            {'name': '愤怒+', 'cost': 0, 'upgraded': True},
+            {'name': '打击', 'cost': 1, 'upgraded': None},
+        ]
+        report, changes = verify_card_upgrades(FakeFrame(), obs, ShouldNotCall(), time.monotonic() + 10, None)
+        self.assertEqual(report['checked'], 0)
+        self.assertEqual(changes, [])
+
+    def test_08_verify_card_upgrades_handles_three_verdicts(self):
+        import time
+        from types import SimpleNamespace
+        from PIL import Image
+        from guanyi.vision.card_upgrades import verify_card_upgrades
+
+        class FakeFrame:
+            source_sha256 = 'abc'
+            def native_image(self):
+                return Image.new('RGB', (640, 360), 'black')
+
+        class FakeClient:
+            def __init__(self, payload):
+                self.payload = payload
+            def chat(self, *args, **kwargs):
+                return SimpleNamespace(
+                    ok=True,
+                    finish_reason='stop',
+                    text=json.dumps(self.payload, ensure_ascii=False),
+                    usage={'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15},
+                    latency_ms=12.0,
+                    model='qwen3.5-4b',
+                    error=None,
+                )
+
+        # 1. Misjudged upgrade (no plus) -> False
+        obs = valid_observation()
+        obs['hand'] = [{'name': '势不可当', 'cost': 2, 'upgraded': True}]
+        report, changes = verify_card_upgrades(
+            FakeFrame(), obs, FakeClient({'C1': {'visible_name': '势不可当', 'has_plus': 'no'}}),
+            time.monotonic() + 10, None,
+        )
+        self.assertEqual(report['checked'], 1)
+        self.assertEqual(report['resolved'], 1)
+        self.assertIs(obs['hand'][0]['upgraded'], False)
+        self.assertEqual(obs['hand'][0]['name'], '势不可当')
+        self.assertEqual(changes[0]['field'], 'hand[0].upgraded')
+
+        # 2. Missed '+' suffix in first pass -> True and restore '+'
+        obs2 = valid_observation()
+        obs2['hand'] = [{'name': '愤怒', 'cost': 0, 'upgraded': True}]
+        report2, changes2 = verify_card_upgrades(
+            FakeFrame(), obs2, FakeClient({'C1': {'visible_name': '愤怒+', 'has_plus': 'yes'}}),
+            time.monotonic() + 10, None,
+        )
+        self.assertEqual(report2['resolved'], 1)
+        self.assertIs(obs2['hand'][0]['upgraded'], True)
+        self.assertEqual(obs2['hand'][0]['name'], '愤怒+')
+        self.assertEqual(changes2[0]['field'], 'hand[0].name')
+
+        # 3. Occluded / unclear tail -> None
+        obs3 = valid_observation()
+        obs3['hand'] = [{'name': '势不可当', 'cost': 2, 'upgraded': True}]
+        report3, changes3 = verify_card_upgrades(
+            FakeFrame(), obs3, FakeClient({'C1': {'visible_name': None, 'has_plus': 'unclear'}}),
+            time.monotonic() + 10, None,
+        )
+        self.assertEqual(report3['resolved'], 0)
+        self.assertIsNone(obs3['hand'][0]['upgraded'])
+        self.assertEqual(changes3[0]['field'], 'hand[0].upgraded')

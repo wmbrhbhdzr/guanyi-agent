@@ -228,3 +228,96 @@ class StatusGalleryTests(unittest.TestCase):
         cancel.set()
         self.assertEqual(read_status_counters(frame,obs,g,client,time.monotonic()+2,cancel)["batches"][0]["error"],"cancelled")
         self.assertEqual(client.messages,[])
+
+    def test_power_gallery_sync_and_fallback_with_shared_display_names(self):
+        from guanyi.vision.profiles import apply_rules
+        from scripts.sync_sts2_powers import sync
+
+        # Missing cache falls back cleanly to bundled references.json (11 powers).
+        self.base.save(self.path)
+        fallback = match_status_icons(prepare_image(self.path), index_file=self.path.parent / "missing.json")
+        self.assertEqual(fallback["revision"], "bundled")
+        self.assertEqual(fallback["gallery_size"], 11)
+
+        # Sync deduplicates identical sprites with an untranslated alias while keeping distinct sprites that share a display name.
+        cache_dir = self.path.parent / "power-cache"
+        assets = cache_dir / "assets"
+        assets.mkdir(parents=True)
+        (assets / "left_power.webp").write_bytes((ROOT / "knowledge/visual/sts2/power_strength.webp").read_bytes())
+        (assets / "right_power.webp").write_bytes((ROOT / "knowledge/visual/sts2/power_pyre.webp").read_bytes())
+        (assets / "shackles_power.webp").write_bytes((ROOT / "knowledge/visual/sts2/power_weak.webp").read_bytes())
+        (assets / "potion_power.webp").write_bytes((ROOT / "knowledge/visual/sts2/power_weak.webp").read_bytes())
+        # Low-contrast dark brown cauldron with bright semi-transparent green steam (alpha=180) must not match empty #302818 floor.
+        cauldron = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+        cd = ImageDraw.Draw(cauldron)
+        cd.rectangle((14, 28, 50, 56), fill=(36, 28, 10, 255))
+        cd.rectangle((18, 6, 46, 27), fill=(30, 185, 25, 180))
+        cauldron.save(assets / "concoct_power.webp", format="WEBP", lossless=True)
+
+        records = [
+            {"id": "BACK_ATTACK_LEFT", "name": "后方攻击", "type": "Buff", "stack_type": "Single",
+             "image_url": "/static/images/powers/left_power.webp"},
+            {"id": "BACK_ATTACK_RIGHT", "name": "后方攻击", "type": "Buff", "stack_type": "Single",
+             "image_url": "/static/images/powers/right_power.webp"},
+            {"id": "DARK_SHACKLES", "name": "黑暗镣铐", "type": "Debuff", "stack_type": "Counter",
+             "image_url": "/static/images/powers/shackles_power.webp"},
+            {"id": "SHACKLING_POTION", "name": "Temporary Strength Down", "type": "Debuff", "stack_type": "Counter",
+             "image_url": "/static/images/powers/potion_power.webp"},
+            {"id": "CONCOCT", "name": "调制", "type": "Buff", "stack_type": "Counter",
+             "image_url": "/static/images/powers/concoct_power.webp"},
+            {"id": "NO_ICON", "name": "无图状态", "type": "Buff", "stack_type": "None", "image_url": None},
+        ]
+        with patch("scripts.sync_sts2_powers.fetch", side_effect=AssertionError):
+            manifest = sync(records, "test-rev", cache_dir)
+        statuses = {e["id"]: e["status"] for e in manifest["entries"]}
+        self.assertEqual(
+            statuses,
+            {
+                "BACK_ATTACK_LEFT": "ready",
+                "BACK_ATTACK_RIGHT": "ready",
+                "DARK_SHACKLES": "ready",
+                "SHACKLING_POTION": "duplicate_alias",
+                "CONCOCT": "ready",
+                "NO_ICON": "no_image",
+            },
+        )
+
+        # Draw both shared-name icons on player bar and empty enemy bar; empty floor slots must stay unmatched.
+        self.draw_row(140, 290, ["power_strength.webp", "power_pyre.webp"])
+        self.draw_row(580, 305, [])
+        self.base.save(self.path)
+        gallery = match_status_icons(prepare_image(self.path), index_file=cache_dir / "manifest.json")
+        self.assertEqual(gallery["revision"], "test-rev")
+        self.assertEqual(gallery["gallery_size"], 4)
+        p_hits = gallery["rows"][0]["matches"]
+        self.assertEqual([(h["slot"], h["id"], h["name"]) for h in p_hits],
+                         [(0, "BACK_ATTACK_LEFT", "后方攻击"), (1, "BACK_ATTACK_RIGHT", "后方攻击")])
+        self.assertEqual(gallery["rows"][1]["matches"], [])
+
+        obs = valid_observation()
+        obs["player"]["statuses"] = []
+        apply_icon_matches(obs, gallery)
+        with patch("guanyi.vision.profiles.ROOT", self.path.parent):
+            # Point temporary ROOT's bundled files and cached power-gallery for rule enrichment check
+            pass
+        self.assertEqual([s["rule_id"] for s in obs["player"]["statuses"]], ["BACK_ATTACK_LEFT", "BACK_ATTACK_RIGHT"])
+
+    def test_highlighted_countdown_icon_still_matches_escape_artist(self):
+        import numpy as np
+
+        self.draw_row(160, 295, [])
+        self.draw_row(580, 312, [])
+        with Image.open(ROOT / "knowledge/visual/sts2/power_escape_artist.webp") as src:
+            rgba = src.convert("RGBA")
+        rgba = rgba.crop(rgba.getbbox())
+        rgba.thumbnail((18, 18))
+        arr = np.asarray(rgba).copy()
+        # Simulate STS2 active/countdown shader brightening opaque pixels by +42 RGB
+        arr[:, :, :3] = np.clip(arr[:, :, :3].astype(np.int16) + 42, 0, 255).astype(np.uint8)
+        glowing = Image.fromarray(arr, "RGBA")
+        cx, cy = 580 + 13, 312 + 16
+        self.base.paste(glowing, (cx - glowing.width // 2, cy - glowing.height // 2), glowing)
+        self.base.save(self.path)
+        gallery = match_status_icons(prepare_image(self.path))
+        e_hits = [r["matches"] for r in gallery["rows"] if r["owner"] == "enemy"][0]
+        self.assertEqual([(h["slot"], h["id"], h["name"]) for h in e_hits], [(0, "ESCAPE_ARTIST", "逃脱大师")])

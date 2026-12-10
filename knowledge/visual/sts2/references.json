@@ -148,5 +148,18 @@
     "source": "https://spire-codex.com/static/images/powers/pyre_power.webp",
     "sha256": "f56c21eddfda9ee5e5091aa1118f3b07ec0fae4819029a8c69fc1ff6e4144eec",
     "metadata_source": "https://github.com/ptrlrd/spire-codex/blob/a21551eda6a00159155988bcea3b95e8d39fb836/data/zhs/powers.json"
+  },
+  {
+    "id": "ESCAPE_ARTIST",
+    "name": "逃脱大师",
+    "kind": "power",
+    "effect_type": "Buff",
+    "stack_type": "Counter",
+    "allow_negative": null,
+    "description": "在若干回合后逃离战斗。",
+    "file": "power_escape_artist.webp",
+    "source": "https://spire-codex.com/static/images/powers/escape_artist_power.webp",
+    "sha256": "d0b38db90cad45a759b82d7258f81f9757cc880bda02f4735c3f7e66b20576c7",
+    "metadata_source": "https://github.com/ptrlrd/spire-codex/blob/198a4ea1446c6e4e62a39aba46baa9a8c8776519/data/zhs/powers.json"
   }
 ]

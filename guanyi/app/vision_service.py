@@ -13,10 +13,11 @@ from ..ai.llamacpp import LlamaCppVisionClient
 from ..vision.images import ImageInputError, prepare_image
 from ..vision.prompts import PROMPT_VERSION, build_messages
 from ..vision.schema import ObservationError, observation_response_format, observation_warnings, parse_observation, summarize_observation, annotate_tooltip_sources
-from ..vision.profiles import apply_rules, load_references
+from ..vision.profiles import apply_rules, apply_intent_tooltips, load_references
 from ..vision.sts2_icons import match_status_icons, apply_icon_matches, icon_hint, status_detail
-from ..vision.sts2_monsters import match_monsters, apply_monster_names, monster_hint, intent_detail
+from ..vision.sts2_monsters import match_monsters, apply_monster_names, monster_hint, intent_detail, read_enemy_intents
 from ..vision.status_counters import read_status_counters
+from ..vision.card_upgrades import verify_card_upgrades
 from ..vision.diagnostics import model_error
 from ..vision.game_detection import detect_game
 from ..vision import config
@@ -38,7 +39,7 @@ class VisionService:
         client = self.local_client if backend == "local" else self.client
         started = time.monotonic()
         record = {"ok": False, "status": "failed", "observation": None, "summary": "",
-                  "warnings": [], "error": None, "prompt_version": "local-vl-v6" if backend == "local" else PROMPT_VERSION,
+                  "warnings": [], "error": None, "prompt_version": "local-vl-v9" if backend == "local" else PROMPT_VERSION,
                   "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
                   "request_id": "vision-" + uuid.uuid4().hex,
                   "usage": {}, "cost": {}, "model": "", "saved_path": None,
@@ -134,7 +135,7 @@ class VisionService:
                     hint = monster_hint(monsters)
                     if hint:
                         messages[1]["content"].append({"type":"text","text":hint})
-                        messages[1]["content"].extend(intent_detail(frame, monsters))
+                    messages[1]["content"].extend(intent_detail(frame, monsters))
                 if gallery is not None:
                     record["icon_gallery"] = gallery
                     hint = icon_hint(gallery)
@@ -195,8 +196,38 @@ class VisionService:
                             if type(extra) is int:
                                 record["usage"][key] = record["usage"].get(key, 0) + extra
             record["normalizations"] = apply_rules(observation, game, check_enemy_names=gallery is not None)
+            if local and game == "sts2" and observation["scene"] == "combat":
+                upgrade_pass, upgrade_changes = verify_card_upgrades(
+                    frame, observation, client, deadline, cancel, folder
+                )
+                if upgrade_pass["checked"]:
+                    record["upgrade_pass"] = upgrade_pass
+                    if cancel is not None and cancel.is_set():
+                        return finish()
+                    if "first_pass_usage" not in record:
+                        record["first_pass_usage"] = dict(record["usage"] or {})
+                        record["usage"] = dict(record["first_pass_usage"])
+                    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                        extra = (upgrade_pass.get("usage") or {}).get(key)
+                        if type(extra) is int:
+                            record["usage"][key] = record["usage"].get(key, 0) + extra
+                    record["normalizations"].extend(upgrade_changes)
             if monsters is not None:
                 apply_monster_names(observation, monsters)
+                if local and game == "sts2" and observation["scene"] == "combat":
+                    intents = read_enemy_intents(frame, observation, monsters, client, deadline, cancel, folder)
+                    if intents["checked"]:
+                        record["intent_pass"] = intents
+                        if cancel is not None and cancel.is_set():
+                            return finish()
+                        if "first_pass_usage" not in record:
+                            record["first_pass_usage"] = dict(record["usage"] or {})
+                            record["usage"] = dict(record["first_pass_usage"])
+                        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                            extra = (intents.get("usage") or {}).get(key)
+                            if type(extra) is int:
+                                record["usage"][key] = record["usage"].get(key, 0) + extra
+                    record["normalizations"].extend(apply_intent_tooltips(observation))
         except (OSError, ValueError, KeyError):
             record["error"] = {"code": "reference_error", "message": "本地卡牌规则资料无法读取，本次未采用识别结果。",
                                "action": "检查knowledge/visual/sts2/card_rules.json，或切换通用识别。"}
@@ -219,6 +250,9 @@ class VisionService:
                 record["summary"] += f"\n原图二次读数：{counters['read']}/{counters['total']} 个状态数值已读出。"
                 if counters["read"] < counters["total"]:
                     record["warnings"].append("部分状态数值未能从局部图确认，已保留未知。")
+            upgrades = record.get("upgrade_pass")
+            if upgrades and upgrades["checked"]:
+                record["summary"] += f"\n原图升级复核：核对{upgrades['checked']}张矛盾手牌，确认{upgrades['resolved']}张。"
             if gallery.get("enemy_alignment") == "ambiguous":
                 warning = "敌人数量与可定位血条数不一致，请核对敌人及对应状态。"
                 record["warnings"].append(warning)

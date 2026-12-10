@@ -129,11 +129,13 @@ class AnalysisService:
             self.retriever=Retriever(kb_dir=str(Path(__file__).resolve().parents[2]/"knowledge"))
         cards = [(c["name"].rstrip("+＋"), "铁甲战士 · 卡牌")
                  for c in payload["hand"] or [] if c.get("name")]
+        enemies = [(e["name"], "敌人 · 行动与出招规律")
+                   for e in payload["enemies"] or [] if e.get("name")]
         statuses = [(s["name"], "机制 · 关键词与状态")
                     for owner in [payload["player"], *(payload["enemies"] or [])]
                     for s in owner.get("statuses") or [] if s.get("name")]
         sources = []
-        for name, section in dict.fromkeys(cards + statuses):
+        for name, section in dict.fromkeys(cards + enemies + statuses):
             hits = self.retriever.search(name, top_k=6)
             for hit in hits.get("hits", []) if hits.get("ok") else []:
                 title = hit["title"]
@@ -144,7 +146,7 @@ class AnalysisService:
                 sources.append({"id": f"K{len(sources)+1}", "title":title,
                                 "source":hit.get("source",""), "text":hit["text"][:1400]})
                 break
-            if len(sources) == 10:
+            if len(sources) == 12:
                 break
         return sources
 

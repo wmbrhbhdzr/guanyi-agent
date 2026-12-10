@@ -188,10 +188,34 @@ class AnalysisTests(unittest.TestCase):
         payload = copy.deepcopy(self.task["payload"])
         payload["hand"] = [{"name":"打击"}]
         payload["player"]["statuses"] = [{"name":"薪火之源","amount":1}]
-        titles = [s["title"] for s in self.service._sources(payload)]
+        payload["enemies"] = [
+            {"name":"偷窃草蜢","hp":33,"max_hp":79,"statuses":[{"name":"逃脱大师","amount":1}]},
+            {"name":"外骨骼虫","hp":16,"max_hp":24,"statuses":[]},
+            {"name":"外骨骼虫","hp":25,"max_hp":25,"statuses":[]},
+            {"name":None,"hp":10,"max_hp":20,"statuses":[]},
+        ]
+        sources = self.service._sources(payload)
+        titles = [s["title"] for s in sources]
         self.assertIn("【打击】STRIKE_IRONCLAD", titles)
+        self.assertIn("【偷窃草蜢】THIEVING_HOPPER", titles)
+        self.assertIn("【外骨骼虫】EXOSKELETON", titles)
         self.assertIn("【薪火之源】PYRE", titles)
+        self.assertIn("【逃脱大师】ESCAPE_ARTIST", titles)
+        self.assertEqual(sum("外骨骼虫" in t for t in titles), 1)
         self.assertFalse(any("完美打击" in title for title in titles))
+        hopper = next(s["text"] for s in sources if "偷窃草蜢" in s["title"])
+        self.assertIn("出招规律", hopper)
+        self.assertIn("逃跑", hopper)
+
+    def test_enemy_move_knowledge_not_injected_into_vision_prompts(self):
+        from types import SimpleNamespace
+        from guanyi.vision.prompts import build_messages
+        frame = SimpleNamespace(data_uri="data:image/png;base64,AA==", png=b"")
+        for local in (True, False):
+            msgs = build_messages(frame, game="sts2", local=local, include_hand_crop=False)
+            blob = json.dumps(msgs, ensure_ascii=False)
+            self.assertNotIn("出招规律", blob)
+            self.assertNotIn("帽子戏法", blob)
 
     def test_unavailable_local_service_gives_startup_hint(self):
         from unittest.mock import patch

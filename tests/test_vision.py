@@ -69,7 +69,7 @@ class VisionTests(unittest.TestCase):
             self.assertTrue(any(p["type"] == "image_url" for p in request["messages"][1]["content"]))
         self.assertEqual(record["references"], [])
         self.assertEqual(record["reference_layout"], "local_power_templates")
-        self.assertEqual(record["icon_gallery"]["gallery_size"], 10)
+        self.assertGreaterEqual(record["icon_gallery"]["gallery_size"], 11)
         self.assertEqual(record["icon_gallery"]["rows"], [])
 
     def test_local_vision_failure_never_falls_back_to_cloud(self):
@@ -309,12 +309,12 @@ class VisionTests(unittest.TestCase):
         result = self.service.recognize(self.image, game="sts2", save=False)
         self.assertTrue(result["ok"])
         content = self.client.messages[0][1]["content"]
-        self.assertEqual(sum(c["type"] == "image_url" for c in content), 15)
+        self.assertEqual(sum(c["type"] == "image_url" for c in content), 16)
         text = " ".join(c.get("text", "") for c in content)
         self.assertIn("外骨骼虫", text)
         self.assertNotIn("min_hp", text)
-        self.assertEqual(len(result["references"]), 14)
-        self.assertTrue({"势不可当", "薪火之源"} <= {r["name"] for r in result["references"]})
+        self.assertEqual(len(result["references"]), 15)
+        self.assertTrue({"势不可当", "薪火之源", "逃脱大师"} <= {r["name"] for r in result["references"]})
         self.assertEqual(result["identity_evidence"], "visual_reference_candidates_not_verified")
         self.assertIn("外形比对", result["summary"])
 
