@@ -74,8 +74,37 @@ class Sts2AnalysisAdapter:
     def rule_for(self, name):
         return self.rules.get((name or "").rstrip("+＋"))
 
+    @staticmethod
+    def requires_enemy_target(rule):
+        """Whether the player must select one enemy; None means the rule is unknown."""
+        target = (rule or {}).get("target")
+        if target == "AnyEnemy":
+            return True
+        if target in ("Self", "AllEnemies", "None", "RandomEnemy"):
+            return False
+        return None
+
+    @staticmethod
+    def unplayable(card, rule):
+        return (card.get("playable") is False or (rule or {}).get("unplayable", False)
+                or "不能被打出" in card.get("keywords", []))
+
     def context(self, payload):
-        return [rule for card in payload["hand"] or [] if (rule:=self.rule_for(card["name"]))]
+        """Public target rules indexed by hand slot, separate from observed pixel evidence."""
+        enemies = [i for i, enemy in enumerate(payload.get("enemies") or [])
+                   if enemy.get("hp") is not None and enemy["hp"] > 0]
+        result = []
+        for index, card in enumerate(payload["hand"] or []):
+            rule = self.rule_for(card["name"])
+            required = self.requires_enemy_target(rule)
+            blocked = self.unplayable(card, rule)
+            options = []
+            if not blocked and required is not None:
+                options = enemies if required else [None]
+            result.append({**(rule or {}), "card_index": index, "name": card["name"],
+                           "unplayable": blocked, "requires_enemy_target": required,
+                           "allowed_target_indices": options})
+        return result
 
     def missing(self, payload):
         missing=[]
@@ -102,18 +131,19 @@ class Sts2AnalysisAdapter:
             else:
                 card=hand[index]; rule=self.rule_for(card["name"])
                 if card["name"] is None: errors.append("该手牌名称未知")
-                if card.get("playable") is False or rule and rule["unplayable"] or "不能被打出" in card.get("keywords",[]): errors.append("该牌标记为不能被打出")
+                if self.unplayable(card, rule): errors.append("该牌标记为不能被打出")
                 cost=card["cost"]; energy=payload["player"]["energy"]
                 if type(cost) is int:
                     if type(energy) is not int or cost>energy: errors.append("费用超过当前能量或能量未知")
                 elif cost=="X": warnings.append("X费用按当前能量变化，效果需玩家核对。")
                 else: errors.append("该牌当前费用未知")
+                requires_target = self.requires_enemy_target(rule)
                 if not rule: errors.append("当前资料未覆盖该牌的目标规则，暂不能通过检查")
-                elif rule["target"]=="AnyEnemy":
+                elif requires_target is True:
                     target=proposal["target_index"]; enemies=payload["enemies"] or []
                     if type(target) is not int or not 0<=target<len(enemies): errors.append("单体敌人目标缺失或越界")
                     elif enemies[target]["hp"] is None or enemies[target]["hp"]<=0: errors.append("目标血量未知或已为0")
-                elif rule["target"] in ("Self", "AllEnemies", "None"):
+                elif requires_target is False:
                     if proposal["target_index"] is not None: errors.append("该牌不应指定单体敌人")
                 else: errors.append("当前未支持该牌的特殊目标类型")
         if any(card.get("upgraded") is None and card.get("playable") is not False and

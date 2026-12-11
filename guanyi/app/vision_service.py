@@ -33,13 +33,18 @@ class VisionService:
 
     prepare_image = staticmethod(prepare_image)
 
-    def recognize(self, image_path, timeout_s=config.TIMEOUT_S, save=True, game="generic", cancel=None, backend="cloud"):
+    def recognize(self, image_path, timeout_s=config.TIMEOUT_S, save=True, game="generic", cancel=None, backend="cloud",
+                  *, cloud_gallery=False, cloud_crops=()):
         if backend not in ("local", "cloud"):
             raise ValueError("请选择本地或云端识图")
+        crops = frozenset(cloud_crops)
+        if crops - {"hand", "intent", "status"} or (crops and not cloud_gallery):
+            raise ValueError("云端局部图需要启用图库，并选择 hand、intent 或 status")
+        local = backend == "local"
         client = self.local_client if backend == "local" else self.client
         started = time.monotonic()
         record = {"ok": False, "status": "failed", "observation": None, "summary": "",
-                  "warnings": [], "error": None, "prompt_version": "local-vl-v9" if backend == "local" else PROMPT_VERSION,
+                  "warnings": [], "error": None, "prompt_version": "local-vl-v10" if backend == "local" else PROMPT_VERSION,
                   "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
                   "request_id": "vision-" + uuid.uuid4().hex,
                   "usage": {}, "cost": {}, "model": "", "saved_path": None,
@@ -72,7 +77,7 @@ class VisionService:
         try:
             if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not 0 < timeout_s <= 300:
                 raise ImageInputError("等待时间应在0到300秒之间")
-            frame = prepare_image(image_path, keep_source=backend == "local" and game in ("sts2","auto"))
+            frame = prepare_image(image_path, keep_source=(local or cloud_gallery) and game in ("sts2","auto"))
             record["image"] = frame.metadata()
             if game not in ("auto", "generic", "sts2"):
                 raise ImageInputError("请选择通用识别或杀戮尖塔2适配")
@@ -116,8 +121,9 @@ class VisionService:
                 record["profile_detection"] = {"reason": "标题检查未完成，使用通用模式；可手动指定游戏"}
         try:
             if cancel is not None and cancel.is_set():return finish()
-            references = [] if backend == "local" else load_references(game)
-            gallery = match_status_icons(frame) if backend == "local" and game == "sts2" else None
+            use_gallery = game == "sts2" and (local or cloud_gallery)
+            references = [] if local or use_gallery else load_references(game)
+            gallery = match_status_icons(frame) if use_gallery else None
             monsters = match_monsters(frame, gallery) if gallery is not None else None
         except (OSError, ValueError, ImageInputError) as exc:
             record["error"] = {"code": "reference_error", "message": "本地敌人参考图无法读取，尚未请求模型。",
@@ -125,22 +131,27 @@ class VisionService:
             return finish()
         try:
             record["references"] = [{k: v for k, v in entry.items() if k != "frame"} for entry in references]
-            local = backend == "local"
-            messages = build_messages(frame, game=game, references=references, local=local)
+            messages = build_messages(frame, game=game, references=references, local=local,
+                                      include_hand_crop=local or (use_gallery and "hand" in crops))
             options = {"response_format": observation_response_format()} if local else {}
-            if local:
+            if use_gallery and not local:
+                record["request_settings"]["same_frame_crops"] = sorted(crops)
+                record["prompt_version"] = PROMPT_VERSION + "-gallery"
+            if local or use_gallery:
                 record["reference_layout"] = "local_power_templates" if gallery is not None else "screenshot_only"
                 if monsters is not None:
                     record["monster_gallery"] = monsters
                     hint = monster_hint(monsters)
                     if hint:
                         messages[1]["content"].append({"type":"text","text":hint})
-                    messages[1]["content"].extend(intent_detail(frame, monsters))
+                    if local or "intent" in crops:
+                        messages[1]["content"].extend(intent_detail(frame, monsters))
                 if gallery is not None:
                     record["icon_gallery"] = gallery
                     hint = icon_hint(gallery)
                     if hint:
-                        messages[1]["content"].extend(status_detail(frame, gallery))
+                        if local or "status" in crops:
+                            messages[1]["content"].extend(status_detail(frame, gallery))
                         messages[1]["content"].append({"type":"text","text":hint})
             if cancel is not None and cancel.is_set():return finish()
             llm = wait_call(lambda: client.chat(messages, temperature=config.TEMPERATURE,
@@ -183,7 +194,7 @@ class VisionService:
             annotate_tooltip_sources(observation)
             if gallery is not None:
                 apply_icon_matches(observation, gallery)
-                if observation["scene"] == "combat":
+                if local and observation["scene"] == "combat":
                     counters = read_status_counters(frame, observation, gallery, client, deadline, cancel, folder)
                     record["counter_pass"] = counters
                     if cancel is not None and cancel.is_set():

@@ -410,33 +410,36 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
             "type": "text",
             "text": (
                 "这是敌人头顶意图局部图。逐行查看左侧编号对应的右侧全部并排图标与白色数字原文，按从左到右顺序填入 icons 数组（同一行可能有 1 个或 2 个并排图标，不要漏掉右侧图标）："
-                "1) 直斜向红色剑配白色数字填 \"attack\"：只抄写画面上确实存在的白色描边数字到 raw_text（例如 \"8\"、\"17\" 或 \"3×3\"），绝不计算总伤害，也绝不把红色图形本身当数字！"
-                "若是 D×N，damage 必须填乘号左边的单次伤害 D（如 \"3×3\" 填 damage=3、hits=3，不得填 9），hits 填乘号右边的次数 N；"
-                "若是单个白色数字 D（无×），填 damage=D、hits=1；"
-                "2) 红色打圈弯箭头（“懦弱/逃跑”图标：完整帧是带圆环向右指的红色弯箭头；因该图标从尾到头循环渐显，中途帧可能只显示前半截红色弯弧或形似“6”/“e”的红色圆环、尚未显出箭头尖，但周围绝无白色伤害数字）填 \"escape\"，raw_text=null, damage=null, hits=null；"
+                "1) 直斜向红色剑配白色数字填 \"attack\"：只按画面原样抄写确实存在的白色描边数字文本到 raw_text（例如 \"8\"、\"17\" 或 \"3×3\"，保留乘号原文，绝不心算总伤害，也绝不把红色图形本身当数字）；"
+                "2) 红色打圈弯箭头（“懦弱/逃跑”图标：完整帧是带圆环向右指的红色弯箭头；因该图标从尾到头循环渐显，中途帧可能只显示前半截红色弯弧或形似“6”/“e”的红色圆环、尚未显出箭头尖，但周围绝无白色伤害数字）填 \"escape\"，raw_text=null；"
                 "3) 青蓝色向上箭头填 \"buff\"；"
                 "4) 盾牌或格挡图标填 \"defend\"；"
                 "5) 橙色发光矩形卡牌图标（常与红剑并排出现，表示对卡牌施加负面效果）填 \"card_debuff\"；"
-                "6) 紫色/绿色漩涡、骷髅或向下负面箭头填 \"debuff\"；眩晕填 \"stun\"；睡眠填 \"sleep\"；其他可见非空图标填 \"other\" 并在 label 简述图形；"
-                "7) 若无白色攻击数字，raw_text=null, damage=null, hits=null；只有头顶区域确实空无一物或完全被遮挡看不清时 icons 才填 []。"
+                "6) 紫色/绿色漩涡、骷髅或向下负面箭头填 \"debuff\"；眩晕填 \"stun\"；睡眠填 \"sleep\"；仅当出现其他可见未知图标时填 \"other\" 并在 label 简述图形（已知图标不输出 label）；"
+                "7) 若无白色攻击数字，raw_text=null；只有头顶区域确实空无一物或完全被遮挡看不清时 icons 才填 []。"
             ),
         },
     ]
-    int_or_null = {"anyOf": [{"type": "integer", "minimum": 0, "maximum": 10000}, {"type": "null"}]}
-    str_or_null = {"anyOf": [{"type": "string"}, {"type": "null"}]}
-    icon_enum = ["attack", "buff", "defend", "card_debuff", "debuff", "escape", "stun", "sleep", "other"]
-    entry_schema = {
-        "type": "object",
-        "properties": {
-            "icons": {"type": "array", "items": {"type": "string", "enum": icon_enum}, "maxItems": 4},
-            "raw_text": str_or_null,
-            "damage": int_or_null,
-            "hits": int_or_null,
-            "label": str_or_null,
-        },
-        "required": ["icons", "raw_text", "damage", "hits", "label"],
-        "additionalProperties": False,
-    }
+    known = {"enum": ["attack", "buff", "defend", "card_debuff", "debuff", "escape", "stun", "sleep"]}
+    any_icon = {"enum": [*known["enum"], "other"]}
+    raw_text = {"anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}]}
+    known_icons = {"type": "array", "items": known, "maxItems": 4}
+
+    # Place the first unknown icon in any of the four slots. Only this branch needs a label.
+    with_other = [
+        {"type": "array", "prefixItems": [known] * i + [{"const": "other"}],
+         "items": any_icon, "minItems": i + 1, "maxItems": 4}
+        for i in range(4)
+    ]
+    def entry(icons, **extra):
+        fields = {"icons": icons, "raw_text": raw_text, **extra}
+        return {"type": "object", "properties": fields, "required": list(fields),
+                "additionalProperties": False}
+
+    entry_schema = {"anyOf": [
+        entry(known_icons),
+        entry({"anyOf": with_other}, label={"type": "string", "minLength": 1}),
+    ]}
     schema = {
         "type": "object",
         "properties": {k: entry_schema for k in items},

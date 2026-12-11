@@ -32,7 +32,17 @@ JSON结构示例（示例中的null和数组条目不是需要补齐的事实）
 """ + json.dumps(OBSERVATION_EXAMPLE, ensure_ascii=False)
 
 
-def build_messages(frame, game="generic", references=None, *, local=False, include_hand_crop=True):
+def hand_detail(frame):
+    with Image.open(io.BytesIO(frame.png)) as image:
+        w, h = image.size
+        hand = image.crop((0, int(h*0.73), w, h))
+        buf = io.BytesIO()
+        hand.save(buf, format="PNG")
+    return [{"type":"text","text":"同一张图底部的放大视图，仅用来核对能量圆球和手牌原名。两张图只算同一个局面。"},
+                    {"type":"image_url","image_url":{"url":"data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")}}]
+
+
+def build_messages(frame, game="generic", references=None, *, local=False, include_hand_crop=None):
     from .profiles import INTENT_AND_UPGRADE, PROFILE_RULES
     if local:
         system = (
@@ -50,14 +60,8 @@ def build_messages(frame, game="generic", references=None, *, local=False, inclu
             system += "\n" + INTENT_AND_UPGRADE
         content = [{"type":"text","text":"游戏画面全图："},
                    {"type":"image_url","image_url":{"url":frame.data_uri}}]
-        if game == "sts2" and include_hand_crop:
-            with Image.open(io.BytesIO(frame.png)) as image:
-                w, h = image.size
-                hand = image.crop((0, int(h*0.73), w, h))
-                buf = io.BytesIO()
-                hand.save(buf, format="PNG")
-            content.extend([{"type":"text","text":"同一张图底部的放大视图，仅用来核对能量圆球和手牌原名。两张图只算同一个局面。"},
-                            {"type":"image_url","image_url":{"url":"data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")}}])
+        if game == "sts2" and include_hand_crop is not False:
+            content.extend(hand_detail(frame))
         content.append({"type":"text","text":"只输出一个局面。没有弹出的详情窗口时省略 tooltips。"})
         return [{"role":"system", "content":system}, {"role":"user", "content":content}]
     system = SYSTEM_PROMPT
@@ -67,6 +71,8 @@ def build_messages(frame, game="generic", references=None, *, local=False, inclu
         {"type": "text", "text": "这是本次需要识别的截图。仅按约定JSON结构输出可见局面："},
         {"type": "image_url", "image_url": {"url": frame.data_uri}},
     ]
+    if game == "sts2" and include_hand_crop:
+        content.extend(hand_detail(frame))
     for reference in references or []:
         content.extend([
             {"type": "text", "text": "以下是资料库%s参考图，非当前截图：%s（%s）。仅用于外形匹配名称，不读取其当前数值。" % (

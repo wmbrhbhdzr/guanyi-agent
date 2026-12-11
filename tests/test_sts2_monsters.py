@@ -166,8 +166,8 @@ class MonsterGalleryTests(unittest.TestCase):
         class FakeClient:
             def chat(self, *args, **kwargs):
                 payload = {
-                    "E1": {"icons": ["attack", "card_debuff"], "raw_text": "17", "damage": 17, "hits": 1, "label": None},
-                    "E2": {"icons": ["defend", "buff"], "raw_text": None, "damage": None, "hits": None, "label": None},
+                    "E1": {"icons": ["attack", "card_debuff"], "raw_text": "17"},
+                    "E2": {"icons": ["defend", "buff"], "raw_text": None},
                 }
                 return SimpleNamespace(
                     ok=True,
@@ -186,6 +186,32 @@ class MonsterGalleryTests(unittest.TestCase):
             [(e["intent"], e["intent_damage"], e["intent_hits"]) for e in obs["enemies"]],
             [("攻击+卡牌减益", 17, 1), ("防守+增益", None, None)],
         )
+
+    def test_unknown_compound_intent_keeps_label_and_multihit_text(self):
+        import time
+        from unittest.mock import Mock
+        from guanyi.ai.llm_client import LlmResult
+        from guanyi.ai.vision_grammar import vision_output_format
+        from guanyi.vision.sts2_monsters import read_enemy_intents
+
+        path = self.root / "unknown.png"
+        self.image.save(path)
+        frame = prepare_image(path, keep_source=True)
+        obs = {"scene": "combat", "enemies": [{}]}
+        matches = {"rows": [{"index": 0, "intent_source_box": (500, 100, 680, 220)}]}
+        verdict = {"icons": ["attack", "buff", "defend", "other"], "raw_text": "3×3", "label": "沙漏"}
+        client = Mock()
+        client.chat.return_value = LlmResult(ok=True, text=json.dumps({"E1": verdict}), finish_reason="stop")
+        read_enemy_intents(frame, obs, matches, client, time.monotonic() + 10, None)
+        enemy = obs["enemies"][0]
+        self.assertEqual((enemy["intent"], enemy["intent_damage"], enemy["intent_hits"]),
+                         ("攻击+增益+防守+沙漏", 3, 3))
+        fmt = client.chat.call_args.kwargs["response_format"]
+        known, unknown = fmt["json_schema"]["schema"]["properties"]["E1"]["anyOf"]
+        self.assertEqual(known["required"], ["icons", "raw_text"])
+        self.assertEqual(unknown["required"], ["icons", "raw_text", "label"])
+        self.assertEqual(len(unknown["properties"]["icons"]["anyOf"]), 4)
+        self.assertIn("grammar", vision_output_format(fmt))
 
     def test_unmatched_enemy_fallback_locates_overhead_intent_without_matching_blank_frame(self):
         blank_path = self.root / "blank_unmatched.png"

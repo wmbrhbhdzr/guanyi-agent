@@ -1,0 +1,50 @@
+"""The local vision client must preserve schema bounds while reducing JSON whitespace."""
+
+import json
+import unittest
+from unittest.mock import patch
+
+from guanyi.ai.llamacpp import LlamaCppVisionClient
+from guanyi.vision.schema import ObservationError, observation_response_format, parse_observation
+from test_vision import valid_observation
+
+
+class LocalVisionGrammarTests(unittest.TestCase):
+    def request(self, response_format):
+        with patch("guanyi.ai.llamacpp._local_chat") as send:
+            LlamaCppVisionClient().chat([], timeout=2, max_tokens=100, response_format=response_format)
+        return send.call_args.args[0]
+
+    def test_observation_preserves_bounds_and_allows_unindented_lines(self):
+        fmt = observation_response_format()
+        grammar = self.request(fmt)["grammar"]
+        for limit in (120, 150, 500):
+            self.assertIn(f"json-char{{0,{limit}}}", grammar)
+        self.assertIn(r'"," (" " | "\n")?', grammar)
+        self.assertNotIn("grammar", fmt)
+
+        obs = valid_observation()
+        obs["hand"][0]["name"] = "牌" * 120
+        self.assertEqual(parse_observation(json.dumps(obs))["hand"], obs["hand"])
+        obs["hand"][0]["name"] += "牌"
+        with self.assertRaises(ObservationError):
+            parse_observation(json.dumps(obs))
+
+    def test_counters_are_single_line_and_allow_signed_readings(self):
+        fmt = {"type": "json_schema", "json_schema": {"name": "visible_counters", "strict": True,
+               "schema": {"type": "object", "required": ["A", "B"], "additionalProperties": False,
+                          "properties": dict.fromkeys(["A", "B"], {"anyOf": [
+                              {"type": "integer", "minimum": -1000000, "maximum": 1000000},
+                              {"type": "null"}]})}}}
+        grammar = self.request(fmt)["grammar"]
+        self.assertIn('"," " "?', grammar)
+        self.assertNotIn(r'"\n"?', grammar)
+        self.assertIn('"-"?', grammar)
+
+    def test_native_format_for_upgrade_and_unknown_constraint(self):
+        fmt = observation_response_format()
+        fmt["json_schema"]["name"] = "card_upgrade_check"
+        self.assertEqual(self.request(fmt)["response_format"], fmt)
+        fmt["json_schema"]["name"] = "observation"
+        fmt["json_schema"]["schema"]["properties"]["scene"]["pattern"] = "combat"
+        self.assertEqual(self.request(fmt)["response_format"], fmt)

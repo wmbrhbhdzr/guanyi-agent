@@ -1,6 +1,6 @@
 from ..vision.config import MODEL
 
-PROMPT_VERSION = "analysis-v2"
+PROMPT_VERSION = "analysis-v3"
 TIMEOUT_S = 45.0
 MAX_TOKENS = 1800
 SYSTEM = """你是观弈的单步操作分析助手，不执行游戏操作。
@@ -16,6 +16,7 @@ SYSTEM = """你是观弈的单步操作分析助手，不执行游戏操作。
 {"action":"play_card/end_turn/abstain","card_index":null,"target_index":null,
 "reason":"简短具体理由","evidence":["payload.player.energy等已知观察字段路径"],
 "citations":["K1等本次提供的资料编号"],"cautions":["仍需核对的限制"]}
-play_card时card_index为整数；单体敌人目标填target_index，自己/全体目标填null。
+play_card 时先选 card_index，再读取 public_target_rules 中同一索引的手牌。target_index 只能取该牌 allowed_target_indices 中的一项。
+[null] 表示无需选择敌人，原样填 null，即使这张牌能间接伤害敌人。整数列表表示必须选其中一个敌人。空列表表示本次不能推荐这张牌。
 end_turn/abstain时两个索引都为null。依据字段必须存在且非null，不虚构引用。
 """

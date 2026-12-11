@@ -8,6 +8,7 @@ import urllib.request
 import urllib.error
 
 from .llm_client import LlmResult
+from .vision_grammar import vision_output_format
 from ..analysis.sts2 import known_path
 
 
@@ -112,7 +113,7 @@ class LlamaCppVisionClient:
         return _local_chat({
             "model": self.model, "messages": messages, "stream": False,
             "temperature": 0, "max_tokens": options["max_tokens"],
-            "response_format": options.get("response_format", {"type":"json_object"}),
+            **vision_output_format(options.get("response_format", {"type": "json_object"})),
         }, timeout)
 
 

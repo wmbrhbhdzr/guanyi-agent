@@ -50,6 +50,30 @@ class AnalysisTests(unittest.TestCase):
         content=json.loads(self.client.messages[0][1]["content"][0]["text"])
         self.assertNotIn("source",content)
         self.assertEqual(content["visual_observation"]["player"]["energy"],3)
+        self.assertEqual(content["public_target_rules"][0]["allowed_target_indices"], [0])
+        self.assertNotIn("requires_enemy_target", content["visual_observation"]["hand"][0])
+
+    def test_hand_slots_and_checker_share_target_requirements(self):
+        from guanyi.analysis.sts2 import Sts2AnalysisAdapter
+        adapter = Sts2AnalysisAdapter()
+        payload = copy.deepcopy(self.task["payload"])
+        names = ["打击+", "防御＋", "飞剑回旋镖", "笨拙", "未收录的牌", "打击+", "突破", None]
+        payload["hand"] = [{"name": name, "cost": 0, "upgraded": False} for name in names]
+        payload["hand"][5]["playable"] = False
+        payload["enemies"] = [{"hp": 0}, {"hp": 7}, {"hp": None}, {"hp": 3}]
+        rules = adapter.context(payload)
+        self.assertEqual([r["card_index"] for r in rules], list(range(len(names))))
+        self.assertEqual([r["name"] for r in rules], names)
+        self.assertEqual([r["requires_enemy_target"] for r in rules],
+                         [True, False, False, False, None, True, False, None])
+        options = [[1, 3], [None], [None], [], [], [], [None], []]
+        self.assertEqual([r["allowed_target_indices"] for r in rules], options)
+        for slot, allowed in enumerate(options):
+            for target in (None, 0, 1, 2, 3, 4):
+                with self.subTest(slot=slot, target=target):
+                    candidate = proposal(card_index=slot, target_index=target, evidence=["payload.player.energy"])
+                    self.assertEqual(adapter.check(candidate, payload, [{"id": "K1"}])["ok"],
+                                     target in allowed)
 
     def test_02_review_input_rejected(self):
         task=self.obs.create(recognition())
