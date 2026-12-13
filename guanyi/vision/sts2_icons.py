@@ -191,7 +191,11 @@ def _coarse_index(templates):
     # The same offsets apply at every alignment, independently of frame width.
     r = _COARSE_RADIUS
     indices = ((cy_arr + r) * (2*r + 1) + cx_arr + r).astype(np.intp)
-    built = (items, indices, crgb_arr, caf_arr, cw_arr, owner_arr)
+    # The two foreground brightness levels are static. Keep RGB planes contiguous
+    # so every slot only needs to add its own background, without transposing.
+    colors = tuple(np.ascontiguousarray((caf_arr * np.minimum(255., crgb_arr + boost)).transpose(2, 0, 1))
+                   for boost in (0., 36.))
+    built = (items, indices, colors, 1. - caf_arr[:, :, 0], cw_arr, owner_arr)
     if len(_COARSE_CACHE) >= 2:
         _COARSE_CACHE.clear()
     _COARSE_CACHE[cache_key] = (templates, built)
@@ -202,12 +206,11 @@ def _coarse_errors(px_f, cx, cy, indices, weights, expected):
     """Keep only the best error per template variant, one alignment at a time."""
     best = np.full(len(indices), np.inf, dtype=np.float32)
     r = _COARSE_RADIUS
-    channels = [np.ascontiguousarray(ref.transpose(2, 0, 1)) for ref in expected]
     for dy, dx in zip(_COARSE_DY, _COARSE_DX):
         y, x = cy + dy, cx + dx
         tile = px_f[y-r:y+r+1, x-r:x+r+1].reshape(-1, 3)
         red, green, blue = np.take(tile.T, indices, axis=1)
-        for red_ref, green_ref, blue_ref in channels:
+        for red_ref, green_ref, blue_ref in expected:
             # Preserve RGB addition order and zero weights for padded samples.
             diff = np.abs(red - red_ref)
             diff += np.abs(green - green_ref)
@@ -371,11 +374,11 @@ def _match(pixels, cx, cy, templates, *, px_f=None, anchored=False):
     coarse = _coarse_index(templates) if len(templates) > 32 else None
     scores = []
     if coarse is not None:
-        items, indices, crgb_arr, caf_arr, cw_arr, owner_arr = coarse
+        items, indices, colors, transparency, cw_arr, owner_arr = coarse
         bg_est = np.median(px_f[cy + _OUTER_Y, cx + _OUTER_X], axis=0)
-        exp_c0 = caf_arr * crgb_arr + (1.0 - caf_arr) * bg_est
-        exp_c1 = caf_arr * np.minimum(255.0, crgb_arr + 36.0) + (1.0 - caf_arr) * bg_est
-        row_errs = _coarse_errors(px_f, cx, cy, indices, cw_arr, (exp_c0, exp_c1))
+        background = transparency * bg_est[:, None, None]
+        expected = tuple(color + background for color in colors)
+        row_errs = _coarse_errors(px_f, cx, cy, indices, cw_arr, expected)
         t_errs = np.full(len(items), 999.0, dtype=np.float32)
         np.minimum.at(t_errs, owner_arr, row_errs)
         top_k = min(24, len(items))

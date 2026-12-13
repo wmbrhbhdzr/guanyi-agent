@@ -10,7 +10,7 @@ from pathlib import Path
 from ..agent.runtime import wait_call
 from ..ai.llm_client import LlmClient
 from ..ai.llamacpp import LlamaCppVisionClient
-from ..vision.images import ImageInputError, prepare_image
+from ..vision.images import ImageFrame, ImageInputError, prepare_image
 from ..vision.prompts import PROMPT_VERSION, build_messages
 from ..vision.schema import ObservationError, observation_response_format, observation_warnings, parse_observation, summarize_observation, annotate_tooltip_sources
 from ..vision.profiles import apply_rules, apply_intent_tooltips, load_references
@@ -45,9 +45,9 @@ class VisionService:
 
     def recognize(self, image_path, timeout_s=config.TIMEOUT_S, save=True, game="generic", cancel=None, backend="cloud",
                   *, cloud_gallery=None, cloud_crops=(), local_review=None):
-        """Use the STS2 cloud preset unless an experiment explicitly selects a gallery mode.
+        """Read a file or the validated ImageFrame supplied by window capture.
 
-        False replays the static references; True uses exactly the specified crops.
+        For cloud_gallery, False replays static references; True uses the specified crops.
         Local STS2: 'full' always rereads located counters and intents; 'adaptive'
         allows same-frame pixel checks to corroborate clear first-pass values;
         'guarded' also aligns adjacent or shielded bars and checks contradictory
@@ -107,7 +107,8 @@ class VisionService:
         try:
             if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not 0 < timeout_s <= 300:
                 raise ImageInputError("等待时间应在0到300秒之间")
-            frame = prepare_image(image_path, keep_source=(local or cloud_gallery) and game in ("sts2","auto"))
+            frame = image_path if isinstance(image_path, ImageFrame) else prepare_image(
+                image_path, keep_source=(local or cloud_gallery) and game in ("sts2", "auto"))
             record["image"] = frame.metadata()
             if game not in ("auto", "generic", "sts2"):
                 raise ImageInputError("请选择通用识别或杀戮尖塔2适配")

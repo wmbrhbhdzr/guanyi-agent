@@ -1,4 +1,4 @@
-"""Validate and normalize a user-selected screenshot, without screen capture."""
+"""Validate and normalize imported files and captured window pixels."""
 
 import base64
 import hashlib
@@ -12,6 +12,7 @@ from .config import MAX_EDGE
 
 # Bound the decoded copy kept during same-frame reviews, even for a 40 MP input.
 _MAX_CACHED_PIXELS = 4096 * 2160
+_MAX_SOURCE_BYTES = 20 * 1024 * 1024
 
 
 class ImageInputError(ValueError):
@@ -63,6 +64,54 @@ class ImageFrame:
         return image
 
 
+def _validate_size(image):
+    if min(image.size) < 64 or image.width * image.height > 40_000_000:
+        raise ImageInputError("图片过小或像素过多，请选用清晰的游戏截图（至少64×64，最多4000万像素）")
+
+
+def _validate_bytes(raw):
+    if len(raw) > _MAX_SOURCE_BYTES:
+        raise ImageInputError("图片超过20 MB，请裁剪为游戏区域后再识别")
+
+
+def _png(image):
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _make_frame(image, name, original_size, raw, max_edge, keep_source, *, captured=False):
+    native = image if keep_source and image.width * image.height <= _MAX_CACHED_PIXELS else None
+    resize = max(image.size) > max_edge
+    if resize:
+        if native is not None:
+            image = image.copy()  # thumbnail mutates in place; keep the full-resolution crop source.
+        image.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+    extrema = image.getextrema()
+    if all(high <= 8 for low, high in extrema) or all(low >= 247 for low, high in extrema):
+        raise ImageInputError("图片接近纯黑或纯白，没有可识别内容，请换一张游戏截图")
+    # Only a PNG we just encoded from clean RGB pixels can bypass normalization.
+    png = raw if captured and not resize else _png(image)
+    preview = image if keep_source and image.width * image.height <= _MAX_CACHED_PIXELS else None
+    return ImageFrame(png, name, original_size, image.size, hashlib.sha256(raw).hexdigest(),
+                      raw if keep_source else b"", _preview=preview, _native=native)
+
+
+def prepare_capture(picture, path):
+    """Save the original window pixels and prepare this same frame exactly once."""
+    _validate_size(picture)
+    if picture.mode != "RGB" or picture.info:
+        # Non-native backends may supply transparency, orientation or PNG metadata.
+        picture.save(path)
+        return prepare_image(path, MAX_EDGE, keep_source=True)
+    image = picture.copy()
+    raw = _png(image)
+    _validate_bytes(raw)
+    frame = _make_frame(image, path.name, image.size, raw, MAX_EDGE, True, captured=True)
+    path.write_bytes(raw)
+    return frame
+
+
 def prepare_image(path, max_edge=MAX_EDGE, *, keep_source=False):
     """Limit file/pixel size, apply orientation, remove metadata, encode PNG."""
     try:
@@ -70,9 +119,8 @@ def prepare_image(path, max_edge=MAX_EDGE, *, keep_source=False):
         if not path.is_file():
             raise ImageInputError("找不到截图文件，请重新选择")
         with path.open("rb") as stream:
-            raw = stream.read(20 * 1024 * 1024 + 1)
-        if len(raw) > 20 * 1024 * 1024:
-            raise ImageInputError("图片超过20 MB，请裁剪为游戏区域后再识别")
+            raw = stream.read(_MAX_SOURCE_BYTES + 1)
+        _validate_bytes(raw)
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
             with Image.open(io.BytesIO(raw)) as source:
@@ -80,8 +128,7 @@ def prepare_image(path, max_edge=MAX_EDGE, *, keep_source=False):
                     raise ImageInputError("请使用 PNG、JPEG、WebP 或 BMP 静态图片")
                 if getattr(source, "n_frames", 1) != 1:
                     raise ImageInputError("暂不支持动画或多帧图片，请先导出一帧")
-                if min(source.size) < 64 or source.width * source.height > 40_000_000:
-                    raise ImageInputError("图片过小或像素过多，请选用清晰的游戏截图（至少64×64，最多4000万像素）")
+                _validate_size(source)
                 original_size = source.size
                 oriented = ImageOps.exif_transpose(source)
                 if oriented.mode == "RGB" and not oriented.info:
@@ -91,22 +138,7 @@ def prepare_image(path, max_edge=MAX_EDGE, *, keep_source=False):
                     rgba = oriented.convert("RGBA")
                     image = Image.new("RGB", rgba.size, "white")
                     image.paste(rgba, mask=rgba.getchannel("A"))
-                native = None
-                if keep_source and image.width * image.height <= _MAX_CACHED_PIXELS:
-                    # thumbnail mutates in place. Share only when no resize is needed.
-                    native = oriented if oriented.mode == "RGB" else image
-                    if native is image and max(image.size) > max_edge:
-                        image = image.copy()
-                image.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
-                extrema = image.getextrema()
-                if all(high <= 8 for low, high in extrema) or all(low >= 247 for low, high in extrema):
-                    raise ImageInputError("图片接近纯黑或纯白，没有可识别内容，请换一张游戏截图")
-                buffer = io.BytesIO()
-                image.save(buffer, format="PNG")
-        preview = image if keep_source and image.width * image.height <= _MAX_CACHED_PIXELS else None
-        return ImageFrame(buffer.getvalue(), path.name, original_size, image.size,
-                          hashlib.sha256(raw).hexdigest(), raw if keep_source else b"",
-                          _preview=preview, _native=native)
+        return _make_frame(image, path.name, original_size, raw, max_edge, keep_source)
     except ImageInputError:
         raise
     except (OSError, ValueError, TypeError, UnidentifiedImageError,

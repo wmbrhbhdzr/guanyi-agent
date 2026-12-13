@@ -1,10 +1,12 @@
 """Window session behavior with pixel fixtures; no desktop or network required."""
 
+import hashlib
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -95,6 +97,67 @@ class WindowCaptureTests(unittest.TestCase):
             self.assertEqual(result["references"], [])
         self.assertEqual(len(client.messages), 2)
         self.assertEqual(client.messages[0], client.messages[1])
+
+    def test_rgb_capture_prepares_once_and_reuses_png_only_when_unscaled(self):
+        from guanyi.app.vision_service import VisionService
+        from guanyi.vision import images
+        from test_vision import FakeClient
+
+        client = FakeClient()
+        service = VisionService(client=client, out_dir=self.root / "vision")
+        windows = WindowVisionService(service, self.backend, self.root)
+        for size, calls in [((400, 240), 1), ((2160, 1080), 2)]:
+            self.backend.picture = Image.new("RGB", size, "#456789")
+            self.backend.picture.putpixel((size[0] - 1, 0), (1, 2, 3))
+            with patch.object(images, "_png", wraps=images._png) as encode, \
+                    patch("guanyi.app.vision_service.prepare_image", side_effect=AssertionError("second pass")):
+                got = windows.run_once(self.backend.window, game="generic")
+                self.assertTrue(got["ok"], got.get("error"))
+                self.assertEqual(encode.call_count, calls)
+                skipped = windows.run_once(self.backend.window, previous_hash=got["capture_hash"])
+                self.assertEqual(skipped["status"], "unchanged")
+                self.assertGreaterEqual(skipped["capture_elapsed_ms"], 0)
+                self.assertGreaterEqual(got["capture_elapsed_ms"], got["elapsed_ms"])
+                self.assertEqual(encode.call_count, calls)
+            source = Path(got["capture_path"])
+            with Image.open(source) as original:
+                self.assertEqual(original.tobytes(), self.backend.picture.tobytes())
+            imported = images.prepare_image(source, keep_source=True)
+            self.assertEqual(got["image"], imported.metadata())
+            self.assertEqual(Path(got["image_path"]).read_bytes(), imported.png)
+            digest = hashlib.sha256(self.backend.picture.tobytes() + str(size).encode("ascii"))
+            self.assertEqual(got["capture_hash"], digest.hexdigest())
+        self.assertEqual(len(client.messages), 2)
+
+    def test_capture_fallback_and_resize_preserve_native_pixels(self):
+        from guanyi.vision import images
+
+        for mode, color, limit in [("RGB", "#123456", 10), ("RGB", "#456789", 1000000),
+                                   ("RGBA", (100, 60, 40, 128), 1000000)]:
+            source = Image.new(mode, (400, 240), color)
+            path = self.root / "input.png"
+            with patch.object(images, "MAX_EDGE", 200), patch.object(images, "_MAX_CACHED_PIXELS", limit):
+                frame = images.prepare_capture(source, path)
+            source.paste("black", (0, 0, 400, 240))
+            expected = images.prepare_image(path, max_edge=frame.size[0], keep_source=True)
+            self.assertEqual(frame.metadata(), expected.metadata())
+            self.assertEqual(frame.native_image().tobytes(), expected.native_image().tobytes())
+            self.assertEqual(frame.submitted_image().tobytes(), expected.submitted_image().tobytes())
+            if limit == 10:
+                self.assertIsNone(frame._native)
+                self.assertIsNone(frame._preview)
+
+    def test_capture_limits_and_save_error_prevent_model_request(self):
+        from guanyi.vision import images
+
+        with patch.object(images, "_MAX_SOURCE_BYTES", 10):
+            self.assertFalse(self.service.run_once(self.backend.window)["ok"])
+        with patch.object(Path, "write_bytes", side_effect=OSError("write failed")):
+            self.assertFalse(self.service.run_once(self.backend.window)["ok"])
+        for size, color in [((40, 200), "red"), ((400, 240), "white")]:
+            self.backend.picture = Image.new("RGB", size, color)
+            self.assertFalse(self.service.run_once(self.backend.window)["ok"])
+        self.assertEqual(self.vision.calls, [])
 
     def test_04_manual_generic_is_respected(self):
         self.service.run_once(self.backend.window, game="generic")

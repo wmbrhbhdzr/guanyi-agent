@@ -8,7 +8,7 @@ import uuid
 from pathlib import Path
 
 from ..capture import CaptureError, WindowsCapture
-from ..vision.images import ImageInputError, prepare_image
+from ..vision.images import ImageInputError, prepare_capture
 from .vision_service import VisionService
 
 
@@ -41,17 +41,19 @@ class WindowVisionService:
             picture, current = self.backend.capture(window)
             if cancel.is_set():
                 return {**result, "status": "stopped"}
-            digest = hashlib.sha256(picture.tobytes() + str(picture.size).encode("ascii")).hexdigest()
+            pixels = hashlib.sha256(picture.tobytes())
+            pixels.update(str(picture.size).encode("ascii"))
+            digest = pixels.hexdigest()
             metadata = {**current.to_dict(), "method": "PrintWindow-client", "size": list(picture.size),
                         "pixel_sha256": digest}
             result.update(capture=metadata, capture_hash=digest)
             if previous_hash == digest:
-                return {**result, "ok": True, "status": "unchanged"}
+                result.update(ok=True, status="unchanged")
+                return result
             folder = self.out_dir / ("capture-" + uuid.uuid4().hex)
             folder.mkdir(parents=True, exist_ok=False)
-            path = folder / "input.png"; picture.save(path)
-            # Reject blank/corrupt frames before upload; validates rendered pixels.
-            prepare_image(path)
+            path = folder / "input.png"
+            frame = prepare_capture(picture, path)
             result["capture_path"] = str(path)
             if cancel.is_set():
                 result["status"] = "stopped"
@@ -60,10 +62,12 @@ class WindowVisionService:
                 result.update(ok=True, status="captured")
             else:
                 effective = current.profile if game == "auto" and current.supported and current.profile != "generic" else game
-                options={"game":effective}
-                if isinstance(self.vision,VisionService):options.update(cancel=cancel, backend=backend, local_review=local_review)
-                result = {**self.vision.recognize(path, **options),
-                          "capture_path": str(path), "capture": metadata, "capture_hash": digest}
+                if isinstance(self.vision, VisionService):
+                    reading = self.vision.recognize(frame, game=effective, cancel=cancel, backend=backend,
+                                                    local_review=local_review)
+                else:
+                    reading = self.vision.recognize(path, game=effective)
+                result.update(reading)
                 if cancel.is_set():
                     result.update(status="stopped", stopped_after_request=True)
             return result

@@ -483,11 +483,18 @@ class StatusGalleryTests(unittest.TestCase):
 
         variants = [variant(21), variant(45)]
         templates = {str(i): (str(i), [v]) for i, v in enumerate(variants)}
-        _, indices, rgb, alpha, weights, _ = icons._coarse_index(templates)
+        _, indices, colors, transparency, weights, _ = icons._coarse_index(templates)
+        rgb = np.zeros((*weights.shape, 3), dtype=np.float32)
+        alpha = np.zeros((*weights.shape, 1), dtype=np.float32)
+        for i, (y, x, fg, af, *_) in enumerate(variants):
+            rgb[i, :len(y)], alpha[i, :len(y)] = fg, af
         for cx, cy in ((16, 16), (50, 26)):
             bg = np.median(pixels[cy + icons._OUTER_Y, cx + icons._OUTER_X], axis=0)
             refs = [alpha * np.minimum(255, rgb + boost) + (1 - alpha) * bg for boost in (0, 36)]
-            tiled = icons._coarse_errors(pixels, cx, cy, indices, weights, refs)
+            planes = [color + transparency * bg[:, None, None] for color in colors]
+            for actual, ref in zip(planes, refs, strict=True):
+                np.testing.assert_array_equal(actual, ref.transpose(2, 0, 1))
+            tiled = icons._coarse_errors(pixels, cx, cy, indices, weights, planes)
             # Reference implementation: gather all alignments in frame coordinates.
             ys, xs = np.zeros((2, *weights.shape), dtype=np.int32)
             for i, (y, x, *_) in enumerate(variants):

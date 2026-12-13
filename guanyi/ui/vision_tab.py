@@ -86,6 +86,7 @@ class VisionPanel(ttk.Frame):
         self.game_box = ttk.Combobox(top, textvariable=self.game_var, state="readonly", width=14,
                                    values=["自动（按标题）", "通用识别", "杀戮尖塔2"])
         self.game_box.pack(side="left", padx=(0, 8))
+        self.game_box.bind("<<ComboboxSelected>>", lambda _event: self._reset_capture_hash())
         self.vision_backend = tk.StringVar(value="本地识图" if service is None else "云端识图")
         self.vision_backend_box = ttk.Combobox(top, textvariable=self.vision_backend, width=9,
                                                state="readonly", values=("本地识图", "本地精读", "云端识图"))
@@ -497,7 +498,8 @@ class VisionPanel(ttk.Frame):
             local_label = "本地精读 " if result.get("request_settings", {}).get("local_review") == "anchored" else "本地 "
             provider = local_label + result.get("model", "") if result.get("backend") == "local" else "云端 · 估算费用 %.4f 元" % cost
             self.status_var.set("%s　%s　适配：%s　耗时 %.0f ms；请对照图片核对" % (
-                label.get(result.get("status"), "识别完成"), provider, profile, result.get("elapsed_ms", 0)))
+                label.get(result.get("status"), "识别完成"), provider, profile,
+                result.get("capture_elapsed_ms", result.get("elapsed_ms", 0))))
             if result.get("requested_profile") == "auto" and result.get("game_profile") == "generic":
                 self.status_var.set(self.status_var.get() + "；标题未确认，可手动选择游戏")
         else:

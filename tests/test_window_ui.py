@@ -59,6 +59,15 @@ class WindowUITests(unittest.TestCase):
             self.assertFalse(self.panel.continuous)
         self.assertEqual(self.vision.calls, [])
 
+    def test_switching_profile_invalidates_unchanged_frame(self):
+        self.panel.capture_window(True); self.pump()
+        self.assertIsNotNone(self.panel._last_hash)
+        self.panel.game_box.set("通用识别")
+        self.panel.game_box.event_generate("<<ComboboxSelected>>")
+        self.panel.start_continuous(); self.pump()
+        self.panel.stop_continuous()
+        self.assertEqual([game for _, game in self.vision.calls], ["sts2", "generic"])
+
     def test_04_multiple_games_require_selection(self):
         from guanyi.capture import WindowInfo
         one = self.backend.window
