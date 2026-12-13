@@ -94,6 +94,7 @@ class LlmResult:
     finish_reason: str = ""
     attempts: int = 0
     tool_calls: List[Dict] = field(default_factory=list)   # 模型提出的工具调用请求（实验6）
+    timings: Dict = field(default_factory=dict)  # Optional server-side measurements, not token usage.
 
     def to_dict(self) -> Dict:
         return {
@@ -101,6 +102,7 @@ class LlmResult:
             "cost": self.cost, "latency_ms": self.latency_ms, "model": self.model,
             "finish_reason": self.finish_reason, "attempts": self.attempts,
             "tool_calls": self.tool_calls,
+            **({"timings": self.timings} if self.timings else {}),
         }
 
 

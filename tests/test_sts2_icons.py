@@ -497,6 +497,47 @@ class StatusGalleryTests(unittest.TestCase):
             errors = [(np.abs(samples - ref).sum(axis=3) * weights).sum(axis=2) for ref in refs]
             np.testing.assert_array_equal(tiled, np.min(errors, axis=(0, 1)))
 
+    def test_fine_tile_scores_equal_frame_search_including_shifted_background(self):
+        from guanyi.vision import sts2_icons as icons
+
+        rng = np.random.default_rng(47)
+        pixels = rng.integers(0, 256, (43, 67, 3)).astype(np.float32)
+        # Odd/even ring lengths and extreme offsets exercise the median and tile edges.
+        variants = []
+        for n in (37, 62, 83):
+            y, x = rng.integers(-10, 10, (2, n))
+            rgb = rng.integers(0, 256, (n, 3)).astype(np.float32)
+            alpha = rng.uniform(.65, 1., (n, 1)).astype(np.float32)
+            by, bx = rng.integers(-12, 12, (2, n))
+            by[:2], bx[:2] = [-12, 11], [11, -12]
+            variants.append((y, x, rgb, alpha, by, bx))
+        samples = icons._fine_index(variants)
+        dy, dx = np.mgrid[-3:4, -4:5].reshape(2, -1)
+        for cx, cy in ((16, 16), (50, 26)):
+            best = gain = float("inf")
+            for y, x, rgb, alpha, by, bx in variants:
+                bg = np.median(pixels[cy + by, cx + bx], axis=0)
+                fg = pixels[cy + dy[:, None] + y, cx + dx[:, None] + x]
+                for boost in (0, 22, 42):
+                    color = alpha * np.minimum(255., rgb + boost)
+                    ref = color + (1. - alpha) * bg
+                    errors = np.abs(fg - ref).mean(axis=(1, 2))
+                    i = errors.argmin()
+                    if float(errors[i]) < best + 2.:
+                        moved = np.median(pixels[cy + dy[i] + by, cx + dx[i] + bx], axis=0)
+                        aligned = color + (1. - alpha) * moved
+                        error = float(np.abs(fg[i] - aligned).mean())
+                        if error < best:
+                            best, gain = error, float(np.abs(aligned - moved).mean()) - error
+            tile = pixels[cy-16:cy+17, cx-16:cx+17].reshape(-1, 3)
+            self.assertEqual(icons._score_template(tile, samples), (best, gain))
+            # A reference with no alpha or ring still uses the same 63 shifts.
+            y, x, rgb = variants[0][:3]
+            opaque = icons._fine_index([(y, x, rgb)])
+            areas = pixels[cy + dy[:, None] + y, cx + dx[:, None] + x]
+            error = float(np.abs(areas - rgb).mean(axis=(1, 2)).min())
+            self.assertEqual(icons._score_template(tile, opaque), (error, float("inf")))
+
     def test_highlighted_countdown_icon_still_matches_escape_artist(self):
         import numpy as np
 

@@ -1,15 +1,11 @@
 """Recheck a missing or extra duplicate in a regular STS2 hand, using only this frame."""
 
 import base64
-import io
 import time
-
-import cv2
-import numpy as np
-from PIL import Image, ImageDraw
 
 from ..agent.runtime import wait_call
 from .card_upgrades import PLUS_SUFFIXES
+from .hand_geometry import red_badge_centers, title_panel
 from .schema import load_unique_json
 
 
@@ -20,25 +16,10 @@ def _badge_slots(frame, hand):
     if any(c["cost"] == "X" or (c["cost"] is None and c.get("playable") is not False) for c in hand):
         return {}
     width, height = frame.size
-    left, top = round(width * .15), round(height * .745)
-    with Image.open(io.BytesIO(frame.png)) as image:
-        rgb = np.asarray(image.crop((left, top, width - left, round(height * .955))), dtype=np.int16)
-    r, g, b = rgb.transpose(2, 0, 1)
-    red = (r > 160) & (r - g > 65) & (r - b > 70)
-    _, _, boxes, _ = cv2.connectedComponentsWithStats(red.astype(np.uint8))
-    centers = []
-    for x, y, w, h, area in boxes[1:]:
-        # A compact, nearly round red surround with light text in its middle.
-        if not (.035 * height <= w <= .052 * height and .9 * w <= h <= 1.1 * w
-                and .5 * w * h <= area <= .8 * w * h):
-            continue
-        middle = rgb[y+h//4:y+3*h//4, x+w//4:x+3*w//4]
-        if (middle.min(axis=2) > 175).mean() >= .04:
-            centers.append((int(left + x + w/2), int(top + y + h/2)))
-
+    with frame.submitted_image() as image:
+        centers = red_badge_centers(image)
     if len(centers) < 3:
         return {}
-    centers.sort()
     start, end = centers[0][0], centers[-1][0]
     paid = sum(c["cost"] is not None for c in hand)
     if len(centers) == paid + 1:
@@ -63,27 +44,6 @@ def _badge_slots(frame, hand):
             return {}
         slots[index] = (x, y)
     return slots
-
-
-def _panel(frame, slots):
-    """Crop the number and title, not the illustration or the neighbouring badge."""
-    panel = Image.new("RGB", (410, 150 * len(slots)), "white")
-    draw = ImageDraw.Draw(panel)
-    boxes = {}
-    with frame.native_image() as image:
-        sx, sy = image.width / frame.size[0], image.height / frame.size[1]
-        unit = image.height / 1080
-        for row, (index, (x, y)) in enumerate(slots.items()):
-            key = f"C{index + 1}"
-            box = [round(x*sx - 27*unit), round(y*sy - 35*unit),
-                   round(x*sx + 150*unit), round(y*sy + 40*unit)]
-            boxes[key] = box
-            crop = image.crop(box).resize((354, 150), Image.Resampling.LANCZOS)
-            panel.paste(crop, (50, row * 150))
-            draw.text((5, row * 150 + 50), key, fill="black", font_size=20)
-    data = io.BytesIO()
-    panel.save(data, format="PNG")
-    return data.getvalue(), boxes
 
 
 def _duplicate(hand, slots, result):
@@ -112,7 +72,8 @@ def verify_hand_slots(frame, hand, client, deadline, cancel, folder=None):
     slots = _badge_slots(frame, hand)
     if not slots:
         return None
-    pixels, boxes = _panel(frame, slots)
+    with frame.native_image() as image:
+        pixels, boxes = title_panel(image, frame.size, slots)
     report = {"source_sha256": frame.source_sha256, "first_count": len(hand), "boxes": boxes}
     if folder is not None:
         path = folder / "hand-slots.png"

@@ -3,7 +3,6 @@
 import json
 import base64
 import io
-from PIL import Image
 
 from .schema import OBSERVATION_EXAMPLE
 
@@ -33,7 +32,7 @@ JSON结构示例（示例中的null和数组条目不是需要补齐的事实）
 
 
 def hand_detail(frame):
-    with Image.open(io.BytesIO(frame.png)) as image:
+    with frame.submitted_image() as image:
         w, h = image.size
         hand = image.crop((0, int(h*0.73), w, h))
         buf = io.BytesIO()

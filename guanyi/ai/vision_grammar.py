@@ -18,7 +18,8 @@ def _literal(value):
 
 
 class _Grammar:
-    def __init__(self, multiline):
+    def __init__(self, multiline, *, compact_rows=False):
+        self.compact_rows = compact_rows
         self.edge = r'"\n"?' if multiline else ""
         self.comma = r'"," (" " | "\n")?' if multiline else '"," " "?'
         self.rules = {}
@@ -28,7 +29,7 @@ class _Grammar:
             self.rules[expression] = f"value-{len(self.rules)}"
         return self.rules[expression]
 
-    def value(self, schema):
+    def value(self, schema, *, root=False):
         if set(schema) == {"const"}:
             return _literal(schema["const"])
         if "enum" in schema and schema.keys() <= {"type", "enum"}:
@@ -53,7 +54,7 @@ class _Grammar:
         if kind == "array" and schema.keys() <= {"type", "items", "prefixItems", "minItems", "maxItems"}:
             return self.array(schema)
         if kind == "object" and schema.keys() == {"type", "properties", "required", "additionalProperties"}:
-            return self.object(schema)
+            return self.object(schema, root=root)
         raise ValueError("Unsupported compact vision schema")
 
     def array(self, schema):
@@ -75,21 +76,27 @@ class _Grammar:
             content = f"({self.edge} {item}{tail} {self.edge})?"
         return self.rule(f'"[" {content} "]"')
 
-    def object(self, schema):
+    def object(self, schema, *, root):
         properties = schema["properties"]
         required = schema["required"]
         if (schema["additionalProperties"] is not False or not required
                 or list(properties)[:len(required)] != required):
             raise ValueError("Expected required fields followed by optional fields")
+        # Keep line breaks between array entries and top-level sections. Only
+        # remove structural whitespace inside records, never inside strings.
+        tight = self.compact_rows and not root
+        colon = '":"' if tight else '":" " "?'
+        comma = '","' if tight else self.comma
+        edge = "" if tight else self.edge
         fields = []
         for index, (key, child) in enumerate(properties.items()):
-            field = f'{_literal(key)} ":" " "? {self.value(child)}'
+            field = f'{_literal(key)} {colon} {self.value(child)}'
             if index:
-                field = f"{self.comma} {field}"
+                field = f"{comma} {field}"
             if index >= len(required):
                 field = f"({field})?"
             fields.append(field)
-        return self.rule(f'"{{" {self.edge} {" ".join(fields)} {self.edge} "}}"')
+        return self.rule(f'"{{" {edge} {" ".join(fields)} {edge} "}}"')
 
 
 def vision_output_format(response_format):
@@ -97,11 +104,13 @@ def vision_output_format(response_format):
     spec = response_format.get("json_schema", {})
     name = spec.get("name")
     if response_format.get("type") == "json_schema" and name in {
-        "observation", "compact_observation", "enemy_intent_check", "visible_counters", "hand_slot_check",
+        "observation", "compact_observation", "row_observation",
+        "enemy_intent_check", "visible_counters", "hand_slot_check",
     }:
-        grammar = _Grammar(multiline=name == "observation")
+        grammar = _Grammar(multiline=name in ("observation", "row_observation"),
+                           compact_rows=name == "row_observation")
         try:
-            root = grammar.value(spec["schema"])
+            root = grammar.value(spec["schema"], root=True)
         except (KeyError, ValueError):
             return {"response_format": response_format}
         lines = [f"root ::= {root}", "hex ::= [0-9a-fA-F]", f"json-char ::= {_JSON_CHAR}"]

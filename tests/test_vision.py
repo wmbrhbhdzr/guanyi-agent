@@ -74,6 +74,45 @@ class VisionTests(unittest.TestCase):
         self.assertGreaterEqual(record["icon_gallery"]["gallery_size"], 11)
         self.assertEqual(record["icon_gallery"]["rows"], [])
 
+    def test_local_first_pass_timings_are_separate_from_title_and_usage(self):
+        def reply(content, timings):
+            return io.BytesIO(json.dumps({
+                "choices": [{"message": {"content": json.dumps(content)}, "finish_reason": "stop"}],
+                "timings": timings, "usage": {"total_tokens": 123},
+            }).encode())
+
+        with patch("guanyi.ai.llamacpp.urllib.request.build_opener") as opener:
+            opener.return_value.open.side_effect = [
+                reply({"game": "sts2", "title": "Slay the Spire 2"}, {"prompt_ms": 1}),
+                reply(valid_observation(), {"prompt_ms": 200.5, "predicted_ms": 500, "debug": "omit"}),
+            ]
+            record = self.service.recognize(self.image, game="auto", save=False, backend="local")
+        self.assertTrue(record["ok"], record["error"])
+        self.assertEqual(record["first_pass_timings"], {"prompt_ms": 200.5, "predicted_ms": 500})
+        self.assertEqual(set(record["gallery_timings"]), {"icons_ms", "monsters_ms"})
+        self.assertTrue(all(ms >= 0 for ms in record["gallery_timings"].values()))
+        self.assertEqual(record["first_pass_usage"], {"total_tokens": 123})
+        self.assertEqual(record["usage"], {"total_tokens": 123})
+
+    def test_local_timings_are_optional_and_validate_numbers(self):
+        from guanyi.ai.llamacpp import _server_timings
+
+        self.assertEqual(_server_timings({}), {})
+        for invalid in (None, -1, True, "0", float("inf"), float("nan"), {}):
+            result = {"timings": {"prompt_ms": invalid, "predicted_ms": 0}}
+            self.assertEqual(_server_timings(result), {"predicted_ms": 0})
+        self.assertEqual(_server_timings({"timings": []}), {})
+
+    def test_local_draft_counts_are_optional_and_must_agree(self):
+        from guanyi.ai.llamacpp import _server_timings
+
+        valid = {"predicted_per_second": 61.5, "draft_n": 520, "draft_n_accepted": 204}
+        self.assertEqual(_server_timings({"timings": valid}), valid)
+        for draft, accepted in [(1, None), (True, 1), (2, 0.5), (3, -1), (1, 2), (-1, 0)]:
+            result = {"timings": {"prompt_ms": 10, "draft_n": draft, "draft_n_accepted": accepted,
+                                  "predicted_per_second": float("inf")}}
+            self.assertEqual(_server_timings(result), {"prompt_ms": 10})
+
     def test_local_review_switch_preserves_initial_request_and_separates_backends(self):
         local = FakeClient()
         service = VisionService(client=self.client, local_client=local)
@@ -94,6 +133,35 @@ class VisionTests(unittest.TestCase):
             service.recognize(self.image, local_review="adaptive", backend="cloud", save=False)
         with self.assertRaises(ValueError):
             service.recognize(self.image, local_review="guarded", backend="cloud", save=False)
+        with self.assertRaises(ValueError):
+            service.recognize(self.image, local_review="compact", backend="cloud", save=False)
+        self.assertEqual(self.client.messages, [])
+
+    def test_local_row_format_requires_distinct_visible_candidates(self):
+        for names, mode, version, fmt in [
+                (["甲"], "compact", 18, "row_observation"),
+                (["甲", "乙"], "compact", 18, "row_observation"),
+                (["甲", None], "compact", 16, "observation"),
+                (["甲", "乙", "甲"], "compact", 16, "observation"),
+                ([], "compact", 16, "observation"),
+                (["甲", "乙"], None, 16, "observation"),
+                (["甲", "乙"], "guarded", 16, "observation"),
+                (["甲", "乙"], "anchored", 17, "compact_observation"),
+                (["甲", "乙"], "adaptive", 11, "observation"),
+                (["甲", "乙"], "full", 10, "observation")]:
+            rows = [{"index": i, "candidate": {"name": name, "coverage": .2, "inliers": 16} if name else None}
+                    for i, name in enumerate(names)]
+            local = FakeClient()
+            service = VisionService(client=self.client, local_client=local)
+            with self.subTest(names=names, mode=mode), \
+                    patch("guanyi.app.vision_service.match_monsters", return_value={"rows": rows, "templates": 11}), \
+                    patch("guanyi.app.vision_service.intent_detail", return_value=[]), \
+                    patch("guanyi.app.vision_service.read_enemy_intents", return_value={"checked": 0}):
+                result = service.recognize(self.image, game="sts2", save=False, backend="local", local_review=mode)
+                self.assertTrue(result["ok"], result["error"])
+                self.assertEqual(result["prompt_version"], f"local-vl-v{version}")
+                self.assertEqual(result["request_settings"].get("compact_rows", False), version == 18)
+                self.assertEqual(local.options[0]["response_format"]["json_schema"]["name"], fmt)
         self.assertEqual(self.client.messages, [])
 
     def test_local_vision_failure_never_falls_back_to_cloud(self):
@@ -132,6 +200,42 @@ class VisionTests(unittest.TestCase):
         portrait = self.root / "portrait.png"
         Image.new("RGB", (100, 4000), "blue").save(portrait)
         self.assertEqual(prepare_image(portrait).size, (48, 1920))
+
+    def test_same_frame_reviews_do_not_reopen_or_mutate_either_resolution(self):
+        image = Image.new("RGB", (400, 240), "#456789")
+        image.putpixel((200, 120), (1, 2, 3))
+        image.save(self.image)
+        for edge in (200, 400):
+            frame = prepare_image(self.image, max_edge=edge, keep_source=True)
+            with Image.open(io.BytesIO(frame.png)) as submitted:
+                expected = submitted.tobytes()
+            with patch("PIL.Image.open", side_effect=AssertionError("redecoded")):
+                for getter in (frame.native_image, frame.submitted_image):
+                    copy = getter()
+                    copy.putpixel((0, 0), (0, 0, 0))
+                    copy.close()
+                self.assertEqual(frame.native_image().tobytes(), image.tobytes())
+                self.assertEqual(frame.submitted_image().tobytes(), expected)
+
+    def test_cached_and_uncached_crops_agree_on_orientation_and_transparency(self):
+        image = Image.new("RGBA", (128, 256), (12, 35, 65, 128))
+        image.putpixel((0, 0), (240, 0, 0, 255))
+        exif = image.getexif()
+        exif[274] = 6
+        image.save(self.image, exif=exif)
+        cached = prepare_image(self.image, max_edge=128, keep_source=True)
+        with patch("guanyi.vision.images._MAX_CACHED_PIXELS", 100):
+            uncached = prepare_image(self.image, max_edge=128, keep_source=True)
+        self.assertIsNone(uncached._native)
+        self.assertIsNone(uncached._preview)
+        self.assertEqual(cached.png, uncached.png)
+        self.assertEqual(cached.native_image().size, (256, 128))
+        self.assertEqual(cached.native_image().getpixel((255, 0)), (240, 0, 0))
+        self.assertEqual(cached.native_image().tobytes(), uncached.native_image().tobytes())
+        self.assertEqual(cached.submitted_image().tobytes(), uncached.submitted_image().tobytes())
+        preview_only = prepare_image(self.image, max_edge=128)
+        self.assertEqual(preview_only.native_image().size, (128, 64))
+        self.assertEqual(preview_only.png, cached.png)
 
     def test_03_invalid_input_does_not_call_model(self):
         self.image.write_text("not an image", encoding="utf-8")

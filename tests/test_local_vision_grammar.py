@@ -37,6 +37,24 @@ class LocalVisionGrammarTests(unittest.TestCase):
         compact = self.request(fmt)["grammar"]
         self.assertEqual(normal.replace(r'(" " | "\n")?', '" "?').replace(r'"\n"?', ''), compact)
 
+    def test_row_layout_only_tightens_nested_objects(self):
+        fmt = observation_response_format()
+        original = self.request(fmt)["grammar"]
+        fmt["json_schema"]["name"] = "row_observation"
+        rows = self.request(fmt)["grammar"]
+        # Same root, array boundaries, field order, optional fields and bounds.
+        expected = []
+        for line in original.splitlines():
+            if '::= "{"' in line and r'"\"scene\""' not in line:
+                line = line.replace(r'"," (" " | "\n")?', '","')
+                line = line.replace(r'"\n"?', '').replace(r'":" " "?', '":"')
+            expected.append(line)
+        self.assertNotEqual(rows, original)
+        self.assertEqual(rows.splitlines(), expected)
+        self.assertIn(r'"," (" " | "\n")?', rows)
+        fmt["json_schema"]["schema"]["properties"]["scene"]["pattern"] = "combat"
+        self.assertEqual(self.request(fmt)["response_format"], fmt)
+
     def test_counters_are_single_line_and_allow_signed_readings(self):
         fmt = {"type": "json_schema", "json_schema": {"name": "visible_counters", "strict": True,
                "schema": {"type": "object", "required": ["A", "B"], "additionalProperties": False,

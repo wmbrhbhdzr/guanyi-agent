@@ -10,6 +10,9 @@ from pathlib import Path
 from PIL import Image, ImageOps, UnidentifiedImageError
 from .config import MAX_EDGE
 
+# Bound the decoded copy kept during same-frame reviews, even for a 40 MP input.
+_MAX_CACHED_PIXELS = 4096 * 2160
+
 
 class ImageInputError(ValueError):
     pass
@@ -23,6 +26,8 @@ class ImageFrame:
     size: tuple
     source_sha256: str
     source_bytes: bytes = field(default=b"", repr=False, compare=False)
+    _preview: Image.Image | None = field(default=None, repr=False, compare=False)
+    _native: Image.Image | None = field(default=None, repr=False, compare=False)
 
     @property
     def sha256(self):
@@ -37,8 +42,17 @@ class ImageFrame:
                 "submitted_size": list(self.size), "source_sha256": self.source_sha256,
                 "submitted_sha256": self.sha256, "submitted_bytes": len(self.png)}
 
+    def submitted_image(self):
+        """Independent RGB pixels of the submitted PNG, not the full-size source."""
+        if self._preview is not None:
+            return self._preview.copy()
+        with Image.open(io.BytesIO(self.png)) as image:
+            return image.convert("RGB")
+
     def native_image(self):
         """Same-frame RGB source, in the same EXIF orientation as the preview."""
+        if self._native is not None:
+            return self._native.copy()
         with Image.open(io.BytesIO(self.source_bytes or self.png)) as source:
             oriented = ImageOps.exif_transpose(source)
             if oriented.mode == "RGB":
@@ -70,18 +84,29 @@ def prepare_image(path, max_edge=MAX_EDGE, *, keep_source=False):
                     raise ImageInputError("图片过小或像素过多，请选用清晰的游戏截图（至少64×64，最多4000万像素）")
                 original_size = source.size
                 oriented = ImageOps.exif_transpose(source)
-                # Flatten transparency on white and copy pixels to omit EXIF/text metadata.
-                rgba = oriented.convert("RGBA")
-                image = Image.new("RGB", rgba.size, "white")
-                image.paste(rgba, mask=rgba.getchannel("A"))
+                if oriented.mode == "RGB" and not oriented.info:
+                    image = oriented
+                else:
+                    # Flatten transparency on white and omit EXIF/text metadata.
+                    rgba = oriented.convert("RGBA")
+                    image = Image.new("RGB", rgba.size, "white")
+                    image.paste(rgba, mask=rgba.getchannel("A"))
+                native = None
+                if keep_source and image.width * image.height <= _MAX_CACHED_PIXELS:
+                    # thumbnail mutates in place. Share only when no resize is needed.
+                    native = oriented if oriented.mode == "RGB" else image
+                    if native is image and max(image.size) > max_edge:
+                        image = image.copy()
                 image.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
                 extrema = image.getextrema()
                 if all(high <= 8 for low, high in extrema) or all(low >= 247 for low, high in extrema):
                     raise ImageInputError("图片接近纯黑或纯白，没有可识别内容，请换一张游戏截图")
                 buffer = io.BytesIO()
                 image.save(buffer, format="PNG")
+        preview = image if keep_source and image.width * image.height <= _MAX_CACHED_PIXELS else None
         return ImageFrame(buffer.getvalue(), path.name, original_size, image.size,
-                          hashlib.sha256(raw).hexdigest(), raw if keep_source else b"")
+                          hashlib.sha256(raw).hexdigest(), raw if keep_source else b"",
+                          _preview=preview, _native=native)
     except ImageInputError:
         raise
     except (OSError, ValueError, TypeError, UnidentifiedImageError,

@@ -2,6 +2,7 @@
 
 import copy
 import json
+import math
 import os
 import time
 import urllib.request
@@ -87,6 +88,19 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _server_timings(result):
+    """Keep optional server timings and coherent speculative decoding counts."""
+    timings = result.get("timings")
+    if not isinstance(timings, dict):
+        return {}
+    valid = {key: value for key in ("prompt_ms", "predicted_ms", "predicted_per_second")
+             if type(value := timings.get(key)) in (int, float) and 0 <= value < math.inf}
+    draft, accepted = timings.get("draft_n"), timings.get("draft_n_accepted")
+    if type(draft) is int and type(accepted) is int and 0 <= accepted <= draft:
+        valid.update(draft_n=draft, draft_n_accepted=accepted)
+    return valid
+
+
 def _local_chat(payload, timeout):
     request = urllib.request.Request(
         "http://127.0.0.1:18080/v1/chat/completions", data=json.dumps(payload).encode("utf-8"),
@@ -115,6 +129,7 @@ def _local_chat(payload, timeout):
         finish_reason=choice.get("finish_reason", ""), attempts=1,
         latency_ms=(time.monotonic() - started) * 1000,
         usage=result.get("usage", {}),
+        timings=_server_timings(result),
     )
 
 

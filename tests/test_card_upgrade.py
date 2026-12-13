@@ -69,13 +69,14 @@ class UpgradeTests(unittest.TestCase):
     def test_06_local_sts2_prompt_excludes_frame_and_gold_banner(self):
         import io
         from PIL import Image
+        from guanyi.vision.images import ImageFrame
+
         buf = io.BytesIO()
-        Image.new('RGB', (320, 180), 'black').save(buf, format='PNG')
-        class Frame:
-            data_uri = 'data:image/png;base64,fixture'
-            png = buf.getvalue()
-        local_sts2 = build_messages(Frame(), game='sts2', local=True)[0]['content']
-        local_generic = build_messages(Frame(), game='generic', local=True)[0]['content']
+        size = (320, 180)
+        Image.new('RGB', size, 'black').save(buf, format='PNG')
+        frame = ImageFrame(buf.getvalue(), 'fixture.png', size, size, 'fixture')
+        local_sts2 = build_messages(frame, game='sts2', local=True)[0]['content']
+        local_generic = build_messages(frame, game='generic', local=True)[0]['content']
         for phrase in ('金色稀有标题底', '外框', '遮挡', 'null'):
             self.assertIn(phrase, local_sts2)
         self.assertNotIn('金色稀有标题底', local_generic)

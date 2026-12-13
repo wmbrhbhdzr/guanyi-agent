@@ -1,9 +1,9 @@
 """Match public power sprites against pixels under STS2 combat health bars."""
 
 import base64
-import hashlib
 import io
 import json
+import struct
 from functools import lru_cache
 from pathlib import Path
 
@@ -12,6 +12,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from .profiles import ROOT
+from .template_cache import gallery_variants
 
 
 CACHE = ROOT / "data/power-gallery"
@@ -32,6 +33,10 @@ _OUTER_Y, _OUTER_X = _RING_Y[_OUTER_MASK], _RING_X[_OUTER_MASK]
 # Foreground samples of the largest (20 px) icon fit inside this tile.
 _COARSE_RADIUS = 12
 _COARSE_CACHE = {}
+# A 20 px sprite, its two-pixel background ring and the largest fine shift.
+_FINE_RADIUS = 16
+_FINE_WIDTH = 2 * _FINE_RADIUS + 1
+_FINE_OFFSETS = _FINE_DY * _FINE_WIDTH + _FINE_DX
 
 
 def _build_variants(rgba):
@@ -78,29 +83,74 @@ def _load(index_file, stamp):
             if r.get("kind") == "power"
         ]
         folder, revision = BUNDLED, "bundled"
+    cache = CACHE / "samples.bin" if stamp and index_file == CACHE / "manifest.json" else None
+    rows = gallery_variants(entries, folder, cache, "power-v1", _icon_samples, _pack_samples, _unpack_samples)
     templates = {}
-    for entry in entries:
-        if entry.get("status", "ready") != "ready":
-            continue
-        path = folder / Path(entry["file"]).name
-        try:
-            data = path.read_bytes()
-            if entry.get("sha256") and hashlib.sha256(data).hexdigest() != entry["sha256"]:
-                continue
-            with Image.open(io.BytesIO(data)) as src:
-                variants = _build_variants(src.convert("RGBA"))
-        except (OSError, ValueError):
-            continue
-        if variants:
-            key = entry["name"] if entry["name"] not in templates else (entry["name"], entry["id"])
-            templates[key] = (entry["id"], variants)
+    for entry, variants in rows:
+        key = entry["name"] if entry["name"] not in templates else (entry["name"], entry["id"])
+        templates[key] = (entry["id"], variants)
     return revision, templates
+
+
+def _icon_samples(data):
+    with Image.open(io.BytesIO(data)) as src:
+        return _build_variants(src.convert("RGBA"))
+
+
+def _pack_samples(stream, variants):
+    stream.write(bytes([len(variants)]))
+    for y, x, rgb, alpha, by, bx in variants:
+        stream.write(struct.pack("<HH", len(y), len(by)))
+        stream.write(np.stack((y, x)).astype(np.int8).tobytes())
+        stream.write(rgb.astype("<f4", copy=False).tobytes())
+        stream.write(alpha.astype("<f4", copy=False).tobytes())
+        stream.write(np.stack((by, bx)).astype(np.int8).tobytes())
+
+
+def _unpack_samples(stream):
+    count, = struct.unpack("B", stream.read(1))
+    if count > 6:
+        raise ValueError("Unexpected icon scale count")
+    variants = []
+    for _ in range(count):
+        n, m = struct.unpack("<HH", stream.read(4))
+        if not (16 <= n <= 400 and 8 <= m <= 576):
+            raise ValueError("Invalid icon sample count")
+        # Restore native-width offsets before adding tile positions.
+        y, x = np.frombuffer(stream.read(2*n), np.int8).reshape(2, n).astype(np.intp)
+        rgb = np.frombuffer(stream.read(12*n), "<f4").reshape(n, 3)
+        alpha = np.frombuffer(stream.read(4*n), "<f4").reshape(n, 1)
+        by, bx = np.frombuffer(stream.read(2*m), np.int8).reshape(2, m).astype(np.intp)
+        if any(np.abs(coords).max() > 12 for coords in (y, x, by, bx)):
+            raise ValueError("Invalid icon sample offset")
+        if not (0 <= rgb.min() <= rgb.max() <= 255 and 0 <= alpha.min() <= alpha.max() <= 1):
+            raise ValueError("Invalid icon colors")
+        variants.append((y, x, rgb, alpha, by, bx))
+    return variants
 
 
 def _templates(index_file=None):
     path = Path(index_file) if index_file is not None else CACHE / "manifest.json"
     _, templates = _load(path, path.stat().st_mtime_ns if path.is_file() else 0)
     return templates
+
+
+def _fine_index(variants):
+    """Cache template geometry and brightness, never the screenshot or its background."""
+    r = _FINE_RADIUS
+    samples = []
+    for variant in variants:
+        ys, xs, rgb = variant[:3]
+        foreground = (ys + r) * _FINE_WIDTH + xs + r
+        if len(variant) == 3:  # Opaque reference without a background ring.
+            samples.append((foreground, None, rgb, None))
+            continue
+        alpha, by, bx = variant[3:]
+        ring = (by + r) * _FINE_WIDTH + bx + r
+        colors = np.stack([alpha * rgb, alpha * np.minimum(255., rgb + 22.),
+                           alpha * np.minimum(255., rgb + 42.)])
+        samples.append((foreground, ring, colors, 1. - alpha))
+    return samples
 
 
 def _coarse_index(templates):
@@ -116,7 +166,7 @@ def _coarse_index(templates):
             return None
         label = key[0] if isinstance(key, tuple) else key
         ti = len(items)
-        items.append((label, rule_id, variants))
+        items.append((label, rule_id, _fine_index(variants)))
         picks = {min(1, len(variants) - 1), min(4, len(variants) - 1)}
         for vi in sorted(picks):
             coarse_rows.append(variants[vi])
@@ -152,42 +202,49 @@ def _coarse_errors(px_f, cx, cy, indices, weights, expected):
     """Keep only the best error per template variant, one alignment at a time."""
     best = np.full(len(indices), np.inf, dtype=np.float32)
     r = _COARSE_RADIUS
+    channels = [np.ascontiguousarray(ref.transpose(2, 0, 1)) for ref in expected]
     for dy, dx in zip(_COARSE_DY, _COARSE_DX):
         y, x = cy + dy, cx + dx
         tile = px_f[y-r:y+r+1, x-r:x+r+1].reshape(-1, 3)
         red, green, blue = np.take(tile.T, indices, axis=1)
-        for ref in expected:
+        for red_ref, green_ref, blue_ref in channels:
             # Preserve RGB addition order and zero weights for padded samples.
-            diff = np.abs(red - ref[..., 0])
-            diff += np.abs(green - ref[..., 1])
-            diff += np.abs(blue - ref[..., 2])
+            diff = np.abs(red - red_ref)
+            diff += np.abs(green - green_ref)
+            diff += np.abs(blue - blue_ref)
             diff *= weights
             np.minimum(best, diff.sum(axis=1), out=best)
     return best
 
 
-def _score_template(px_f, cx, cy, variants):
+def _background(tile, ring):
+    """Per-channel median of a fresh gather; partition never changes the tile."""
+    pixels = tile.take(ring, axis=0)
+    mid = len(pixels) // 2
+    if len(pixels) % 2:
+        pixels.partition(mid, axis=0)
+        return pixels[mid]
+    pixels.partition((mid - 1, mid), axis=0)
+    return (pixels[mid - 1] + pixels[mid]) * .5
+
+
+def _score_template(tile, samples):
     best_err = float("inf")
     best_gain = float("inf")
-    for variant in variants:
-        if len(variant) == 3:
-            ys, xs, ref = variant
-            areas = px_f[(cy + _FINE_DY[:, None]) + ys, (cx + _FINE_DX[:, None]) + xs]
-            err = float(np.abs(areas - ref).mean(axis=(1, 2)).min())
-            if err < best_err:
-                best_err = err
+    for foreground, ring, colors, transparency in samples:
+        fg = tile.take(_FINE_OFFSETS[:, None] + foreground, axis=0)
+        if ring is None:
+            best_err = min(best_err, float(np.abs(fg - colors).mean(axis=(1, 2)).min()))
             continue
-        ys, xs, fg_rgb, af, by, bx = variant
-        bg0 = np.median(px_f[cy + by, cx + bx], axis=0)
-        fg = px_f[(cy + _FINE_DY[:, None]) + ys, (cx + _FINE_DX[:, None]) + xs]
-        for boost in (0.0, 22.0, 42.0):
-            fg_b = fg_rgb if boost == 0.0 else np.minimum(255.0, fg_rgb + boost)
-            expected = af * fg_b + (1.0 - af) * bg0
-            errs = np.abs(fg - expected).mean(axis=(1, 2))
+        expected = colors + transparency * _background(tile, ring)
+        # Score all three brightness levels at once. Refine in the original
+        # order: the running best determines which alignments get rechecked.
+        errors = np.abs(fg - expected[:, None]).mean(axis=(2, 3))
+        for color, errs in zip(colors, errors):
             idx = int(errs.argmin())
             if float(errs[idx]) < best_err + 2.0:
-                bg = np.median(px_f[(cy + _FINE_DY[idx]) + by, (cx + _FINE_DX[idx]) + bx], axis=0)
-                exp2 = af * fg_b + (1.0 - af) * bg
+                bg = _background(tile, ring + _FINE_OFFSETS[idx])
+                exp2 = color + transparency * bg
                 err2 = float(np.abs(fg[idx] - exp2).mean())
                 if err2 < best_err:
                     best_err = err2
@@ -305,10 +362,12 @@ def _compact_layout(pixels, bars):
 
 def _match(pixels, cx, cy, templates, *, px_f=None, anchored=False):
     # Search alignment and size independently for each candidate icon.
-    if cx < 16 or cx + 16 >= pixels.shape[1] or cy < 16 or cy + 16 >= pixels.shape[0]:
+    r = _FINE_RADIUS
+    if cx < r or cx + r >= pixels.shape[1] or cy < r or cy + r >= pixels.shape[0]:
         return None
     if px_f is None:
         px_f = pixels.astype(np.float32, copy=False)
+    tile = px_f[cy-r:cy+r+1, cx-r:cx+r+1].reshape(-1, 3)
     coarse = _coarse_index(templates) if len(templates) > 32 else None
     scores = []
     if coarse is not None:
@@ -321,15 +380,13 @@ def _match(pixels, cx, cy, templates, *, px_f=None, anchored=False):
         np.minimum.at(t_errs, owner_arr, row_errs)
         top_k = min(24, len(items))
         cand_idx = np.argpartition(t_errs, top_k - 1)[:top_k] if top_k < len(items) else range(len(items))
-        for idx_t in cand_idx:
-            label, rule_id, variants = items[int(idx_t)]
-            best, gain = _score_template(px_f, cx, cy, variants)
-            scores.append((best, gain, label, rule_id))
+        candidates = (items[int(idx_t)] for idx_t in cand_idx)
     else:
-        for key, (rule_id, variants) in templates.items():
-            label = key[0] if isinstance(key, tuple) else key
-            best, gain = _score_template(px_f, cx, cy, variants)
-            scores.append((best, gain, label, rule_id))
+        candidates = ((key[0] if isinstance(key, tuple) else key, rule_id, _fine_index(variants))
+                      for key, (rule_id, variants) in templates.items())
+    for label, rule_id, samples in candidates:
+        best, gain = _score_template(tile, samples)
+        scores.append((best, gain, label, rule_id))
     scores.sort()
     if len(scores) < 2:
         return None
@@ -365,7 +422,7 @@ def match_status_icons(frame, index_file=None, *, anchored=False, align_rows=Fal
     else:
         path = Path(index_file)
         revision, templates = _load(path, path.stat().st_mtime_ns if path.is_file() else 0)
-    with Image.open(io.BytesIO(frame.png)) as im:
+    with frame.submitted_image() as im:
         width, height = im.size
         scale = height / HEIGHT
         result = {
@@ -377,7 +434,7 @@ def match_status_icons(frame, index_file=None, *, anchored=False, align_rows=Fal
         # Skip small/portrait crops that do not contain the normal combat layout.
         if height < 480 or not 1.4 <= width/height <= 2.5:
             return result
-        pixels = np.asarray(im.convert("RGB").resize((round(width/scale), HEIGHT),
+        pixels = np.asarray(im.resize((round(width/scale), HEIGHT),
                             Image.Resampling.LANCZOS)).astype(np.int16)
         shields = set()
         align_rows = anchored or align_rows
@@ -393,7 +450,7 @@ def match_status_icons(frame, index_file=None, *, anchored=False, align_rows=Fal
             factor = 1.2
             result["icon_scale"] = factor
             scale /= factor
-            pixels = np.asarray(im.convert("RGB").resize((round(width/scale), round(height/scale)),
+            pixels = np.asarray(im.resize((round(width/scale), round(height/scale)),
                                 Image.Resampling.LANCZOS)).astype(np.int16)
             bars = [tuple(round(coord * factor) for coord in bar) for bar in bars]
             shields = {(round(x*factor), round(y*factor)) for x, y in shields}

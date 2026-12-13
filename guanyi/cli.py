@@ -348,13 +348,15 @@ def build_parser():
     p.add_argument("--tools", action="store_true", help="只列出工具白名单与参数 Schema")
     p.set_defaults(func=cmd_agent)
 
+    review_choices = ("guarded", "anchored", "compact")
+    review_help = "本地 STS2：guarded 常规识图，anchored 精读，compact 紧凑初读实验（不适用时沿用常规格式）"
     p = sub.add_parser("vision", help="识别指定游戏截图，输出结构化局面（会请求模型）")
     p.add_argument("--image", required=True, help="只包含游戏画面的本地图片路径")
     p.add_argument("--timeout", type=float, default=60.0, help="含重试的最长等待，默认60秒")
     p.add_argument("--vision-dir", default="data/vision", help="截图与识别记录保存目录")
     p.add_argument("--no-save", action="store_true", help="仅输出结果，不在本地保存截图或记录")
     p.add_argument("--game", choices=["auto", "generic", "sts2"], default="auto", help="游戏适配，默认按图片可见标题选择")
-    p.add_argument("--local-review", choices=["guarded", "anchored"], help="本地 STS2：guarded 常规识图，anchored 精读血条与状态")
+    p.add_argument("--local-review", choices=review_choices, help=review_help)
     p.set_defaults(func=cmd_vision)
     p.add_argument("--backend", choices=["local","cloud"], default="local", help="识图后端，默认本地 llama.cpp 视觉模型")
 
@@ -363,7 +365,7 @@ def build_parser():
     p.add_argument("--hwnd", type=lambda value: int(value, 0), help="选择窗口句柄，支持十进制和0x十六进制")
     p.add_argument("--recognize", action="store_true", help="采集后实际请求模型")
     p.add_argument("--game", choices=["auto", "generic", "sts2"], default="auto")
-    p.add_argument("--local-review", choices=["guarded", "anchored"], help="本地 STS2：guarded 常规识图，anchored 精读血条与状态")
+    p.add_argument("--local-review", choices=review_choices, help=review_help)
     p.set_defaults(func=cmd_windows)
     p.add_argument("--backend", choices=["local","cloud"], default="local", help="窗口识图后端，默认本地")
     return parser

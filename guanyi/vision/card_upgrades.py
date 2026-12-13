@@ -2,10 +2,11 @@
 
 import base64
 import io
-import json
 import time
 
 from ..agent.runtime import wait_call
+from .hand_geometry import red_badge_centers, title_panel
+from .schema import load_unique_json
 
 PLUS_SUFFIXES = ("+", "＋")
 
@@ -20,6 +21,24 @@ def _contradictory_cards(observation):
     return targets
 
 
+def _upgrade_centers(source, hand):
+    """Require a complete, centred row before extracting individual card titles."""
+    if not 3 <= len(hand) <= 7 or any(type(card.get("cost")) is not int for card in hand):
+        return None
+    w, h = source.size
+    centers = red_badge_centers(source, allow_orange=True)
+    if len(centers) != len(hand):
+        return None
+    xs, ys = zip(*centers)
+    pitch = (xs[-1] - xs[0]) / (len(xs) - 1)
+    # A lifted card, missing badge or off-centre fan can shift the slot numbers.
+    if (not .14 * h <= pitch <= .19 * h or max(ys) - min(ys) > .11 * h
+            or abs((xs[0] + xs[-1]) / 2 + .095 * h - w / 2) > .15 * pitch
+            or any(abs(x - xs[0] - i * pitch) > .08 * pitch for i, x in enumerate(xs))):
+        return None
+    return centers
+
+
 def _crop_hand(source):
     w, h = source.size
     box = (0, int(h * 0.72), w, h)
@@ -29,17 +48,21 @@ def _crop_hand(source):
     return buf.getvalue(), list(box)
 
 
-def _read_upgrades(client, pixels, items, deadline, cancel):
-    desc = "；".join(
-        f"{key}=从左到右第{entry['hand_index'] + 1}张手牌（初读名：{entry['first_pass_name'] or '未知'}）"
-        for key, entry in items.items()
-    )
+def _read_upgrades(client, pixels, items, deadline, cancel, *, panel=False):
+    if panel:
+        intro = "同帧手牌标题裁图，逐行独立读图。左侧 C 编号对应原手牌位置，不是牌费。只核对各行的牌名文字和末尾加号。"
+    else:
+        desc = "；".join(
+            f"{key}=从左到右第{entry['hand_index'] + 1}张手牌（初读名：{entry['first_pass_name'] or '未知'}）"
+            for key, entry in items.items()
+        )
+        intro = "这是同一帧原分辨率底部手牌截图，仅核对以下手牌的牌名栏文字与升级加号：" + desc + "。"
     content = [
         {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(pixels).decode("ascii")}},
         {
             "type": "text",
             "text": (
-                "这是同一帧原分辨率底部手牌截图，仅核对以下手牌的牌名栏文字与升级加号：" + desc + "。"
+                intro +
                 "只看牌名文字本身和名称末尾：忽略金色稀有标题底、青色或绿色可打出外框、发光或选中高亮。"
                 "对每个编号返回 visible_name（按画面原文抄写牌名，有+或＋必须保留，看不清填null）和 has_plus："
                 "末尾清晰可见+或＋填yes；名称及末尾完整清晰且没有+或＋填no；末尾被遮挡、裁断或模糊无法核实填unclear。"
@@ -92,10 +115,18 @@ def verify_card_upgrades(frame, observation, client, deadline, cancel, folder=No
     if not targets:
         return report, changes
 
-    background = frame.native_image()
-    report["oriented_source_size"] = list(background.size)
-    pixels, crop_box = _crop_hand(background)
-    report["crop_box"] = crop_box
+    with frame.native_image() as background:
+        report["oriented_source_size"] = list(background.size)
+        centers = _upgrade_centers(background, observation["hand"])
+        boxes = {}
+        if centers and all(card.get("name") for _, card in targets):
+            slots = {index: centers[index] for index, _ in targets}
+            pixels, boxes = title_panel(background, background.size, slots, include_suffix=True)
+        if boxes:
+            report.update(crop_layout="title_panel", boxes=boxes)
+        else:
+            pixels, crop_box = _crop_hand(background)
+            report.update(crop_layout="full_hand", crop_box=crop_box)
     if folder is not None:
         path = folder / "card-upgrades.png"
         try:
@@ -130,20 +161,21 @@ def verify_card_upgrades(frame, observation, client, deadline, cancel, folder=No
         return report, changes
 
     try:
-        response = _read_upgrades(client, pixels, items, deadline, cancel)
+        response = _read_upgrades(client, pixels, items, deadline, cancel, panel=bool(boxes))
         report.update(usage=response.usage, latency_ms=response.latency_ms, model=response.model)
         if not response.ok or response.finish_reason == "length":
             report["error"] = (response.error or {}).get("code", "incomplete")
             mark_unclear("升级字段与无加号牌名矛盾且复核未完成，升级状态保留未知")
             return report, changes
-        result = json.loads(response.text)
-        if not isinstance(result, dict) or set(result.keys()) != set(items.keys()):
+        result = load_unique_json(response.text)
+        if (not isinstance(result, dict) or result.keys() != items.keys()
+                or not all(isinstance(row, dict) for row in result.values())):
             raise ValueError("无效的手牌复核结果")
     except TimeoutError:
         report["error"] = "timeout"
         mark_unclear("升级字段与无加号牌名矛盾且复核超时，升级状态保留未知")
         return report, changes
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         report["error"] = "invalid_upgrade_check"
         mark_unclear("升级字段与无加号牌名矛盾且复核返回无效，升级状态保留未知")
         return report, changes
@@ -163,6 +195,15 @@ def verify_card_upgrades(frame, observation, client, deadline, cancel, folder=No
             visible_name = None
         items[key]["visible_name"] = visible_name
         items[key]["has_plus"] = has_plus
+
+        if boxes:
+            # A nearby badge or a clipped suffix must not silently change a
+            # different card. The independent crop must confirm both readings.
+            suffix = bool(visible_name and visible_name.endswith(PLUS_SUFFIXES))
+            base = visible_name[:-1].rstrip() if suffix else visible_name
+            if base != card["name"].strip() or has_plus != ("yes" if suffix else "no"):
+                items[key]["conflict"] = "name_or_suffix_unconfirmed"
+                visible_name, has_plus = None, "unclear"
 
         if has_plus == "yes" or (visible_name and visible_name.endswith(PLUS_SUFFIXES)):
             card["upgraded"] = True
@@ -202,6 +243,6 @@ def verify_card_upgrades(frame, observation, client, deadline, cancel, folder=No
             changes.append({
                 "field": f"hand[{index}].upgraded",
                 "previous": prev,
-                "reason": "原图复核无法核实牌名末尾，升级状态保留未知",
+                "reason": "原图复核无法确认牌名或末尾加号，升级状态保留未知",
             })
     return report, changes

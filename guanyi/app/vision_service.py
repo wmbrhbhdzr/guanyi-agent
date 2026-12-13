@@ -15,7 +15,8 @@ from ..vision.prompts import PROMPT_VERSION, build_messages
 from ..vision.schema import ObservationError, observation_response_format, observation_warnings, parse_observation, summarize_observation, annotate_tooltip_sources
 from ..vision.profiles import apply_rules, apply_intent_tooltips, load_references
 from ..vision.sts2_icons import match_status_icons, apply_icon_matches, icon_hint, status_detail
-from ..vision.sts2_monsters import match_monsters, apply_monster_names, monster_hint, intent_detail, read_enemy_intents
+from ..vision.sts2_monsters import (match_monsters, apply_monster_names, monster_hint, intent_detail,
+                                    read_enemy_intents, supports_compact_rows)
 from ..vision.status_counters import read_status_counters
 from ..vision.card_upgrades import verify_card_upgrades
 from ..vision.hand_slots import verify_hand_slots
@@ -51,6 +52,7 @@ class VisionService:
         allows same-frame pixel checks to corroborate clear first-pass values;
         'guarded' also aligns adjacent or shielded bars and checks contradictory
         escape and hand slot readings; 'anchored' adds detailed template checks.
+        'compact' experiments with tighter first-pass JSON under guarded review.
         """
         if backend not in ("local", "cloud"):
             raise ValueError("请选择本地或云端识图")
@@ -60,10 +62,10 @@ class VisionService:
         local = backend == "local"
         if local_review is None:
             local_review = config.STS2_LOCAL_REVIEW
-        elif not local or local_review not in ("full", "adaptive", "guarded", "anchored"):
-            raise ValueError("本地识图复核模式须为 full、adaptive、guarded 或 anchored，不能用于云端")
+        elif not local or local_review not in ("full", "adaptive", "guarded", "anchored", "compact"):
+            raise ValueError("本地识图复核模式须为 full、adaptive、guarded、anchored 或 compact，不能用于云端")
         anchored = local_review == "anchored"
-        guarded = anchored or local_review == "guarded"
+        guarded = local_review in ("guarded", "anchored", "compact")
         adaptive = guarded or local_review == "adaptive"
         if cloud_gallery is None and not local and game in ("sts2", "auto"):
             # Keep native pixels before title detection. Only a resolved STS2 frame uses them.
@@ -151,8 +153,17 @@ class VisionService:
             if cancel is not None and cancel.is_set():return finish()
             use_gallery = game == "sts2" and (local or cloud_gallery)
             references = [] if local or use_gallery else load_references(game)
-            gallery = match_status_icons(frame, anchored=anchored, align_rows=local and guarded) if use_gallery else None
-            monsters = match_monsters(frame, gallery) if gallery is not None else None
+            gallery = monsters = None
+            if use_gallery:
+                before_icons = time.monotonic()
+                gallery = match_status_icons(frame, anchored=anchored, align_rows=local and guarded)
+                before_monsters = time.monotonic()
+                if gallery is not None:
+                    monsters = match_monsters(frame, gallery)
+                record["gallery_timings"] = {
+                    "icons_ms": round((before_monsters - before_icons) * 1000, 1),
+                    "monsters_ms": round((time.monotonic() - before_monsters) * 1000, 1),
+                }
         except (OSError, ValueError, ImageInputError) as exc:
             record["error"] = {"code": "reference_error", "message": "本地敌人参考图无法读取，尚未请求模型。",
                                "action": "检查knowledge/visual/sts2中的图片与清单，或切换通用识别。"}
@@ -172,6 +183,10 @@ class VisionService:
                     elif adaptive:
                         record["prompt_version"] = "local-vl-v16" if guarded else "local-vl-v11"
             options = {"response_format": observation_response_format()} if local else {}
+            if local and local_review == "compact" and monsters and supports_compact_rows(monsters):
+                options["response_format"]["json_schema"]["name"] = "row_observation"
+                record["request_settings"]["compact_rows"] = True
+                record["prompt_version"] = "local-vl-v18"
             if local and anchored and monsters and monsters["rows"] and all(
                     row["candidate"] for row in monsters["rows"]):
                 # Single-line JSON saves decoding work, but may stop after one enemy
@@ -218,6 +233,9 @@ class VisionService:
 
         record.update(model=llm.model, usage=llm.usage, cost=llm.cost,
                       latency_ms=llm.latency_ms, attempts=llm.attempts, finish_reason=llm.finish_reason)
+        if local and getattr(llm, "timings", None):
+            # Do not mix the first pass with title detection or follow-up crops.
+            record["first_pass_timings"] = dict(llm.timings)
         if llm.finish_reason=="content_filter":
             record["error"]={"code":"model_refusal","message":"模型未处理这次输入，可更换画面或转手工录入。"}
             return finish()

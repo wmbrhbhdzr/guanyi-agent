@@ -13,7 +13,7 @@ from PIL import Image, ImageDraw
 from guanyi.ai.llm_client import LlmResult
 from guanyi.vision.images import prepare_image
 from guanyi.vision.sts2_monsters import (BUNDLED, apply_monster_names, match_monsters, monster_hint,
-                                          intent_detail, read_enemy_intents)
+                                          intent_detail, read_enemy_intents, supports_compact_rows)
 from scripts.sync_sts2_monsters import sync
 from test_vision import FakeClient
 
@@ -66,6 +66,20 @@ class MonsterGalleryTests(unittest.TestCase):
         apply_monster_names(obs, result)
         self.assertEqual(result["alignment"], "ambiguous")
         self.assertIsNone(enemy["name"])
+
+    def test_small_sprite_patch_can_hint_name_but_keeps_multiline_rows(self):
+        rows = [{"index": 0, "candidate": {"name": "甲", "coverage": .2, "inliers": 20}},
+                {"index": 1, "candidate": {"name": "乙", "coverage": .007, "inliers": 12}}]
+        matches = {"rows": rows}
+        self.assertFalse(supports_compact_rows(matches))
+        self.assertIn("敌人2：乙", monster_hint(matches, keep_slots=True))
+        rows[1]["candidate"]["coverage"] = .025
+        self.assertTrue(supports_compact_rows(matches))
+        rows[1]["candidate"]["inliers"] = 11
+        self.assertFalse(supports_compact_rows(matches))
+        rows[1]["candidate"]["inliers"] = 12
+        del rows[1]["candidate"]["coverage"]
+        self.assertFalse(supports_compact_rows(matches))
 
     def test_missing_identity_preserves_slot_not_hidden_attributes(self):
         rows = [{"index": 0, "candidate": None},

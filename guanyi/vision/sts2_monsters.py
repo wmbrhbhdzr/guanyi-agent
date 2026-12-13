@@ -1,9 +1,9 @@
 """Identify a creature by local sprite features and their geometry above its HP bar."""
 
-import hashlib
 import base64
 import io
 import json
+import struct
 from functools import lru_cache
 from pathlib import Path
 
@@ -13,12 +13,16 @@ from PIL import Image, ImageDraw, ImageOps
 
 from .profiles import ROOT
 from .schema import load_unique_json
+from .template_cache import gallery_variants
 
 
 CACHE = ROOT / "data/monster-gallery"
 BUNDLED = ROOT / "knowledge/visual/sts2"
 # Evidence threshold on a 310×142 contained crop, not a damage value.
 MIN_WHITE_PIXELS = 8
+# Smaller patches may identify a sprite, but are not enough for a terse first pass.
+_NORMAL_COVERAGE = .025
+_STRONG_INLIERS = 12
 
 
 def _features(image, mask=None, limit=600):
@@ -39,38 +43,60 @@ def _load(index_file, stamp):
         entries = [r for r in json.loads((BUNDLED/"references.json").read_text(encoding="utf-8"))
                    if r.get("kind") != "power"]
         folder, revision = BUNDLED, "bundled"
-    templates = []
-    for entry in entries:
-        if entry.get("status", "ready") != "ready":
-            continue
-        path = folder / Path(entry["file"]).name
-        try:
-            data = path.read_bytes()
-            if hashlib.sha256(data).hexdigest() != entry["sha256"]:
-                continue
-            with Image.open(io.BytesIO(data)) as image:
-                rgba = image.convert("RGBA")
-                rgba = rgba.crop(rgba.getbbox())
-            variants = []
-            for size in (160, 240):
-                thumb = rgba.copy()
-                thumb.thumbnail((size, size), Image.Resampling.LANCZOS)
-                alpha = np.asarray(thumb)[:, :, 3]
-                mask = cv2.erode(np.uint8(alpha >= 220)*255, np.ones((5,5), np.uint8))
-                points, desc = _features(np.asarray(thumb.convert("L")), mask, limit=220)
-                if len(points) < 6:
-                    # Some spirits and smoke effects are translucent throughout.
-                    composite = Image.new("RGBA", thumb.size, (48,48,48,255))
-                    composite.alpha_composite(thumb)
-                    mask = np.uint8(alpha >= 64)*255
-                    points, desc = _features(np.asarray(composite.convert("L")), mask, limit=220)
-                if desc is not None and len(points) >= 6:
-                    variants.append((entry["id"], entry["name"], thumb.size, points, desc))
-        except (OSError, ValueError, cv2.error):
-            continue
-        if variants:
-            templates.append(variants)
+    cache = CACHE / "sift.bin" if stamp and index_file == CACHE / "manifest.json" else None
+    # Only the numeric geometry is cached. Identity always comes from this manifest.
+    rows = gallery_variants((e for e in entries if e.get("sha256")), folder, cache,
+                            "sift-v1", _sprite_features, _pack_features, _unpack_features)
+    templates = [[(entry["id"], entry["name"], *v) for v in variants] for entry, variants in rows]
     return revision, templates
+
+
+def _sprite_features(data):
+    with Image.open(io.BytesIO(data)) as image:
+        rgba = image.convert("RGBA")
+        rgba = rgba.crop(rgba.getbbox())
+    variants = []
+    for size in (160, 240):
+        thumb = rgba.copy()
+        thumb.thumbnail((size, size), Image.Resampling.LANCZOS)
+        alpha = np.asarray(thumb)[:, :, 3]
+        mask = cv2.erode(np.uint8(alpha >= 220)*255, np.ones((5,5), np.uint8))
+        points, desc = _features(np.asarray(thumb.convert("L")), mask, limit=220)
+        if len(points) < 6:
+            # Some spirits and smoke effects are translucent throughout.
+            composite = Image.new("RGBA", thumb.size, (48,48,48,255))
+            composite.alpha_composite(thumb)
+            mask = np.uint8(alpha >= 64)*255
+            points, desc = _features(np.asarray(composite.convert("L")), mask, limit=220)
+        if desc is not None and len(points) >= 6:
+            variants.append((thumb.size, points, desc))
+    return variants
+
+
+def _pack_features(stream, variants):
+    stream.write(bytes([len(variants)]))
+    for (w, h), points, desc in variants:
+        stream.write(struct.pack("<HHH", w, h, len(points)))
+        stream.write(points.astype("<f4", copy=False).tobytes())
+        stream.write(desc.astype("<f4", copy=False).tobytes())
+
+
+def _unpack_features(stream):
+    count, = struct.unpack("B", stream.read(1))
+    if count > 2:
+        raise ValueError("Unexpected SIFT scale count")
+    variants = []
+    for _ in range(count):
+        w, h, n = struct.unpack("<HHH", stream.read(6))
+        # SIFT may retain ties at the configured feature limit.
+        if not (0 < w <= 240 and 0 < h <= 240 and 6 <= n <= 1024):
+            raise ValueError("Invalid SIFT dimensions")
+        points = np.frombuffer(stream.read(n * 8), "<f4").reshape(n, 2)
+        desc = np.frombuffer(stream.read(n * 512), "<f4").reshape(n, 128)
+        if not (np.isfinite(points).all() and np.isfinite(desc).all()):
+            raise ValueError("Non-finite SIFT feature")
+        variants.append(((w, h), points, desc))
+    return variants
 
 
 def _candidate(template, positions, descriptors, matcher, anchor, height, bar_right=None):
@@ -97,7 +123,7 @@ def _candidate(template, positions, descriptors, matcher, anchor, height, bar_ri
     if scale <= 0 or matrix[0,0]/scale < .85 or not .035*height < h*scale < .7*height:
         return None
     coverage = cv2.contourArea(cv2.convexHull(src)) / (w*h)
-    if coverage < .025 and not (count >= 12 and count / len(distinct) >= .6 and coverage >= .006):
+    if coverage < _NORMAL_COVERAGE and not (count >= _STRONG_INLIERS and count / len(distinct) >= .6 and coverage >= .006):
         return None
     centre = matrix @ [w/2,h/2,1]
     bottom = matrix @ [w/2,h,1]
@@ -124,7 +150,7 @@ def match_monsters(frame, gallery, index_file=None):
     index_file = index_file or CACHE/"manifest.json"
     revision, templates = _load(index_file, index_file.stat().st_mtime_ns if index_file.is_file() else 0)
     result.update(revision=revision, templates=len(templates))
-    with Image.open(io.BytesIO(frame.png)) as image:
+    with frame.submitted_image() as image:
         gray = np.asarray(image.convert("L"))
     height,width = gray.shape
     matcher = cv2.BFMatcher(cv2.NORM_L2)
@@ -173,6 +199,19 @@ def match_monsters(frame, gallery, index_file=None):
             if broad or hits[0]["inliers"] >= max(6, runner+3, runner*1.4):
                 entry["candidate"] = hits[0]
     return result
+
+
+def supports_compact_rows(matches):
+    """A formatting hint only: never prescribe how many enemies to transcribe."""
+    names = set()
+    for row in matches["rows"]:
+        candidate = row.get("candidate") or {}
+        name = candidate.get("name")
+        if (not name or name in names or candidate.get("coverage", 0) < _NORMAL_COVERAGE
+                or candidate.get("inliers", 0) < _STRONG_INLIERS):
+            return False
+        names.add(name)
+    return bool(names)
 
 
 def apply_monster_names(obs, matches):
@@ -275,8 +314,8 @@ def _ensure_intent_boxes(frame, matches):
     rgb_frame = None
     extend = matches.get("anchored") or matches.get("aligned_rows")
     if need_frame or (extend and any(not r.get("intent_source_box") for r in rows)):
-        with Image.open(io.BytesIO(frame.png)) as im:
-            rgb_frame = np.asarray(im.convert("RGB"))
+        with frame.submitted_image() as im:
+            rgb_frame = np.asarray(im)
     width, height = frame.size
     with frame.native_image() as native:
         sx, sy = native.width / width, native.height / height

@@ -1,5 +1,6 @@
 """Synthetic badge geometry and simulated local responses; no live model or private images."""
 
+import base64
 import copy
 import json
 import tempfile
@@ -13,6 +14,8 @@ from PIL import Image, ImageDraw
 
 from guanyi.ai.llm_client import LlmResult
 from guanyi.app.vision_service import VisionService
+from guanyi.vision.card_upgrades import verify_card_upgrades
+from guanyi.vision.hand_geometry import title_panel
 from guanyi.vision.hand_slots import verify_hand_slots
 from guanyi.vision.images import prepare_image
 from test_vision import FakeClient, valid_observation
@@ -32,13 +35,13 @@ class HandSlotTests(unittest.TestCase):
         self.hand = [card("防御"), dict(card("笨拙", None), playable=False), card(), card()]
         self.rows = {"C1": card("防御"), "C3": card(), "C4": card(), "C5": card()}
 
-    def draw_badges(self, xs=(245, 425, 515, 605), *, light=True, scale=1):
+    def draw_badges(self, xs=(245, 425, 515, 605), *, light=True, scale=1, numeral="white"):
         image = Image.new("RGB", (960, 540), "#302818")
         draw = ImageDraw.Draw(image)
         for x in xs:
             draw.ellipse((x-11, 439, x+11, 461), fill="red")
             if light:
-                draw.rectangle((x-1, 446, x+1, 454), fill="white")
+                draw.rectangle((x-1, 446, x+1, 454), fill=numeral)
         image.resize((960*scale, 540*scale), Image.Resampling.NEAREST).save(self.path)
         return prepare_image(self.path, keep_source=True)
 
@@ -47,6 +50,72 @@ class HandSlotTests(unittest.TestCase):
         report = verify_hand_slots(frame or self.frame, hand, client, time.monotonic()+5, None, self.root)
         self.assertEqual(len(client.messages), 1)
         return report
+
+    def check_upgrade(self, frame, hand, answer):
+        text = answer if isinstance(answer, str) else json.dumps(answer)
+        client = FakeClient(LlmResult(ok=True, text=text, finish_reason="stop"))
+        report, _ = verify_card_upgrades(frame, {"hand": hand}, client, time.monotonic()+5, None, self.root)
+        self.assertEqual(len(client.messages), 1)
+        content = client.messages[0][0]["content"]
+        submitted = base64.b64decode(content[0]["image_url"]["url"].split(",")[1])
+        self.assertEqual(Path(report["image_path"]).read_bytes(), submitted)
+        return report, content[1]["text"]
+
+    def test_upgrade_panel_keeps_only_disputed_original_indices_and_native_boxes(self):
+        frame = self.draw_badges((249, 339, 429, 519, 609), scale=3)
+        hand = [card("防御"), dict(card("愤怒", 0), upgraded=True), card("愤怒+", 0),
+                card(), dict(card("耸肩无视"), upgraded=True)]
+        answer = {"C2": {"visible_name": "愤怒", "has_plus": "no"},
+                  "C5": {"visible_name": "耸肩无视＋", "has_plus": "yes"}}
+        report, prompt = self.check_upgrade(frame, hand, answer)
+        self.assertEqual(report["crop_layout"], "title_panel")
+        self.assertEqual(list(report["boxes"]), ["C2", "C5"])
+        self.assertEqual(report["oriented_source_size"], [2880, 1620])
+        self.assertGreater(report["boxes"]["C5"][2], frame.size[0])
+        self.assertGreater(report["boxes"]["C5"][3], 450*3 + 40*1.5)
+        self.assertNotIn("耸肩无视", prompt)
+        self.assertEqual([c["upgraded"] for c in hand], [False, False, True, False, True])
+        self.assertEqual(hand[4]["name"], "耸肩无视＋")
+        self.assertEqual(report["resolved"], 2)
+
+    def test_orange_numerals_can_locate_titles_but_cannot_change_hand_count(self):
+        frame = self.draw_badges((294, 384, 474, 564), numeral="#ff8c31")
+        hand = [card(), dict(card("防御"), upgraded=True), card(), card()]
+        report, _ = self.check_upgrade(frame, hand, {"C2": {"visible_name": "防御", "has_plus": "no"}})
+        self.assertEqual(report["crop_layout"], "title_panel")
+        self.assertFalse(hand[1]["upgraded"])
+        client = FakeClient()
+        self.assertIsNone(verify_hand_slots(frame, hand + [card()], client, time.monotonic()+5, None))
+        self.assertFalse(client.messages)
+
+    def test_uncertain_upgrade_geometry_keeps_the_original_whole_hand(self):
+        regular = self.draw_badges((249, 339, 429, 519, 609))
+        for frame, cost in [(self.frame, 1), (regular, "X"), (regular, None),
+                            (self.draw_badges((249, 362, 429, 519, 609)), 1),
+                            (self.draw_badges((205, 295, 385, 475, 565)), 1)]:
+            hand = [card(cost=cost), card(), dict(card("防御"), upgraded=True), card(), card()]
+            report, prompt = self.check_upgrade(frame, hand, {"C3": {"visible_name": "防御", "has_plus": "no"}})
+            self.assertEqual(report["crop_layout"], "full_hand")
+            self.assertEqual(report["crop_box"], [0, int(540*.72), 960, 540])
+            self.assertIn("第3张", prompt)
+            self.assertIs(hand[2]["upgraded"], False)
+        with regular.native_image() as image:
+            self.assertEqual(title_panel(image, image.size, {0: (900, 450)}, include_suffix=True), (None, {}))
+
+    def test_upgrade_panel_does_not_overwrite_a_different_or_ambiguous_title(self):
+        frame = self.draw_badges((294, 384, 474, 564))
+        for name, plus in [("打击+", "yes"), ("防御+", "no"), ("防御", "yes"), (None, "no"), ("防御+", "unclear")]:
+            hand = [card(), dict(card("防御"), upgraded=True), card(), card()]
+            report, _ = self.check_upgrade(frame, hand, {"C2": {"visible_name": name, "has_plus": plus}})
+            self.assertEqual(report["resolved"], 0)
+            self.assertIn("conflict", report["items"]["C2"])
+            self.assertEqual(hand[1]["name"], "防御")
+            self.assertIsNone(hand[1]["upgraded"])
+        for text in ('{"C2":{},"C2":{"visible_name":"防御","has_plus":"no"}}', '{"C2":1}'):
+            hand = [card(), dict(card("防御"), upgraded=True), card(), card()]
+            report, _ = self.check_upgrade(frame, hand, text)
+            self.assertEqual(report["error"], "invalid_upgrade_check")
+            self.assertIsNone(hand[1]["upgraded"])
 
     def test_native_crops_keep_unpriced_gap_and_read_all_paid_slots(self):
         frame = self.draw_badges(scale=3)
