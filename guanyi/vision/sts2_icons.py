@@ -476,6 +476,12 @@ def apply_icon_matches(observation, gallery):
         matched_slots = {hit["slot"] for hit in hits}
         for slot, status in enumerate(owner.get("statuses") or []):
             if slot not in matched_slots and status.get("source") not in ("tooltip", "both"):
+                # A known icon transcribed in the wrong position must not leave
+                # its number behind on the adjacent, unidentified icon.
+                if (gallery.get("method") == "sts2-power-template-v3" and hits
+                        and len(statuses) <= hits[-1]["slot"]
+                        and any(status.get("name") == hit["name"] for hit in hits)):
+                    status["amount"] = None
                 status["name"] = None
         if not hits:
             continue

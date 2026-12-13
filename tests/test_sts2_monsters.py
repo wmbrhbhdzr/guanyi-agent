@@ -67,6 +67,50 @@ class MonsterGalleryTests(unittest.TestCase):
         self.assertEqual(result["alignment"], "ambiguous")
         self.assertIsNone(enemy["name"])
 
+    def test_missing_identity_preserves_slot_not_hidden_attributes(self):
+        rows = [{"index": 0, "candidate": None},
+                {"index": 1, "candidate": {"name": "外骨骼虫", "hp": 1234}}]
+        hint = monster_hint({"rows": rows}, keep_slots=True)
+        self.assertIn("敌人1：名称未知，填null\n敌人2：外骨骼虫", hint)
+        self.assertNotIn("1234", hint)
+        self.assertNotIn("敌人1", monster_hint({"rows": rows}))
+        self.assertFalse(monster_hint({"rows": rows[:1]}, keep_slots=True))
+
+    def test_card_intent_uses_only_its_own_count_in_the_existing_batch(self):
+        from guanyi.ai.vision_grammar import vision_output_format
+        draw = ImageDraw.Draw(self.image)
+        draw.rounded_rectangle((75, 43, 102, 80), radius=4, fill=(139, 94, 205))
+        draw.text((62, 67), "2", fill="white", font_size=18)
+        draw.line((278, 40, 310, 70), fill="red", width=7)
+        draw.text((269, 67), "8", fill="white", font_size=18)
+        path = self.root / "cards.png"
+        self.image.save(path)
+        rows = [dict(index=i, intent_source_box=(i*200, 0, i*200+200, 142)) for i in range(2)]
+        for icons, text, expected in [(["status_card"], "2", "添加状态牌×2"),
+                                      (["status_card"], "2×3", "添加状态牌"),
+                                      (["status_card"], None, "添加状态牌"),
+                                      (["attack"], "2", None), (["attack", "status_card"], "8", None),
+                                      ([], None, None)]:
+            with self.subTest(icons=icons, raw=text):
+                enemies = [dict(intent="攻击", intent_damage=9, intent_hits=1) for _ in rows]
+                payload = {"E1": {"icons": icons, "raw_text": text},
+                           "E2": {"icons": ["attack", "buff"], "raw_text": "8"}}
+                client = FakeClient(LlmResult(ok=True, text=json.dumps(payload)))
+                r = read_enemy_intents(prepare_image(path), {"scene":"combat", "enemies":enemies},
+                                       {"rows":rows}, client, time.monotonic()+5, None, check_escape=True)
+                self.assertEqual(len(client.messages), 1)
+                self.assertIn("grammar", vision_output_format(client.options[0]["response_format"]))
+                self.assertIn("重点看E1：", client.messages[0][0]["content"][-1]["text"])
+                self.assertTrue(r["items"]["E1"]["card_count_candidate"])
+                self.assertNotIn("card_count_candidate", r["items"]["E2"])
+                self.assertEqual(r["items"]["E1"]["resolved"], [expected, None, None])
+                self.assertEqual(r["items"]["E2"]["resolved"], ["攻击+增益", 8, 1])
+        enemy = dict(intent="攻击", intent_damage=9, intent_hits=1)
+        r = read_enemy_intents(prepare_image(path), {"scene":"combat", "enemies":[enemy]},
+                               {"rows":rows[:1]}, client, time.monotonic()-1, None, check_escape=True)
+        self.assertEqual(r["error"], "timeout")
+        self.assertEqual(r["items"]["E1"]["resolved"], [None]*3)
+
     def test_intent_strip_uses_native_pixels_and_keeps_unmatched_enemy_index_gap(self):
         path = self.root/"large.png"
         image = self.image.resize((2560,1440))
@@ -169,6 +213,32 @@ class MonsterGalleryTests(unittest.TestCase):
         row = report["items"]["E2"]
         self.assertEqual(row["resolved"], [enemies[1][k] for k in ("intent", "intent_damage", "intent_hits")])
         return row
+
+    def test_red_down_arrow_ignores_white_sprite_but_not_an_adjacent_numbered_sword(self):
+        draw = ImageDraw.Draw(self.image)
+        for x in (0, 200):
+            draw.polygon([(x+85, 42), (x+107, 42), (x+107, 63), (x+115, 63),
+                          (x+115, 69), (x+96, 85), (x+77, 69), (x+77, 63), (x+85, 63)],
+                         outline="red", width=2)
+        draw.line((59, 76, 69, 82, 68, 95), fill="white", width=6)
+        draw.line((235, 47, 265, 77), fill="red", width=6)
+        draw.text((226, 70), "8", fill="white", font_size=18)
+        path = self.root / "down.png"
+        self.image.save(path)
+        rows = [dict(index=i, intent_source_box=(i*200, 0, i*200+200, 142)) for i in range(2)]
+        for verdict, expected in [("debuff", "减益"), ("attack", None), ("escape", None)]:
+            enemies = [dict(intent="逃跑", intent_damage=None, intent_hits=None) for _ in rows]
+            answer = {"E1":{"icons":[verdict], "raw_text":"1"},
+                      "E2":{"icons":["attack", "debuff"], "raw_text":"8"}}
+            client = FakeClient(LlmResult(ok=True, text=json.dumps(answer)))
+            r = read_enemy_intents(prepare_image(path), {"scene":"combat", "enemies":enemies},
+                                   {"rows":rows}, client, time.monotonic()+5, None, check_escape=True)
+            self.assertTrue(r["items"]["E1"]["down_arrow_candidate"])
+            self.assertEqual(r["items"]["E1"]["white_digit_pixels"], 0)
+            self.assertEqual(r["items"]["E1"]["resolved"], [expected, None, None])
+            self.assertEqual(r["items"]["E2"]["resolved"], ["攻击+减益", 8, 1])
+            self.assertIn("核对E2：红剑", client.messages[0][0]["content"][-1]["text"])
+            self.assertEqual(len(client.messages), 1)
 
     def test_anchored_digitless_red_shape_is_not_evidence_of_escape(self):
         draw = ImageDraw.Draw(self.image)

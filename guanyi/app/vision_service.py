@@ -167,9 +167,9 @@ class VisionService:
                 if local:
                     record["request_settings"]["local_review"] = local_review
                     if anchored:
-                        record["prompt_version"] = "local-vl-v13"
+                        record["prompt_version"] = "local-vl-v15"
                     elif adaptive:
-                        record["prompt_version"] = "local-vl-v12" if guarded else "local-vl-v11"
+                        record["prompt_version"] = "local-vl-v14" if guarded else "local-vl-v11"
             options = {"response_format": observation_response_format()} if local else {}
             if local and anchored and monsters and monsters["rows"] and all(
                     row["candidate"] for row in monsters["rows"]):
@@ -184,7 +184,7 @@ class VisionService:
                 record["reference_layout"] = "local_power_templates" if gallery is not None else "screenshot_only"
                 if monsters is not None:
                     record["monster_gallery"] = monsters
-                    hint = monster_hint(monsters)
+                    hint = monster_hint(monsters, keep_slots=local and guarded)
                     if hint:
                         messages[1]["content"].append({"type":"text","text":hint})
                     if local or "intent" in crops:
@@ -284,7 +284,12 @@ class VisionService:
                     _add_review_usage(record, slots)
                     if cancel is not None and cancel.is_set():
                         return finish()
-                    if "inserted_index" in slots:
+                    if "removed_index" in slots:
+                        record["normalizations"].append({
+                            "field": f"hand[{slots['removed_index']}]", "previous": slots["removed_card"],
+                            "reason": "同帧分槽复读确认相邻同名手牌多读一张",
+                        })
+                    elif "inserted_index" in slots:
                         record["normalizations"].append({
                             "field": f"hand[{slots['inserted_index']}]", "previous": None,
                             "reason": "同帧分槽复读确认相邻同名手牌漏读一张",
@@ -318,16 +323,21 @@ class VisionService:
                 record["summary"] += f"\n原图升级复核：核对{upgrades['checked']}张矛盾手牌，确认{upgrades['resolved']}张。"
             slots = record.get("hand_pass")
             if slots:
-                if "inserted_index" in slots:
+                if "inserted_index" in slots or "removed_index" in slots:
                     record["summary"] += f"\n原图手牌复核：确认相邻同名牌，手牌从{slots['first_count']}张修正为{len(observation['hand'])}张。"
                 else:
-                    warning = "画面中的费用球与手牌数量不符，复核未确认漏牌，已保留初读。请核对手牌顺序与数量。"
+                    warning = "画面中的费用球与手牌数量不符，复核未能确认差异，已保留初读。请核对手牌顺序与数量。"
                     record["warnings"].append(warning)
                     record["summary"] += "\n" + warning
             if gallery.get("enemy_alignment") == "ambiguous":
                 warning = "敌人数量与可定位血条数不一致，请核对敌人及对应状态。"
                 record["warnings"].append(warning)
                 record["summary"] += "\n" + warning
+        if any(item.get("pixel_guard") == "unreadable_card_count"
+               for item in record.get("intent_pass", {}).get("items", {}).values()):
+            warning = "状态牌意图的张数未读清，请对照敌人头顶的紫色牌形图标核对。"
+            record["warnings"].append(warning)
+            record["summary"] += "\n" + warning
         if monsters and monsters["rows"] and observation["scene"] == "combat":
             applied = sum(bool(r.get("applied")) for r in monsters["rows"])
             record["summary"] += f"\n本地敌人外形图库：{monsters['templates']}个可比对条目，已采用{applied}个外形候选，请对照原图。"

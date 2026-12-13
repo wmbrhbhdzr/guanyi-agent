@@ -66,6 +66,27 @@ class HandSlotTests(unittest.TestCase):
         self.assertEqual(report["inserted_index"], 2)
         self.assertEqual(hand, list(rows.values()))
 
+    def test_extra_repeat_needs_centre_alignment_and_an_exact_shorter_reread(self):
+        from guanyi.ai.vision_grammar import vision_output_format
+        frame = self.draw_badges((294, 384, 474, 564))
+        original = [card("防御"), card(), card(), card(), card("愤怒+", 0)]
+        rows = {"C1": original[0], "C2": card(), "C3": card(), "C4": original[-1]}
+        hand = copy.deepcopy(original)
+        client = FakeClient(LlmResult(ok=True, text=json.dumps(rows)))
+        report = verify_hand_slots(frame, hand, client, time.monotonic()+5, None)
+        self.assertEqual(report["removed_index"], 3)
+        self.assertEqual(report["removed_card"], card())
+        self.assertEqual(hand, list(rows.values()))
+        self.assertIn("grammar", vision_output_format(client.options[0]["response_format"]))
+        for invalid in [dict(rows, C1=card()), dict(rows, C2=card("打击+")), dict(rows, C3=card(cost=0))]:
+            hand = copy.deepcopy(original)
+            self.assertEqual(self.check(hand, invalid, frame)["error"], "unconfirmed_duplicate")
+            self.assertEqual(hand, original)
+        # An unmatched cost badge at an edge or between red badges cannot justify deletion.
+        for xs in [(339, 429, 519, 609), (249, 339, 429, 519), (249, 339, 519, 609)]:
+            self.assertIsNone(verify_hand_slots(self.draw_badges(xs), original, client, time.monotonic()+5, None))
+        self.assertEqual(len(client.messages), 1)
+
     def test_no_extra_call_on_consistent_uncertain_or_irregular_layout(self):
         client = FakeClient()
         for frame, hand in [(self.frame, self.hand + [card()]), (self.frame, None), (self.frame, []),

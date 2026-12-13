@@ -79,6 +79,21 @@ class DecisionKnowledgeTests(unittest.TestCase):
             self.assertEqual(client.messages[0], client.messages[1])
             self.assertEqual(obs.confirmed_input(oid), confirmed)
 
+    def test_status_cards_are_not_damage_and_status_rules_are_retrieved_on_demand(self):
+        self.payload["player"]["statuses"] = [{"name":"缩小", "amount":None}]
+        self.payload["enemies"] = [dict(hp=6, intent="添加状态牌×3", intent_damage=None, intent_hits=None,
+                                       statuses=[{"name":"幻象"}, {"name":"领地意识", "amount":2}]),
+                                   dict(hp=7, intent="攻击+减益", intent_damage=8, intent_hits=1,
+                                        statuses=[{"name":"埋地", "amount":None}])]
+        gaps = []
+        sources = self.service._sources(self.payload, gaps=gaps)
+        self.assertFalse(gaps)
+        self.assertEqual({s["title"] for s in sources if s["section"] != CARD_SECTION},
+                         {"【缩小】SHRINK", "【幻象】ILLUSION", "【领地意识】TERRITORIAL", "【埋地】BURROWED"})
+        focus = self.adapter.tactics(self.payload, sources, self.adapter.context(self.payload, sources))
+        self.assertEqual(focus["按敌人索引的攻击小计"], [None, 8])
+        self.assertEqual(focus["已知攻击意图合计"], 8)
+
     def test_counter_rules_keep_trigger_but_not_example_amounts(self):
         raw = dict(id="SAMPLE", name="测试状态", stack_type="Counter",
                    description="获得[blue]4[/blue]点[gold]格挡[/gold]，造成[blue]6[/blue]点伤害。"

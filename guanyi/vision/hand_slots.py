@@ -1,4 +1,4 @@
-"""Recheck a possible collapsed duplicate in a regular STS2 hand, using only this frame."""
+"""Recheck a missing or extra duplicate in a regular STS2 hand, using only this frame."""
 
 import base64
 import io
@@ -36,13 +36,24 @@ def _badge_slots(frame, hand):
         if (middle.min(axis=2) > 175).mean() >= .04:
             centers.append((int(left + x + w/2), int(top + y + h/2)))
 
-    # Only one extra paid card, with both ends visible. A non-priced card can
-    # leave an internal gap; reject overlapping or irregularly spaced badges.
-    if len(centers) < 3 or len(centers) != 1 + sum(c["cost"] is not None for c in hand):
+    if len(centers) < 3:
         return {}
     centers.sort()
-    start = centers[0][0]
-    pitch = (centers[-1][0] - start) / len(hand)
+    start, end = centers[0][0], centers[-1][0]
+    paid = sum(c["cost"] is not None for c in hand)
+    if len(centers) == paid + 1:
+        # A non-priced card can leave an internal gap.
+        pitch = (end - start) / len(hand)
+    elif len(centers) == len(hand) - 1 and paid == len(hand):
+        # A colourless / obscured card can also leave a gap. Require a full,
+        # centred fan with no gaps and an exact adjacent repeat in the reading.
+        pitch = (end - start) / (len(centers) - 1)
+        # Badges sit about half a card width left of the centred hand.
+        if (abs((start + end) / 2 + .095 * height - width / 2) > .15 * pitch
+                or not any(a == b and a.get("name") for a, b in zip(hand, hand[1:]))):
+            return {}
+    else:
+        return {}
     if not .14 * height <= pitch <= .19 * height:
         return {}
     slots = {}
@@ -76,10 +87,10 @@ def _panel(frame, slots):
 
 
 def _duplicate(hand, slots, result):
-    """Deleting one *adjacent exact duplicate* must reconstruct the entire first reading."""
+    """Removing one adjacent exact duplicate must reconstruct the shorter reading."""
     if not isinstance(result, dict) or set(result) != {f"C{i+1}" for i in slots}:
         return None
-    cards = [None] * (len(hand) + 1)
+    cards = [None] * (max(slots) + 1)
     for index in slots:
         card = result[f"C{index+1}"]
         if (not isinstance(card, dict) or set(card) != {"name", "cost", "upgraded"}
@@ -89,9 +100,10 @@ def _duplicate(hand, slots, result):
             return None
         cards[index] = card
     original = [c if c["cost"] is not None else None for c in hand]
-    for i in range(len(cards)-1, 0, -1):
-        if cards[i] and cards[i] == cards[i-1] and cards[:i] + cards[i+1:] == original:
-            return i, cards[i]
+    longer, shorter = (cards, original) if len(cards) > len(original) else (original, cards)
+    for i in range(len(longer)-1, 0, -1):
+        if longer[i] and longer[i] == longer[i-1] and longer[:i] + longer[i+1:] == shorter:
+            return i, longer[i], len(original) > len(cards)
     return None
 
 
@@ -114,7 +126,8 @@ def verify_hand_slots(frame, hand, client, deadline, cancel, folder=None):
         {"type": "text", "text": "每行独立读图，允许多行相同。cost 是红色圆球里的白字数字，name 是右侧牌名原文。"
          "仅当名称末尾明确有加号，才保留加号并标为升级；普通白色牌名未升级。模糊填 null。"},
     ]
-    fields = {"cost": {"type": ["integer", "null"]}, "name": {"type": ["string", "null"]},
+    fields = {"cost": {"type": ["integer", "null"], "minimum": 0, "maximum": 1_000_000},
+              "name": {"type": ["string", "null"], "maxLength": 120},
               "upgraded": {"type": ["boolean", "null"]}}
     card = {"type": "object", "properties": fields, "required": list(fields), "additionalProperties": False}
     schema = {"type": "object", "properties": dict.fromkeys(boxes, card),
@@ -138,10 +151,14 @@ def verify_hand_slots(frame, hand, client, deadline, cancel, folder=None):
         return dict(report, error="timeout")
     except (TypeError, ValueError, RecursionError):
         return dict(report, error="invalid_hand_check")
-    insertion = _duplicate(hand, slots, report["verdict"])
-    if insertion is None:
+    change = _duplicate(hand, slots, report["verdict"])
+    if change is None:
         return dict(report, error="unconfirmed_duplicate")
-    index, card = insertion
-    hand.insert(index, card)
-    report["inserted_index"] = index
+    index, card, remove = change
+    if remove:
+        report["removed_index"] = index
+        report["removed_card"] = hand.pop(index)
+    else:
+        hand.insert(index, card)
+        report["inserted_index"] = index
     return report

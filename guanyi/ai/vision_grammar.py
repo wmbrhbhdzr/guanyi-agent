@@ -97,7 +97,7 @@ def vision_output_format(response_format):
     spec = response_format.get("json_schema", {})
     name = spec.get("name")
     if response_format.get("type") == "json_schema" and name in {
-        "observation", "compact_observation", "enemy_intent_check", "visible_counters",
+        "observation", "compact_observation", "enemy_intent_check", "visible_counters", "hand_slot_check",
     }:
         grammar = _Grammar(multiline=name == "observation")
         try:

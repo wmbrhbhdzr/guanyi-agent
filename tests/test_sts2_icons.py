@@ -146,6 +146,16 @@ class StatusGalleryTests(unittest.TestCase):
             row = match_status_icons(prepare_image(self.path))["rows"][0]
         self.assertEqual(row["matches"], [])
 
+    def test_shifted_recognized_status_does_not_leave_a_count_on_a_different_icon(self):
+        for name, source, expected in [("爪牙", None, None), (None, None, 2), ("爪牙", "tooltip", 2)]:
+            obs = valid_observation()
+            status = {"name":name, "amount":2, "source":source}
+            obs["enemies"][0]["statuses"] = [status]
+            row = {"index":0, "owner":"enemy", "matches":[{"slot":1, "name":"爪牙", "id":"MINION"}]}
+            apply_icon_matches(obs, {"method":"sts2-power-template-v3", "rows":[row]})
+            self.assertEqual(status["amount"], expected)
+            self.assertIsNone(obs["enemies"][0]["statuses"][1]["amount"])
+
     def test_tooltip_wins_and_enemy_owner_count_must_agree(self):
         self.draw_row(125, 270, ["power_juggernaut.webp"])
         self.draw_row(605, 282, ["power_strength.webp"])
