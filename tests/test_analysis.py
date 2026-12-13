@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 
 from guanyi.ai.llm_client import LlmResult
+from guanyi.analysis.sts2 import CARD_SECTION, Sts2AnalysisAdapter
 from guanyi.app.observation_service import ObservationService
 from guanyi.app.analysis_service import AnalysisService
 from guanyi.core.errors import ValidationError
@@ -32,6 +33,177 @@ class Client:
         return LlmResult(ok=True,text=json.dumps(self.value,ensure_ascii=False),model="fake",finish_reason="stop")
 
 
+class SingleHitTests(unittest.TestCase):
+    """Synthetic confirmed positions and the checked-in rules; no gameplay files."""
+
+    def setUp(self):
+        self.adapter = Sts2AnalysisAdapter()
+        self.payload = recognition()["observation"]
+        self.payload["player"]["statuses"] = [{"name": "力量", "amount": 2}]
+        self.payload["hand"].append({"name": "愤怒+", "cost": 0, "upgraded": True})
+        self.payload["enemies"][0].update(name="外骨骼虫", hp=4, block=0, statuses=[
+            {"name": "难以杀灭", "amount": 9}, {"name": "力量", "amount": 7}])
+        self.sources = AnalysisService(None, client=object())._sources(self.payload)
+        self.ids = {s["title"]: s["id"] for s in self.sources}
+        self.refs = [self.ids[t] for t in ("【愤怒】ANGER", "【力量】STRENGTH", "【难以杀灭】HARD_TO_KILL")]
+
+    def check(self, **changes):
+        slot, target = changes.get("card_index", 1), changes.get("target_index", 0)
+        candidate = proposal(card_index=slot, target_index=target, citations=self.refs,
+                             evidence=[f"payload.hand[{slot}].name", f"payload.enemies[{target}].hp"])
+        candidate.update(changes)
+        return self.adapter.check(candidate, self.payload, self.sources)
+
+    def test_same_action_distinguishes_damage_cap_from_remaining_hp(self):
+        wrong = "使用【愤怒+】可造成8点伤害，扣除减伤后剩余4点伤害将直接斩杀该敌人。"
+        # Even with every relevant citation, the old explanation must be rejected.
+        rejected = self.check(reason=wrong)
+        self.assertFalse(rejected["ok"])
+        self.assertTrue(rejected["basic_ok"])
+        self.assertEqual(rejected["reason_check"]["status"], "blocked")
+        good = self.check(reason="优先处理即将攻击的残血敌人，这张牌不消耗能量。")
+        self.assertTrue(good["ok"])
+        hit = good["reason_check"]["estimate"]
+        self.assertEqual([hit[k] for k in ("base", "player_strength", "before_cap", "cap", "damage",
+                                           "hp_before", "hp_loss", "hp_after")], [8, 2, 10, 9, 9, 4, 4, 0])
+        self.assertCountEqual(hit["citations"], self.refs)
+        self.assertEqual(rejected["reason_check"]["estimate"], hit)
+
+    def test_cap_is_not_a_subtraction_and_cannot_raise_a_smaller_hit(self):
+        enemy = self.payload["enemies"][0]
+        enemy["hp"] = 19
+        for strength, cap, damage in ((0, 9, 8), (2, 9, 9), (2, 7, 7)):
+            with self.subTest(strength=strength, cap=cap):
+                self.payload["player"]["statuses"] = [{"name": "力量", "amount": strength}] if strength else []
+                enemy["statuses"][0]["amount"] = cap
+                hit = self.check()["reason_check"]["estimate"]
+                self.assertEqual((hit["damage"], hit["hp_loss"], hit["hp_after"]), (damage, damage, 19-damage))
+                self.assertFalse(self.check(reason="优先击杀该目标。")["ok"])
+        enemy["statuses"] = []  # No cap observed. Do not copy the monster's initial status.
+        hit = self.check()["reason_check"]["estimate"]
+        self.assertIsNone(hit["cap"])
+        self.assertEqual(hit["damage"], 10)
+        self.assertNotIn(self.refs[2], hit["citations"])
+
+    def test_duplicate_cards_and_targets_use_the_exact_slot_and_confirmed_upgrade(self):
+        self.payload["hand"].append({"name": "愤怒", "cost": 0, "upgraded": False})
+        self.payload["enemies"].append({**self.payload["enemies"][0], "hp": 19})
+        rows = self.adapter.context(self.payload, self.sources)
+        line = rows[2]["single_hits"][1]["calculation"]
+        self.assertIn("基础6＋玩家力量2＝8", line)
+        self.assertIn("剩余11 HP", line)
+        self.assertTrue(self.check(card_index=2, target_index=1, reason=line)["ok"])
+        for changes in ({"card_index": 1, "target_index": 1}, {"card_index": 2, "target_index": 0}):
+            self.assertFalse(self.check(reason=line, **changes)["ok"])
+        self.assertFalse(self.check(reason=line.replace("11 HP", "10 HP"), card_index=2, target_index=1)["ok"])
+
+    def test_unknown_inputs_never_imply_a_kill(self):
+        original = self.payload
+        service = AnalysisService(None, client=object())
+        for owner, field, value in (
+            ("card", "upgraded", None), ("card", "upgraded", False),
+            ("card", "name", "双重打击"), ("card", "name", "完美打击"),
+            ("player", "statuses", None), ("player", "statuses", [{"name": "力量", "amount": None}]),
+            ("player", "statuses", [{"name": "虚弱", "amount": 1}]),
+            ("enemy", "block", None), ("enemy", "block", 1), ("enemy", "name", None),
+            ("enemy", "statuses", None), ("enemy", "statuses", [{"name": None, "amount": 3}]),
+            ("enemy", "statuses", [{"name": "难以杀灭", "amount": None}]),
+            ("enemy", "statuses", [{"name": "易伤", "amount": 1}]),
+        ):
+            with self.subTest(owner=owner, field=field, value=value):
+                self.payload = copy.deepcopy(original)
+                owners = {"card": self.payload["hand"][1], "player": self.payload["player"],
+                          "enemy": self.payload["enemies"][0]}
+                owners[owner][field] = value
+                # Rebind references when substituting a different card. Missing
+                # calculations should not be confused with a wrong card citation.
+                self.sources = service._sources(self.payload)
+                self.refs = [s["id"] for s in self.sources if s["section"] == CARD_SECTION]
+                self.assertNotIn("single_hits", self.adapter.context(self.payload, self.sources)[1])
+                result = self.check()
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["reason_check"]["status"], "unavailable")
+                self.assertIsNone(result["reason_check"]["estimate"])
+                self.assertFalse(self.check(reason="可以直接斩杀。")["ok"])
+
+    def test_retrieved_rules_and_references_are_both_required(self):
+        self.assertFalse(self.check(citations=self.refs[:1])["ok"])
+        self.assertFalse(self.check(reason="利用敌方力量加成进行攻击。")["ok"])
+        self.assertFalse(self.check(cautions=["扣除减伤后剩余4点伤害"])["ok"])
+        for source in self.sources:
+            if source["id"] in self.refs:
+                with self.subTest(rule=source["title"]):
+                    text = source["text"]
+                    source["text"] = "标题仍在，但效果未命中。"
+                    self.assertIsNone(self.check()["reason_check"]["estimate"])
+                    source["text"] = text
+        # Source numbering only has meaning within this exact request.
+        for source in self.sources:
+            source["id"] += "0"
+        new_refs = [ref+"0" for ref in self.refs]
+        result = self.check(citations=new_refs)
+        self.assertTrue(result["ok"])
+        self.assertCountEqual(result["reason_check"]["estimate"]["citations"], new_refs)
+
+    def test_cap_uses_reviewed_power_not_the_monster_initial_value_or_identity(self):
+        enemy = self.payload["enemies"][0]
+        monster_ref = self.ids["【外骨骼虫】EXOSKELETON"]
+        self.assertFalse(self.check(citations=self.refs[:2]+[monster_ref])["ok"])
+        self.sources = [s for s in self.sources if s["id"] != self.refs[2]]
+        self.assertIsNone(self.check(citations=self.refs[:2])["reason_check"]["estimate"])
+        enemy["name"] = "另一个已确认目标"
+        enemy["statuses"][0]["amount"] = 5
+        self.sources = AnalysisService(None, client=object())._sources(self.payload)
+        self.refs = [s["id"] for s in self.sources if s["title"] in
+                     ("【愤怒】ANGER", "【力量】STRENGTH", "【难以杀灭】HARD_TO_KILL")]
+        check = self.check()
+        self.assertTrue(check["ok"])
+        self.assertEqual(check["reason_check"]["estimate"]["damage"], 5)
+
+    def test_ineligible_actions_do_not_get_estimates(self):
+        for field, value in (("cost", 99), ("playable", False)):
+            with self.subTest(field=field):
+                card = self.payload["hand"][1]
+                card[field] = value
+                result = self.check()
+                self.assertFalse(result["basic_ok"])
+                self.assertIsNone(result["reason_check"]["estimate"])
+                self.assertNotIn("single_hits", self.adapter.context(self.payload, self.sources)[1])
+                card["cost"] = 0
+        self.payload["enemies"][0]["hp"] = 0
+        self.assertNotIn("single_hits", self.adapter.context(self.payload, self.sources)[0])
+
+    def test_same_basis_in_both_backends_and_raw_rejected_candidate_preserved(self):
+        with tempfile.TemporaryDirectory() as root:
+            obs = ObservationService(Path(root)/"obs")
+            task = obs.create({**recognition(), "observation": self.payload, "image_path": None})
+            oid = task["task_id"]
+            obs.save(oid, 0, confirm=True)
+            client = Client()
+            svc = AnalysisService(obs, client, local_client=client, out_dir=Path(root)/"analysis")
+            client.value = proposal(card_index=1, reason="扣除减伤后剩余4点伤害。", citations=self.refs[:1],
+                                    evidence=["payload.hand[1].name"])
+            job = svc.run(svc.start(oid, "local")["analysis_id"])
+            self.assertEqual(job["state"], "blocked")
+            self.assertIsNone(job["proposal"])
+            self.assertIn("动作通过基础检查", job["summary"])
+            self.assertNotIn(client.value["reason"], job["summary"])
+            saved = json.loads(Path(job["saved_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(json.loads(saved["raw_response"]), client.value)
+            self.assertEqual(saved["candidate"], client.value)
+            client.value.update(reason="优先击杀正在攻击的低血量目标。", citations=self.refs)
+            good = svc.run(svc.start(oid, "cloud")["analysis_id"])
+            self.assertEqual(good["state"], "succeeded")
+            self.assertEqual(client.messages[0], client.messages[1])
+            content = json.loads(client.messages[0][1]["content"][0]["text"])
+            self.assertEqual(content["visual_observation"], self.payload)
+            row = content["public_target_rules"][1]["single_hits"][0]
+            self.assertCountEqual(row["citations"], self.refs)
+            for result in (job, good):
+                self.assertIn(row["calculation"], result["summary"])
+                self.assertIn("假设无其他修正", result["summary"])
+
+
 class AnalysisTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory(prefix="guanyi-analysis-");self.addCleanup(self.temp.cleanup)
@@ -54,14 +226,14 @@ class AnalysisTests(unittest.TestCase):
         self.assertNotIn("requires_enemy_target", content["visual_observation"]["hand"][0])
 
     def test_hand_slots_and_checker_share_target_requirements(self):
-        from guanyi.analysis.sts2 import Sts2AnalysisAdapter
         adapter = Sts2AnalysisAdapter()
         payload = copy.deepcopy(self.task["payload"])
         names = ["打击+", "防御＋", "飞剑回旋镖", "笨拙", "未收录的牌", "打击+", "突破", None]
         payload["hand"] = [{"name": name, "cost": 0, "upgraded": False} for name in names]
         payload["hand"][5]["playable"] = False
         payload["enemies"] = [{"hp": 0}, {"hp": 7}, {"hp": None}, {"hp": 3}]
-        rules = adapter.context(payload)
+        sources = AnalysisService(None, client=object())._sources(payload)
+        rules = adapter.context(payload, sources)
         self.assertEqual([r["card_index"] for r in rules], list(range(len(names))))
         self.assertEqual([r["name"] for r in rules], names)
         self.assertEqual([r["requires_enemy_target"] for r in rules],
@@ -71,8 +243,10 @@ class AnalysisTests(unittest.TestCase):
         for slot, allowed in enumerate(options):
             for target in (None, 0, 1, 2, 3, 4):
                 with self.subTest(slot=slot, target=target):
-                    candidate = proposal(card_index=slot, target_index=target, evidence=["payload.player.energy"])
-                    self.assertEqual(adapter.check(candidate, payload, [{"id": "K1"}])["ok"],
+                    ref = rules[slot]["card_source_id"]
+                    candidate = proposal(card_index=slot, target_index=target, evidence=["payload.player.energy"],
+                                         citations=[ref] if ref else [])
+                    self.assertEqual(adapter.check(candidate, payload, sources)["ok"],
                                      target in allowed)
 
     def test_02_review_input_rejected(self):
@@ -169,7 +343,6 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(self.run_job()["state"],"succeeded")
 
     def test_20_unknown_card_rules_and_dead_target_blocked(self):
-        from guanyi.analysis.sts2 import Sts2AnalysisAdapter
         payload=copy.deepcopy(self.task["payload"]);payload["hand"][0]["name"]="不存在的卡"
         adapter=Sts2AnalysisAdapter()
         self.assertFalse(adapter.check(proposal(),payload,[{"id":"K1"}])["ok"])
@@ -196,7 +369,6 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(self.service.snapshot(job["analysis_id"])["proposal"]["card_index"],0)
 
     def test_corrected_status_does_not_reintroduce_raw_unknown(self):
-        from guanyi.analysis.sts2 import Sts2AnalysisAdapter
         payload = copy.deepcopy(self.task["payload"])
         payload["player"]["statuses"] = [{"name":"薪火之源","amount":1}]
         payload["uncertainties"] = ["玩家第二个和第三个状态图标名称未知", "敌人名称待核对"]

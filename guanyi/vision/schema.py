@@ -101,6 +101,14 @@ def _unique_object(pairs):
     return result
 
 
+def load_unique_json(text):
+    """Reject duplicate keys (including repeated slot IDs) and non-JSON numbers."""
+    def invalid(token):
+        raise ObservationError("非法数值：" + token)
+
+    return json.loads(text, object_pairs_hook=_unique_object, parse_constant=invalid)
+
+
 def parse_observation(text):
     """Accept plain JSON or one fenced JSON block; refuse prose and invalid types."""
     text = (text or "").strip()
@@ -110,8 +118,7 @@ def parse_observation(text):
     if fence:
         text = fence.group(1)
     try:
-        value = json.loads(text, object_pairs_hook=_unique_object,
-                           parse_constant=lambda token: (_ for _ in ()).throw(ObservationError("非法数值：" + token)))
+        value = load_unique_json(text)
     except (json.JSONDecodeError, TypeError, RecursionError) as exc:
         raise ObservationError("识别结果不是完整JSON，请重新识别或换用更清晰的截图") from exc
     _object(value, OBSERVATION_EXAMPLE, "局面", optional=("tooltips",))

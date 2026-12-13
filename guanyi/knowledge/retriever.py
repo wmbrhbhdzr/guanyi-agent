@@ -99,8 +99,19 @@ class Retriever:
         den = math.sqrt(sum(v * v for v in query_vec.values())) * math.sqrt(sum(v * v for v in doc_vec.values()))
         return num / den if den else 0.0
 
-    def search(self, query: str, top_k: int = 3, min_score: float = 0.08) -> Dict:
+    def search(self, query: str, top_k: int = 3, min_score: float = 0.08, *, exact_section=None) -> Dict:
         """检索 Top-k。返回 {ok, hits, reason, query_terms}；无相关内容时 ok=False（资料不足）。"""
+        # Confirmed entities already have a category and a name. Don't search
+        # body text or let a similarly named entry crowd them out of the top k.
+        if exact_section is not None:
+            matches = [c for c in self.chunks if c.section == exact_section
+                       and (c.title == query or c.title.startswith(f"【{query}】"))]
+            if len(matches) != 1:
+                return {"ok": False, "hits": [], "query_terms": [query],
+                        "code": "ambiguous" if matches else "not_found",
+                        "reason": "同类条目重名，无法唯一确定" if matches else "该类别中没有同名条目"}
+            return {"ok": True, "hits": [dict(matches[0].to_dict(), rank=1, score=1.0)],
+                    "query_terms": [query], "reason": "类别和名称唯一匹配"}
         query_terms = tokenize(query)
         if not query_terms or not self.chunks:
             return {"ok": False, "hits": [], "query_terms": query_terms,
@@ -154,5 +165,5 @@ class Retriever:
 
 
 def search(query: str, top_k: int = 3, kb_dir=None) -> Dict:
-    """便捷函数：一次性检索（每次重建索引，片段只有 53 条，开销可忽略）。"""
+    """便捷函数：一次性检索；连续检索时可复用 Retriever 实例。"""
     return Retriever(kb_dir=kb_dir or "knowledge").search(query, top_k=top_k)

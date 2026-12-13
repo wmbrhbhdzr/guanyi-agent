@@ -15,11 +15,17 @@ from ..agent.runtime import wait_call
 from ..ai.llm_client import LlmClient
 from ..ai.llamacpp import LlamaCppTextClient
 from ..analysis import config
-from ..analysis.sts2 import Sts2AnalysisAdapter, parse_proposal, proposal_summary
+from ..analysis.sts2 import (CARD_SECTION, STATUS_SECTION, Sts2AnalysisAdapter, hit_summary,
+                             parse_proposal, proposal_summary, tactical_summary)
 from ..core.errors import ValidationError, StorageError
+from ..knowledge.sts2_cards import REVISION, card_block, lookup
 from ..vision.images import prepare_image
 from ..vision.diagnostics import model_error
 from .observation_service import timestamp
+
+
+MAX_SOURCES = 16
+MAX_SOURCE_CHARS = 3000
 
 
 class AnalysisService:
@@ -123,32 +129,81 @@ class AnalysisService:
             self._persist(job)
             return copy.deepcopy(job)
 
-    def _sources(self, payload):
+    def _sources(self, payload, *, gaps=None):
         if self.retriever is None:
             from ..knowledge import Retriever
             self.retriever=Retriever(kb_dir=str(Path(__file__).resolve().parents[2]/"knowledge"))
-        cards = [(c["name"].rstrip("+＋"), "铁甲战士 · 卡牌")
+        cards = [(c["name"].rstrip("+＋"), CARD_SECTION)
                  for c in payload["hand"] or [] if c.get("name")]
         enemies = [(e["name"], "敌人 · 行动与出招规律")
                    for e in payload["enemies"] or [] if e.get("name")]
-        statuses = [(s["name"], "机制 · 关键词与状态")
+        statuses = [(s["name"], STATUS_SECTION)
                     for owner in [payload["player"], *(payload["enemies"] or [])]
                     for s in owner.get("statuses") or [] if s.get("name")]
         sources = []
+        remaining = MAX_SOURCE_CHARS
         for name, section in dict.fromkeys(cards + enemies + statuses):
-            hits = self.retriever.search(name, top_k=6)
+            if len(sources) == MAX_SOURCES:
+                if gaps is None:
+                    break
+                gaps.append({"section": section, "name": name, "reason": f"达到{MAX_SOURCES}条上限，未检索"})
+                continue
+            hits = self.retriever.search(name, top_k=1, exact_section=section)
+            # Only fill genuinely absent card titles. Never override ambiguous in-repo results.
+            if section == CARD_SECTION and hits.get("code") == "not_found":
+                card = lookup(name)
+                if card:
+                    hits = {"ok": True, "hits": [{"title": f'【{name}】{card["id"]}', "section": section,
+                            "source": f"spire-codex@{REVISION[:8]}/cards", "text": card_block(card)}]}
             for hit in hits.get("hits", []) if hits.get("ok") else []:
                 title = hit["title"]
                 if hit.get("section", section) != section:
                     continue
                 if title != name and not title.startswith("【" + name + "】"):
                     continue
-                sources.append({"id": f"K{len(sources)+1}", "title":title,
-                                "source":hit.get("source",""), "text":hit["text"][:1400]})
+                # Keep both effect versions, not repeated card numbers or monster initial stats.
+                skip = ("## ", "- 来源：")
+                if section == CARD_SECTION:
+                    skip += ("- 数值：", "- 施加：")
+                elif section == "敌人 · 行动与出招规律":
+                    skip += ("- 基本：", "- 初始状态：")
+                body = "\n".join(line for line in hit.get("text", "").splitlines()
+                                 if not line.startswith(skip)).strip()
+                if not body:
+                    continue
+                if len(body) > min(remaining, 1400):
+                    if gaps is not None:
+                        gaps.append({"section": section, "name": name, "reason": "正文超过字符预算，不截断规则"})
+                    break
+                remaining -= len(body)
+                sources.append({"id": f"K{len(sources)+1}", "title":title, "section":section,
+                                "source":hit.get("chunk_id") or hit.get("source", ""), "text":body})
                 break
-            if len(sources) == 12:
-                break
+            else:
+                if gaps is not None:
+                    reason = hits.get("reason") if not hits.get("ok") else None
+                    gaps.append({"section": section, "name": name, "reason": reason or "没有匹配的正文"})
         return sources
+
+    def _decision_context(self, confirmed, adapter):
+        payload = adapter.reviewed_payload(confirmed["payload"], confirmed.get("edits", []))
+        gaps = []
+        sources = self._sources(payload, gaps=gaps)
+        rules = adapter.context(payload, sources)
+        return {"visual_observation": payload, "public_target_rules": rules, "knowledge": sources,
+                "tactics": adapter.tactics(payload, sources, rules)}, gaps
+
+    def inspect_knowledge(self, observation_id):
+        """Read-only preview, using the same confirmation gate and rules as run()."""
+        confirmed = self.observations.confirmed_input(observation_id)
+        if confirmed["game"] != "sts2":
+            raise ValidationError("目前仅支持核对杀戮尖塔2的操作分析资料")
+        adapter = Sts2AnalysisAdapter()
+        context, gaps = self._decision_context(confirmed, adapter)
+        return {"observation_id": observation_id, "observation_revision": confirmed["revision"],
+                "prompt_version": config.PROMPT_VERSION, "missing": adapter.missing(confirmed["payload"]),
+                "sources": context["knowledge"], "source_gaps": gaps,
+                "public_target_rules": context["public_target_rules"], "tactics": context["tactics"]}
 
     def run(self, analysis_id):
         started=time.monotonic(); deadline=started+self.timeout_s
@@ -166,12 +221,12 @@ class AnalysisService:
             adapter=Sts2AnalysisAdapter(); missing=adapter.missing(payload)
             if missing:
                 return self._finish(analysis_id,"insufficient",started,summary="暂不分析，请补充："+"、".join(missing),missing=missing)
-            sources=self._sources(payload)
-            if not sources:
-                return self._finish(analysis_id,"insufficient",started,summary="资料库没有命中当前手牌，不能据此编造效果。可修改局面或转人工处理。")
-            payload = adapter.reviewed_payload(payload, confirmed.get("edits", []))
-            content=[{"type":"text","text":json.dumps({"visual_observation":payload,
-                        "public_target_rules":adapter.context(payload),"knowledge":sources},ensure_ascii=False)}]
+            context, gaps = self._decision_context(confirmed, adapter)
+            payload, sources = context["visual_observation"], context["knowledge"]
+            if not sources or (payload["hand"] and not any(s["section"] == CARD_SECTION for s in sources)):
+                return self._finish(analysis_id,"insufficient",started,source_gaps=gaps,
+                                    summary="资料库没有命中当前手牌，不能据此编造效果。可修改局面或转人工处理。")
+            content=[{"type":"text","text":json.dumps(context,ensure_ascii=False)}]
             source=confirmed["source"]; path=source.get("image_path")
             image_status="confirmed_text_only" if local else "manual_or_unavailable"
             if path and not local:
@@ -186,7 +241,8 @@ class AnalysisService:
                 job=self._jobs[analysis_id]
                 if job["state"]=="cancelled": return copy.deepcopy(job)
                 if not self._current(job): return self._finish(analysis_id,"stale",started)
-                job.update(sources=sources,image_status=image_status,input_hash=hashlib.sha256(
+                job.update(sources=sources,source_gaps=gaps,tactics=context["tactics"],
+                           image_status=image_status,input_hash=hashlib.sha256(
                     json.dumps(payload,sort_keys=True,ensure_ascii=False).encode()).hexdigest())
                 self._persist(job)
             llm=wait_call(lambda:client.chat(messages,temperature=0,thinking={"type":"disabled"},
@@ -213,12 +269,15 @@ class AnalysisService:
             except (ValueError,TypeError,AttributeError) as exc:
                 return self._finish(analysis_id,"failed",started,error={"code":"invalid_proposal","message":str(exc)},
                                     summary="分析返回格式不符合要求，未采用建议。",**metadata)
-            check=adapter.check(proposal,payload,sources)
+            check=adapter.check(proposal,payload,sources,tactics=context["tactics"])
             if not check["ok"]:
+                prefix = "动作通过基础检查，但理由未通过核对：" if check["basic_ok"] else "建议未通过程序检查："
                 return self._finish(analysis_id,"blocked",started,candidate=proposal,check=check,proposal=None,
-                    summary="建议未通过程序检查："+"、".join(check["errors"]),**metadata)
-            summary=proposal_summary(proposal,payload)
-            summary+="\n\n提醒："+"；".join(check["warnings"]+proposal["cautions"])
+                    summary=prefix+"；".join(check["errors"])+hit_summary(check),**metadata)
+            summary=proposal_summary(proposal,payload)+hit_summary(check)
+            summary += tactical_summary(payload, context["tactics"], sources, check["reason_check"]["estimate"])
+            notes = check["warnings"] + proposal["cautions"]
+            summary += "\n\n提醒：" + "；".join(note.rstrip("。") for note in notes) + "。"
             return self._finish(analysis_id,"abstained" if proposal["action"]=="abstain" else "succeeded",started,
                                 proposal=proposal,candidate=proposal,check=check,summary=summary,**metadata)
         except TimeoutError:

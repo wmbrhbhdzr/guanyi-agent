@@ -30,6 +30,13 @@ class LocalVisionGrammarTests(unittest.TestCase):
         with self.assertRaises(ObservationError):
             parse_observation(json.dumps(obs))
 
+    def test_compact_observation_only_changes_whitespace(self):
+        fmt = observation_response_format()
+        normal = self.request(fmt)["grammar"]
+        fmt["json_schema"]["name"] = "compact_observation"
+        compact = self.request(fmt)["grammar"]
+        self.assertEqual(normal.replace(r'(" " | "\n")?', '" "?').replace(r'"\n"?', ''), compact)
+
     def test_counters_are_single_line_and_allow_signed_readings(self):
         fmt = {"type": "json_schema", "json_schema": {"name": "visible_counters", "strict": True,
                "schema": {"type": "object", "required": ["A", "B"], "additionalProperties": False,

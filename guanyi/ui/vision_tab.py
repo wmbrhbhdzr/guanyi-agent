@@ -88,7 +88,7 @@ class VisionPanel(ttk.Frame):
         self.game_box.pack(side="left", padx=(0, 8))
         self.vision_backend = tk.StringVar(value="本地识图" if service is None else "云端识图")
         self.vision_backend_box = ttk.Combobox(top, textvariable=self.vision_backend, width=9,
-                                               state="readonly", values=("本地识图", "云端识图"))
+                                               state="readonly", values=("本地识图", "本地精读", "云端识图"))
         self.vision_backend_box.pack(side="left", padx=(0, 8))
         self.vision_backend_box.bind("<<ComboboxSelected>>", lambda _event: self._reset_capture_hash())
         ttk.Label(top, textvariable=self.path_var, wraplength=650).pack(side="left", fill="x", expand=True)
@@ -156,6 +156,13 @@ class VisionPanel(ttk.Frame):
             confirmed=bool(self.editor.task and self.editor.task["state"]=="confirmed")
             self.analyze_button.configure(state="normal" if confirmed and not self.busy and not self.analysis_busy else "disabled")
             self.analysis_backend.configure(state="disabled" if self.analysis_busy else "readonly")
+
+    def _vision_options(self):
+        # Read Tk once on the UI thread. Only an explicit cloud choice may upload a frame.
+        mode = self.vision_backend.get()
+        if mode == "本地精读":
+            return {"backend": "local", "local_review": "anchored"}
+        return {"backend": "cloud" if mode == "云端识图" else "local"}
 
     def _reset_capture_hash(self):
         self._last_hash = None
@@ -285,7 +292,7 @@ class VisionPanel(ttk.Frame):
         window = self.selected_window
         game = {"杀戮尖塔2": "sts2", "通用识别": "generic"}.get(self.game_var.get(), "auto")
         previous = self._last_hash if self.continuous and recognize else None
-        backend = "local" if self.vision_backend.get() == "本地识图" else "cloud"
+        vision_options = self._vision_options()
         run_id = self.context_provider()  # Snapshot context before async work.
         task_id=self.tasks.start("window_recognition" if recognize else "window_preview",{"run_id":run_id,"window":window.to_dict()})["task_id"]
         self.task_id=task_id
@@ -297,7 +304,7 @@ class VisionPanel(ttk.Frame):
         def worker():
             if not self.tasks.running(task_id):return
             try:
-                options = {"backend":backend} if isinstance(self.window_service, WindowVisionService) else {}
+                options = vision_options if isinstance(self.window_service, WindowVisionService) else {}
                 result = self.window_service.run_once(window, game=game, recognize=recognize,
                                                      previous_hash=previous, cancel=cancel, **options)
             except Exception:
@@ -421,7 +428,7 @@ class VisionPanel(ttk.Frame):
         self._set_text(self.summary_text, "")
         self._set_text(self.json_text, "")
         path = self.path
-        backend = "local" if self.vision_backend.get() == "本地识图" else "cloud"
+        vision_options = self._vision_options()
         run_id = self.context_provider()
         game = {"杀戮尖塔2": "sts2", "通用识别": "generic"}.get(self.game_var.get(), "auto")
         task_id=self.tasks.start("image_recognition",{"run_id":run_id,"image_path":path,"game":game})["task_id"]
@@ -431,7 +438,7 @@ class VisionPanel(ttk.Frame):
             if not self.tasks.running(task_id):return
             try:
                 options={"game":game}
-                if isinstance(self.service,VisionService):options.update(cancel=cancel, backend=backend)
+                if isinstance(self.service,VisionService):options.update(cancel=cancel, **vision_options)
                 result = self.service.recognize(path, **options)
             except Exception:
                 result = {"ok": False, "error": {"code": "internal_error", "message": "识别未能完成，请检查图片或服务配置"}}
@@ -487,7 +494,8 @@ class VisionPanel(ttk.Frame):
             label = {"recognized": "识别完成", "partial": "已提取部分内容，仍有信息待核对", "unrecognized": "未确认画面类型，请检查截图"}
             cost = (result.get("cost") or {}).get("cost_total_yuan", 0)
             profile = "杀戮尖塔2" if result.get("game_profile") == "sts2" else "通用识别"
-            provider = "本地 " + result.get("model", "") if result.get("backend") == "local" else "云端 · 估算费用 %.4f 元" % cost
+            local_label = "本地精读 " if result.get("request_settings", {}).get("local_review") == "anchored" else "本地 "
+            provider = local_label + result.get("model", "") if result.get("backend") == "local" else "云端 · 估算费用 %.4f 元" % cost
             self.status_var.set("%s　%s　适配：%s　耗时 %.0f ms；请对照图片核对" % (
                 label.get(result.get("status"), "识别完成"), provider, profile, result.get("elapsed_ms", 0)))
             if result.get("requested_profile") == "auto" and result.get("game_profile") == "generic":

@@ -32,6 +32,13 @@ class WindowUITests(unittest.TestCase):
         while time.monotonic()<end:
             self.app.update(); time.sleep(.005)
 
+    def test_precision_is_a_local_mode_and_cannot_fall_through_to_cloud(self):
+        for label, expected in [("本地精读", {"backend": "local", "local_review": "anchored"}),
+                                ("本地识图", {"backend": "local"}), ("云端识图", {"backend": "cloud"})]:
+            self.assertIn(label, self.panel.vision_backend_box["values"])
+            self.panel.vision_backend.set(label)
+            self.assertEqual(self.panel._vision_options(), expected)
+
     def test_01_auto_connect_and_preview_no_cloud(self):
         self.assertEqual(self.panel.selected_window.hwnd, 10)
         self.panel.capture_window(False); self.pump()

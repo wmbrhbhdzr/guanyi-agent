@@ -208,5 +208,33 @@
     "target": "Self",
     "unplayable": false,
     "source": "https://spire-codex.com/api/cards?lang=zhs#PYRE"
+  },
+  {
+    "id": "INFLAME",
+    "name": "燃烧",
+    "target": "Self",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#INFLAME"
+  },
+  {
+    "id": "STOMP",
+    "name": "踩踏",
+    "target": "AllEnemies",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#STOMP"
+  },
+  {
+    "id": "ULTIMATE_STRIKE",
+    "name": "究极打击",
+    "target": "AnyEnemy",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#ULTIMATE_STRIKE"
+  },
+  {
+    "id": "NEUTRALIZE",
+    "name": "中和",
+    "target": "AnyEnemy",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#NEUTRALIZE"
   }
 ]

@@ -35,6 +35,18 @@ def request_format(messages):
     user = next(msg for msg in reversed(messages) if msg["role"] == "user")
     content = json.loads(user["content"])
     payload = content["visual_observation"]
+    rules = content.get("public_target_rules", [])
+    slots = [r["card_index"] for r in rules if r["allowed_target_indices"]]
+    limits = content.get("tactics", {}).get("allowed_actions")
+    if limits:
+        schema["properties"]["action"]["enum"] = limits
+        for key in ("card_index", "target_index"):
+            schema["properties"][key] = {"type": "null"}
+    elif slots and len(slots) != len(rules):
+        schema["properties"]["card_index"] = {"enum": [*slots, None]}
+    refs = [item["id"] for item in content.get("knowledge", [])]
+    if refs:
+        schema["properties"]["citations"]["items"] = {"type": "string", "enum": refs}
     paths = []
 
     def collect(value, path):

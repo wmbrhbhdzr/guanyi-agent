@@ -235,7 +235,8 @@ def cmd_vision(args, service):
     """Pixel-only screenshot recognition; no game state, knowledge or run history."""
     from .app.vision_service import VisionService
     result = VisionService(out_dir=args.vision_dir).recognize(
-        args.image, timeout_s=args.timeout, save=not args.no_save, game=args.game, backend=args.backend)
+        args.image, timeout_s=args.timeout, save=not args.no_save, game=args.game, backend=args.backend,
+        local_review=args.local_review)
     _print(result)
     return 0 if result["ok"] else 2
 
@@ -253,7 +254,8 @@ def cmd_windows(args, service):
             _print({"ok": False, "error": {"code": "window_selection_required",
                     "message": "无法唯一确定游戏窗口，请先用windows --list查看，再用--hwnd指定"}})
             return 2
-        result = window_service.run_once(candidates[0], game=args.game, recognize=args.recognize, backend=args.backend)
+        result = window_service.run_once(candidates[0], game=args.game, recognize=args.recognize, backend=args.backend,
+                                         local_review=args.local_review)
         _print(result)
         return 0 if result["ok"] else 2
     except CaptureError as exc:
@@ -352,6 +354,7 @@ def build_parser():
     p.add_argument("--vision-dir", default="data/vision", help="截图与识别记录保存目录")
     p.add_argument("--no-save", action="store_true", help="仅输出结果，不在本地保存截图或记录")
     p.add_argument("--game", choices=["auto", "generic", "sts2"], default="auto", help="游戏适配，默认按图片可见标题选择")
+    p.add_argument("--local-review", choices=["guarded", "anchored"], help="本地 STS2：guarded 常规识图，anchored 精读血条与状态")
     p.set_defaults(func=cmd_vision)
     p.add_argument("--backend", choices=["local","cloud"], default="local", help="识图后端，默认本地 llama.cpp 视觉模型")
 
@@ -360,13 +363,17 @@ def build_parser():
     p.add_argument("--hwnd", type=lambda value: int(value, 0), help="选择窗口句柄，支持十进制和0x十六进制")
     p.add_argument("--recognize", action="store_true", help="采集后实际请求模型")
     p.add_argument("--game", choices=["auto", "generic", "sts2"], default="auto")
+    p.add_argument("--local-review", choices=["guarded", "anchored"], help="本地 STS2：guarded 常规识图，anchored 精读血条与状态")
     p.set_defaults(func=cmd_windows)
     p.add_argument("--backend", choices=["local","cloud"], default="local", help="窗口识图后端，默认本地")
     return parser
 
 
 def main(argv=None):
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if getattr(args, "local_review", None) and args.backend != "local":
+        parser.error("--local-review 仅可与 --backend local 同用")
     try:
         # Recognition is independent of run storage: do not even initialize it.
         if args.command in ("vision", "windows"):

@@ -4,7 +4,33 @@ import json
 import re
 from pathlib import Path
 
+from ..knowledge.sts2_cards import CARD_SECTION, card_rule, lookup
+from .sts2_damage import calculation, check_hit_reason, check_untargeted_reason, estimate_hit
+
 ROOT = Path(__file__).resolve().parents[2]
+STATUS_SECTION = "机制 · 关键词与状态"
+
+
+def _card_source_id(rule, sources):
+    """A power can have the very same Chinese title and upstream ID as a card."""
+    if not rule:
+        return None
+    titles = (rule["name"], f'【{rule["name"]}】{rule["id"]}')
+    return next((s["id"] for s in sources if s.get("section") == CARD_SECTION
+                 and s.get("title") in titles and s.get("text", "").strip()), None)
+
+
+def _cost_error(cost, energy):
+    """Both the candidate list and the final check use the reviewed cost, not the base cost."""
+    if type(energy) is not int or (type(cost) is int and cost > energy):
+        return "费用超过当前能量或能量未知"
+    if type(cost) is not int and cost != "X":
+        return "该牌当前费用未知"
+    return None
+
+
+def _source_name(source):
+    return source["title"].removeprefix("【").split("】", 1)[0]
 
 
 def parse_proposal(text):
@@ -72,7 +98,11 @@ class Sts2AnalysisAdapter:
         self.rules = {r["name"]:r for r in items}
 
     def rule_for(self, name):
-        return self.rules.get((name or "").rstrip("+＋"))
+        name = (name or "").rstrip("+＋")
+        if name in self.rules:
+            return self.rules[name]
+        card = lookup(name)
+        return card_rule(card) if card else None
 
     @staticmethod
     def requires_enemy_target(rule):
@@ -89,8 +119,8 @@ class Sts2AnalysisAdapter:
         return (card.get("playable") is False or (rule or {}).get("unplayable", False)
                 or "不能被打出" in card.get("keywords", []))
 
-    def context(self, payload):
-        """Public target rules indexed by hand slot, separate from observed pixel evidence."""
+    def context(self, payload, sources=None):
+        """Inspect target rules alone, or bind every playable slot to the supplied card text."""
         enemies = [i for i, enemy in enumerate(payload.get("enemies") or [])
                    if enemy.get("hp") is not None and enemy["hp"] > 0]
         result = []
@@ -99,12 +129,80 @@ class Sts2AnalysisAdapter:
             required = self.requires_enemy_target(rule)
             blocked = self.unplayable(card, rule)
             options = []
-            if not blocked and required is not None:
+            if not blocked and required is not None and not _cost_error(card.get("cost"), payload["player"].get("energy")):
                 options = enemies if required else [None]
-            result.append({**(rule or {}), "card_index": index, "name": card["name"],
-                           "unplayable": blocked, "requires_enemy_target": required,
-                           "allowed_target_indices": options})
+            entry = {**(rule or {}), "card_index": index, "name": card["name"],
+                     "unplayable": blocked, "requires_enemy_target": required,
+                     "allowed_target_indices": options}
+            if sources is not None:
+                entry.pop("source", None)  # Don't repeat an API URL for each copy in hand.
+                entry["card_source_id"] = _card_source_id(rule, sources)
+                if not entry["card_source_id"]:
+                    entry["allowed_target_indices"] = []
+            if required and sources and entry["allowed_target_indices"]:
+                for target in options:
+                    hit = estimate_hit(payload, index, target, rule, sources)
+                    if hit:
+                        entry.setdefault("single_hits", []).append({
+                            "target_index": target, "calculation": calculation(hit), "citations": hit["citations"]})
+            result.append(entry)
         return result
+
+    @staticmethod
+    def tactics(payload, sources, rules):
+        """Confirmed attack pressure and available block, not a damage forecast."""
+        enemies = payload["enemies"] or []
+        attacks = {}
+        incomplete = False
+        for i, enemy in enumerate(enemies):
+            if enemy.get("hp") == 0:
+                continue
+            intent = enemy.get("intent")
+            if not intent:
+                incomplete = True
+            elif re.search(r"(?:^|[+＋])\s*攻击", intent):
+                damage, hits = enemy.get("intent_damage"), enemy.get("intent_hits")
+                if type(damage) is int and type(hits) is int:
+                    attacks[i] = damage * hits
+                else:
+                    incomplete = True
+        player = payload["player"]
+        focus = {}
+        if not any(rule["allowed_target_indices"] for rule in rules):
+            # Missing rules or an unread cost are not proof that a turn is over.
+            energy = player.get("energy")
+            exhausted = (type(energy) is int and payload["hand"] is not None and all(
+                rule["unplayable"] or (type(card.get("cost")) is int and card["cost"] > energy)
+                for card, rule in zip(payload["hand"], rules)
+            ))
+            focus["allowed_actions"] = ["end_turn", "abstain"] if exhausted else ["abstain"]
+            focus["手牌限制"] = ("若结束回合，reason只写：当前没有能在现有能量内打出的手牌。不要添加后续效果。" if exhausted
+                                 else "没有依据充分的可选牌，仅暂缓建议，不能据此断定需要结束回合。")
+        if not attacks:
+            return {**focus, "当前意图": [e.get("intent") if e.get("hp") != 0 else None for e in enemies]}
+        total = sum(attacks.values())
+        focus.update({"已知攻击意图合计": total, "当前格挡": player.get("block")})
+        if len(enemies) > 1:
+            focus["按敌人索引的攻击小计"] = [attacks.get(i) for i in range(len(enemies))]
+        if incomplete:
+            focus["部分意图或攻击数字未知"] = True
+        if player.get("block") is None or player["block"] >= total:
+            return focus
+        texts = {s["id"]: s["text"] for s in sources if s.get("section") == CARD_SECTION}
+        options = []
+        for card, rule in zip(payload["hand"] or [], rules):
+            if (rule.get("target") != "Self" or rule["allowed_target_indices"] != [None]
+                    or type(card.get("cost")) is not int
+                    or type(card.get("upgraded")) is not bool
+                    or (not card["upgraded"] and card["name"].endswith(("+", "＋")))):
+                continue
+            ref = rule["card_source_id"]
+            field = "升级后" if card.get("upgraded") else "效果"
+            if re.search(rf"^- {field}：获得\d+点格挡", texts.get(ref, ""), re.M):
+                options.append({"card_index": rule["card_index"], "name": card["name"], "card_source_id": ref})
+        if options:
+            focus["可考虑的格挡牌"] = options
+        return focus
 
     def missing(self, payload):
         missing=[]
@@ -115,13 +213,10 @@ class Sts2AnalysisAdapter:
         if payload["enemies"] is None or not payload["enemies"]: missing.append("敌人区域未知或没有敌人")
         return missing
 
-    def check(self, proposal, payload, sources):
-        errors=[]; warnings=["仅检查索引、已知费用和基础目标规则，未模拟遗物、临时效果或战斗结果。"]
-        if any(c not in {s["id"] for s in sources} for c in proposal["citations"]): errors.append("引用了本次未提供的资料")
-        if any(not known_path(payload,p) for p in proposal["evidence"]): errors.append("依据字段不存在或仍为未知")
+    def _check_action(self, proposal, payload):
+        errors=[]; warnings=["基础检查仅涉及索引、已知费用和目标，不保证打法最优或实际战斗结果。"]
         if proposal["action"]=="abstain":
             if proposal["card_index"] is not None or proposal["target_index"] is not None: errors.append("暂不给建议时索引必须为空")
-        elif not proposal["evidence"]: errors.append("建议缺少可核对的观察依据")
         if proposal["action"]=="end_turn":
             if proposal["card_index"] is not None or proposal["target_index"] is not None: errors.append("结束回合不能指定卡牌或敌人")
             warnings.append("结束回合只是模型建议，程序没有证明手牌已无更好操作。")
@@ -132,11 +227,9 @@ class Sts2AnalysisAdapter:
                 card=hand[index]; rule=self.rule_for(card["name"])
                 if card["name"] is None: errors.append("该手牌名称未知")
                 if self.unplayable(card, rule): errors.append("该牌标记为不能被打出")
-                cost=card["cost"]; energy=payload["player"]["energy"]
-                if type(cost) is int:
-                    if type(energy) is not int or cost>energy: errors.append("费用超过当前能量或能量未知")
-                elif cost=="X": warnings.append("X费用按当前能量变化，效果需玩家核对。")
-                else: errors.append("该牌当前费用未知")
+                error = _cost_error(card["cost"], payload["player"]["energy"])
+                if error: errors.append(error)
+                elif card["cost"] == "X": warnings.append("X费用按当前能量变化，效果需玩家核对。")
                 requires_target = self.requires_enemy_target(rule)
                 if not rule: errors.append("当前资料未覆盖该牌的目标规则，暂不能通过检查")
                 elif requires_target is True:
@@ -149,7 +242,98 @@ class Sts2AnalysisAdapter:
         if any(card.get("upgraded") is None and card.get("playable") is not False and
                not (self.rule_for(card["name"]) or {}).get("unplayable", False) for card in payload["hand"] or []):
             warnings.append("有卡牌升级状态未知，不采用理由中的确定伤害、斩杀或剩余血量作为已验证结论。")
-        return {"ok": not errors, "errors": errors, "warnings": warnings, "scope": "basic_checks_only"}
+        return errors, warnings
+
+    def check(self, proposal, payload, sources, *, tactics=None):
+        action_errors, warnings = self._check_action(proposal, payload)
+        limits = (tactics or {}).get("allowed_actions")
+        if limits and proposal["action"] == "end_turn" and "end_turn" not in limits:
+            action_errors.append("手牌信息不足，不能据此建议结束回合")
+        reason_errors = []
+        if not set(proposal["citations"]).issubset(s["id"] for s in sources):
+            reason_errors.append("引用了本次未提供的资料")
+        if any(not known_path(payload, path) for path in proposal["evidence"]):
+            reason_errors.append("依据字段不存在或仍为未知")
+        if proposal["action"] != "abstain" and not proposal["evidence"]:
+            reason_errors.append("建议缺少可核对的观察依据")
+
+        hit = None
+        uncited = []
+        status = "not_applicable"
+        if not action_errors and proposal["action"] == "play_card":
+            index = proposal["card_index"]
+            rule = self.rule_for(payload["hand"][index]["name"])
+            ref = _card_source_id(rule, sources)
+            if proposal["target_index"] is not None:
+                hit = estimate_hit(payload, index, proposal["target_index"], rule, sources) if ref else None
+                reason_errors.extend(check_hit_reason(proposal, hit))
+                status = "conditional_estimate" if hit else "unavailable"
+                if not hit:
+                    warnings.append("当前牌或局面的单次伤害无法可靠估算，不据此判断斩杀。")
+            else:
+                reason_errors.extend(check_untargeted_reason(proposal))
+            # A calculated hit already checks the full list, including the card.
+            if not ref:
+                reason_errors.append("本次未检索到该手牌的效果资料")
+            elif not hit and ref not in proposal["citations"]:
+                reason_errors.append("未引用所选手牌的效果资料：" + ref)
+            # A name in prose isn't proof that the model used the effect. Flag
+            # it for review without silently appending citations to the answer.
+            for source in sources:
+                if source.get("section") != STATUS_SECTION or source["id"] in proposal["citations"]:
+                    continue
+                name = _source_name(source)
+                if name and name != rule["name"] and any(name in text for text in
+                        [proposal["reason"], *proposal["cautions"]]):
+                    uncited.append(source["id"])
+                    warnings.append(f"提到「{name}」但未引用对应状态资料 {source['id']}，请核对该效果。")
+        return {"ok": not action_errors and not reason_errors, "basic_ok": not action_errors,
+                "errors": action_errors + reason_errors, "warnings": warnings,
+                "scope": "basic_and_single_hit" if hit else "basic_checks_only",
+                "reason_check": {"status": "blocked" if reason_errors else status,
+                                 "errors": reason_errors, "estimate": hit, "uncited_statuses": uncited}}
+
+
+def tactical_summary(payload, tactics, sources, hit=None):
+    """Separate program notes from model evidence, citations and estimates."""
+    lines = []
+    if "已知攻击意图合计" in tactics:
+        block = tactics["当前格挡"]
+        partial = "，另有未知项" if tactics.get("部分意图或攻击数字未知") else ""
+        pressure = f"已知攻击意图合计 {tactics['已知攻击意图合计']}，当前格挡 {block if block is not None else '未知'}"
+        lines.append(f"{pressure}{partial}。意图不等于最终扣血。")
+        if hit and hit["hp_after"] > 0:
+            lines.append("按上述估算，目标仍有生命，不能据此排除本轮攻击。")
+    # Show matching trigger text verbatim, not a name-based interpretation of
+    # the counter. Only actual owners qualify, never cards still in hand.
+    statuses = {_source_name(s): s for s in sources if s.get("section") == STATUS_SECTION}
+    owners = [("玩家", payload["player"], "格挡")]
+    owners.extend((f"敌人{i}", e, "受到|被攻击|反击") for i, e in enumerate(payload["enemies"] or [], 1)
+                  if e.get("hp") != 0)
+    notes = {}
+    for label, owner, trigger in owners:
+        for status in owner.get("statuses") or []:
+            source = statuses.get(status.get("name"))
+            if not source:
+                continue
+            effect = next((line.removeprefix("- 效果：") for line in source["text"].splitlines()
+                           if line.startswith("- 效果：")), "")
+            if not re.search(trigger, effect):
+                continue
+            amount = status.get("amount")
+            value = f"，当前值 {amount}" if amount is not None else "，数值未知"
+            note = f"「{status['name']}」{value}（{source['id']}）：{effect}"
+            notes.setdefault(note, []).append(label)
+    lines.extend("、".join(labels) + note for note, labels in notes.items())
+    return "\n\n程序核对：\n" + "\n".join(lines) if lines else ""
+
+
+def hit_summary(check):
+    hit = check["reason_check"]["estimate"]
+    if not hit:
+        return ""
+    return ("\n\n程序估算（第%d张 → 敌人%d，假设无其他修正）：" % (hit["card_index"]+1, hit["target_index"]+1)
+            + calculation(hit) + " 依据：" + "、".join(hit["citations"]))
 
 
 def proposal_summary(proposal, payload):

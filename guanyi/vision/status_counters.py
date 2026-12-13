@@ -1,10 +1,13 @@
-"""Read only matched status counters, using native pixels from the same capture."""
+"""Read matched status counters and shield numbers, using native pixels from the same capture."""
 
 import base64
 import io
 import json
 import time
+from functools import lru_cache
 
+import cv2
+import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
 from ..agent.runtime import wait_call
@@ -21,12 +24,21 @@ def _targets(observation, gallery):
             entity = observation["player"] if owner == "player" else observation["enemies"][row["index"]]
             status = entity["statuses"][hit["slot"]]
             yield row, hit, status
+    if observation.get("scene") != "combat":
+        return
+    enemies = observation.get("enemies") or []
+    aligned = sum(r["owner"] == "enemy" for r in gallery["rows"]) == len(enemies)
+    for row in gallery["rows"]:
+        if not row.get("blue_rim") or (row["owner"] == "enemy" and not aligned):
+            continue
+        entity = observation["player"] if row["owner"] == "player" else enemies[row["index"]]
+        yield row, {"field": "block", "name": "格挡", "slot": None, "center": row["anchor"]}, entity
 
 
-def _panel(source, frame_size, targets):
+def _panel(source, frame_size, targets, icon_scale=1):
     sx = source.width / frame_size[0]
     sy = source.height / frame_size[1]
-    unit = frame_size[1] / HEIGHT
+    unit = frame_size[1] / HEIGHT / icon_scale
 
     def native_box(x, y, bounds):
         left, top, right, bottom = bounds
@@ -49,6 +61,13 @@ def _panel(source, frame_size, targets):
         bar = native_box(anchor_x, anchor_y, (-5, -12, right, 32))
         icon = native_box(x, y, (-12, -11, SLOT_PITCH-2, 15))
         digit = native_box(x, y, (2, 0, SLOT_PITCH-4, 15))
+        field = hit.get("field", "amount")
+        if field == "block":
+            # Blue shield obscures the cap. Its number is centred slightly
+            # outside the player's bar, slightly inside an enemy's bar.
+            dx = -4 if row["owner"] == "player" else 3
+            digit = icon = native_box(x, y, (dx-11, -10, dx+11, 10))
+            bar = native_box(anchor_x, anchor_y, (-17, -12, right, 32))
         top = 32 + index*106
         draw.text((5, top+28), key, fill="black", font_size=24)
         for box, area in ((bar,(35,top,348,top+100)), (icon,(355,top,493,top+100))):
@@ -60,12 +79,56 @@ def _panel(source, frame_size, targets):
         digit_draw.text((5,index*100+30), key, fill="black", font_size=24)
         regions[key] = {"owner":row["owner"], "owner_index":row["index"], "slot":hit["slot"],
                         "name":hit["name"], "bar_box":bar, "icon_box":icon, "counter_box":digit,
-                        "first_pass_amount":status["amount"]}
+                        "field":field, "first_pass_amount":status.get(field)}
     def png(image):
         buf = io.BytesIO()
         image.save(buf, format="PNG")
         return buf.getvalue()
     return png(panel), png(digits), regions
+
+
+def _glyph(mask):
+    x, y, w, h = cv2.boundingRect(mask)
+    return cv2.resize(mask[y:y+h, x:x+w].astype(np.float32), (8, 12), interpolation=cv2.INTER_AREA)
+
+
+@lru_cache(maxsize=1)
+def _digit_templates():
+    # Generic printed digits, not game assets or a table of expected status values.
+    templates = []
+    for font in (cv2.FONT_HERSHEY_SIMPLEX, cv2.FONT_HERSHEY_COMPLEX):
+        for digit in range(10):
+            mask = np.zeros((100, 100), dtype=np.uint8)
+            cv2.putText(mask, str(digit), (6, 76), font, 3, 1, 6)
+            templates.append(_glyph(mask))
+    return np.stack(templates).reshape(2, 10, 12, 8)
+
+
+def _confirms_digit(source, region):
+    """Only corroborate an existing single white digit. Never supply a new value."""
+    if region.get("field") == "block":
+        return False
+    amount = region["first_pass_amount"]
+    if type(amount) is not int or not 1 <= amount <= 9:
+        return False
+    rgb = np.asarray(source.crop(region["counter_box"]).convert("RGB"))
+    height, width = rgb.shape[:2]
+    if height < 24 or not 1.1 * height <= width <= 1.3 * height:
+        return False
+    light = rgb.min(axis=2)
+    if light.max() < 210:
+        return False
+    mask = (light >= 150).astype(np.uint8)
+    # A second component could be another digit, a minus sign or the next icon.
+    if cv2.connectedComponents(mask)[0] != 2:
+        return False
+    x, y, w, h = cv2.boundingRect(mask)
+    if not (0.14 <= w/width <= 0.25 and 0.36 <= h/height <= 0.5
+            and 0.33 <= (x+w/2)/width <= 0.49 and 0.39 <= (y+h/2)/height <= 0.58):
+        return False
+    errors = np.abs(_digit_templates() - _glyph(mask)).mean(axis=(2, 3)).min(axis=0)
+    best, second = np.argsort(errors)[:2]
+    return best == amount and errors[best] <= 0.25 and errors[second] - errors[best] >= 0.03
 
 
 def _read(client, pixels, regions, deadline, cancel):
@@ -94,36 +157,47 @@ def _unique(pairs):
     return result
 
 
-def read_status_counters(frame, observation, gallery, client, deadline, cancel, folder=None):
+def read_status_counters(frame, observation, gallery, client, deadline, cancel, folder=None, *, verify_digits=False):
     targets = list(_targets(observation, gallery))
-    report = {"source_sha256":frame.source_sha256, "batches":[], "read":0, "total":len(targets)}
+    report = {"source_sha256":frame.source_sha256, "batches":[], "read":0, "total":len(targets),
+              "pixel_checks":[], "pixel_verified":0}
     if not targets:
         return report
     background = frame.native_image()
     report["oriented_source_size"] = list(background.size)
-    for start in range(0, len(targets), 8):
-        batch = targets[start:start+8]
+    batch_size = 12 if gallery.get("method") == "sts2-power-template-v3" else 8
+    for start in range(0, len(targets), batch_size):
+        batch = targets[start:start+batch_size]
         if (cancel is not None and cancel.is_set()) or deadline <= time.monotonic():
             report["batches"].append({"error":"cancelled" if cancel is not None and cancel.is_set() else "timeout",
                                       "remaining":len(targets)-start})
-            for _, _, status in targets[start:]:
-                status["amount"] = None
+            for _, hit, status in targets[start:]:
+                status[hit.get("field", "amount")] = None
             break
-        context, pixels, regions = _panel(background, frame.size, batch)
+        context, pixels, regions = _panel(background, frame.size, batch, gallery.get("icon_scale", 1))
         record = {"regions":regions}
-        report["batches"].append(record)
         if folder is not None:
-            path = folder/f"status-counters-{start//8+1}.png"
+            path = folder/f"status-counters-{start//batch_size+1}.png"
             try:
                 path.write_bytes(context)
                 record["image_path"] = str(path)
-                digit_path = path.with_name(f"counter-digits-{start//8+1}.png")
+                digit_path = path.with_name(f"counter-digits-{start//batch_size+1}.png")
                 digit_path.write_bytes(pixels)
                 record["ocr_image_path"] = str(digit_path)
             except OSError:
                 record["storage_warning"] = "局部图保存失败"
-        for _, _, status in batch:
-            status["amount"] = None
+        # Keep the original row labels and context intact if even one item needs the model.
+        if (verify_digits and all(_confirms_digit(background, r) for r in regions.values())
+                and (cancel is None or not cancel.is_set()) and time.monotonic() < deadline):
+            for region in regions.values():
+                region["amount"] = region["first_pass_amount"]
+            report["pixel_checks"].append(record)
+            report["pixel_verified"] += len(batch)
+            report["read"] += len(batch)
+            continue
+        report["batches"].append(record)
+        for _, hit, status in batch:
+            status[hit.get("field", "amount")] = None
         if cancel is not None and cancel.is_set():
             record["error"] = "cancelled"
             continue
@@ -150,7 +224,11 @@ def read_status_counters(frame, observation, gallery, client, deadline, cancel, 
             record["error"] = "cancelled"
             continue
         for key, (_, _, status) in zip(regions, batch):
-            status["amount"] = result[key]
-            regions[key]["amount"] = result[key]
-            report["read"] += int(result[key] is not None)
+            field = regions[key]["field"]
+            value = result[key]
+            if field == "block" and value is not None and value <= 0:
+                value = None  # a detected shield contradicts a non-positive value
+            status[field] = value
+            regions[key]["amount"] = value
+            report["read"] += int(value is not None)
     return report

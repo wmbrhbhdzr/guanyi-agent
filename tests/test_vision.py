@@ -62,6 +62,8 @@ class VisionTests(unittest.TestCase):
             record = self.service.recognize(self.image, game="auto", save=False, backend="local")
         self.assertTrue(record["ok"], record["error"])
         self.assertEqual((record["backend"], record["request_settings"]["model"]), ("local", LOCAL_MODEL))
+        self.assertEqual(record["prompt_version"], "local-vl-v12")
+        self.assertEqual(record["request_settings"]["local_review"], "guarded")
         self.assertEqual(self.client.messages, [])
         requests = [call.args[0] for call in chat.call_args_list]
         for request in requests:
@@ -71,6 +73,28 @@ class VisionTests(unittest.TestCase):
         self.assertEqual(record["reference_layout"], "local_power_templates")
         self.assertGreaterEqual(record["icon_gallery"]["gallery_size"], 11)
         self.assertEqual(record["icon_gallery"]["rows"], [])
+
+    def test_local_review_switch_preserves_initial_request_and_separates_backends(self):
+        local = FakeClient()
+        service = VisionService(client=self.client, local_client=local)
+        opts = dict(game="sts2", backend="local", save=False)
+        guarded = service.recognize(self.image, **opts)
+        adaptive = service.recognize(self.image, local_review="adaptive", **opts)
+        full = service.recognize(self.image, local_review="full", **opts)
+        self.assertTrue(guarded["ok"] and adaptive["ok"] and full["ok"])
+        self.assertEqual(guarded["prompt_version"], "local-vl-v12")
+        self.assertEqual((adaptive["prompt_version"], full["prompt_version"]), ("local-vl-v11", "local-vl-v10"))
+        self.assertEqual(full["request_settings"]["local_review"], "full")
+        self.assertEqual(local.messages, [local.messages[0]] * 3)
+        self.assertEqual(guarded["usage"], adaptive["usage"])
+        self.assertEqual(adaptive["usage"], full["usage"])
+        with self.assertRaises(ValueError):
+            service.recognize(self.image, local_review="off", **opts)
+        with self.assertRaises(ValueError):
+            service.recognize(self.image, local_review="adaptive", backend="cloud", save=False)
+        with self.assertRaises(ValueError):
+            service.recognize(self.image, local_review="guarded", backend="cloud", save=False)
+        self.assertEqual(self.client.messages, [])
 
     def test_local_vision_failure_never_falls_back_to_cloud(self):
         self.service.local_client = FakeClient(LlmResult(ok=False, error={"code":"network_error"}))
@@ -305,8 +329,8 @@ class VisionTests(unittest.TestCase):
         self.assertIn("推理2500", result["error"]["message"])
         self.assertNotIn("密钥", result["error"]["message"])
 
-    def test_26_sts2_references_are_images_without_state(self):
-        result = self.service.recognize(self.image, game="sts2", save=False)
+    def test_26_sts2_static_baseline_references_are_images_without_state(self):
+        result = self.service.recognize(self.image, game="sts2", save=False, cloud_gallery=False)
         self.assertTrue(result["ok"])
         content = self.client.messages[0][1]["content"]
         self.assertEqual(sum(c["type"] == "image_url" for c in content), 16)
@@ -372,9 +396,41 @@ class VisionTests(unittest.TestCase):
             self.assertTrue(result["error"]["action"])
             self.assertNotIn("sk-private", json.dumps(result))
 
+    def test_cloud_socket_permission_denial_stops_without_retry(self):
+        from urllib.error import URLError
+        from guanyi.ai.llm_client import LlmClient
+
+        blocked = PermissionError("sensitive detail")
+        blocked.winerror = 10013
+        client = LlmClient(api_key="test", retries=2)
+        self.service.client = client
+        with patch.object(client, "_post", side_effect=URLError(blocked)) as post:
+            record = self.service.recognize(self.image, save=False)
+        post.assert_called_once()
+        self.assertEqual(record["attempts"], 1)
+        self.assertEqual(record["error"]["code"], "network_error")
+        self.assertEqual(record["error"]["details"]["winerror"], 10013)
+        self.assertIn("出站权限", record["error"]["action"])
+        self.assertNotIn("sensitive detail", json.dumps(record))
+
+    def test_cloud_transient_network_failure_still_retries(self):
+        from urllib.error import URLError
+        from guanyi.ai.llm_client import LlmClient
+
+        client = LlmClient(api_key="test", retries=2)
+        response = {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}
+        with (
+            patch.object(client, "_post", side_effect=[URLError(ConnectionResetError()), (response, 1)]),
+            patch("guanyi.ai.llm_client.time.sleep") as sleep,
+        ):
+            result = client.chat([])
+        self.assertTrue(result.ok)
+        self.assertEqual(result.attempts, 2)
+        sleep.assert_called_once_with(1.5)
+
     def test_31_missing_reference_diagnosed_before_model_call(self):
         with patch("guanyi.app.vision_service.load_references", side_effect=OSError("missing")):
-            result = self.service.recognize(self.image, game="sts2", save=False)
+            result = self.service.recognize(self.image, game="sts2", save=False, cloud_gallery=False)
         self.assertEqual(result["error"]["code"], "reference_error")
         self.assertEqual(self.client.messages, [])
 
@@ -431,6 +487,12 @@ class VisionTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(result["game_profile"], "sts2")
         self.assertEqual(result["cost"]["cost_total_yuan"], .003)
+        self.assertEqual(result["prompt_version"], "vision-v7-gallery")
+        self.assertEqual(result["request_settings"]["same_frame_crops"], ["status"])
+        self.assertEqual(result["attached_crops"], [])  # No matched icons on this solid frame.
+        self.assertEqual(result["references"], [])
+        self.assertEqual(len(client.messages), 2)  # title, then one extraction
+        self.assertEqual(sum(p["type"] == "image_url" for p in client.messages[1][1]["content"]), 1)
         self.assertFalse(result["observation"]["hand"][0]["playable"])
         self.assertNotIn(self.image.name, json.dumps(client.messages[0]))
 

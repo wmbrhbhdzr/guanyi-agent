@@ -30,7 +30,10 @@ from datetime import datetime
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 API = "https://spire-codex.com/api"
-PINNED_REVISION = "198a4ea1446c6e4e62a39aba46baa9a8c8776519"
+if __name__ == "__main__":
+    sys.path.insert(0, ROOT)
+from guanyi.knowledge.sts2_cards import (CARD_FILE, CARD_SECTION, REVISION as PINNED_REVISION,
+                                        card_block, clean_text, verified_cards)
 LANG = "zhs"
 UA = {"User-Agent": "GuanYi-coursework/0.1 (educational project; contact: repository owner)",
       "Accept": "application/json"}
@@ -38,11 +41,13 @@ UA = {"User-Agent": "GuanYi-coursework/0.1 (educational project; contact: reposi
 RAW_DIR = os.path.join(ROOT, "data", "knowledge_raw")
 KB_DIR = os.path.join(ROOT, "knowledge")
 
-EXTRA_CARDS = ["UPPERCUT", "IMPERVIOUS", "DEMON_FORM", "JUGGERNAUT", "FLAME_BARRIER", "PYRE"]
+EXTRA_CARDS = ["UPPERCUT", "IMPERVIOUS", "DEMON_FORM", "JUGGERNAUT", "FLAME_BARRIER", "PYRE",
+               "INFLAME", "CLUMSY", "BLOODLETTING", "STOMP", "ULTIMATE_STRIKE", "NEUTRALIZE"]
 KEYWORDS_KEEP = None
 POWERS_KEEP = ["VULNERABLE", "WEAK", "STRENGTH", "DEXTERITY", "FRAIL", "THORNS",
-               "DEMON_FORM", "JUGGERNAUT", "PYRE", "REGEN", "BLOCK_NEXT_TURN",
-               "FLAME_BARRIER", "ESCAPE_ARTIST"]
+               "DEMON_FORM", "JUGGERNAUT", "REGEN", "BLOCK_NEXT_TURN", "FLAME_BARRIER", "PYRE",
+               "ESCAPE_ARTIST", "HARD_TO_KILL", "SWIPE", "FLUTTER", "IMBALANCED", "PLATING",
+               "SLUMBER", "ARTIFACT", "AGGRESSION", "MAYHEM", "MINION", "SETUP_STRIKE"]
 RELICS_KEEP = ["BURNING_BLOOD", "RED_SKULL", "PAPER_PHROG", "SELF_FORMING_CLAY", "BAG_OF_MARBLES"]
 
 ACT_CN = {
@@ -104,18 +109,6 @@ REPEAT_CN = {
     "UseOnlyOnce": "整场限1次",
     "CanRepeatXTimes": "限制连续次数",
 }
-
-
-def clean_text(text, amount=None):
-    """清理接口文本里的富文本标记与占位符。"""
-    t = str(text or "")
-    t = re.sub(r"\[energy:(\d+)\]", r"\1 点能量", t)
-    rep = str(amount) if amount is not None else "若干"
-    t = re.sub(r"\[(?:Amount|Repeat|Damage|Block|Heal|Cards)\]", rep, t)
-    t = re.sub(r"\[/?[a-zA-Z]+\]", "", t)
-    t = re.sub(r"(?i)this creature", "该生物", t)
-    t = re.sub(r"\n+", " ", t)
-    return re.sub(r"\s{2,}", " ", t).strip()
 
 
 def norm_id(value):
@@ -359,47 +352,33 @@ def format_attack_pattern(mon, monster_map=None):
     return prefix + "；".join(parts)
 
 
-def card_block(card):
-    target_cn = {"AnyEnemy": "单体敌人", "AllEnemies": "所有敌人", "Self": "自己",
-                 "Ally": "队友", "None": "—", "RandomEnemy": "随机敌人"}
-    lines = ["## 【%s】%s" % (card.get("name", "?"), card.get("id", "")), ""]
-    cost = "X" if card.get("is_x_cost") else card.get("cost")
-    tags = [
-        "费用 %s" % (cost if cost is not None else "—"),
-        "类型 %s" % (card.get("type") or "—"),
-        "稀有度 %s" % (card.get("rarity") or "—"),
-        "目标 %s" % target_cn.get(str(card.get("target")), card.get("target") or "—"),
-    ]
-    lines.append("- 基本：%s" % "　".join(tags))
-    lines.append("- 效果：%s" % clean_text(card.get("description")))
-    nums = []
-    for key, label in (("damage", "伤害"), ("block", "格挡"), ("hit_count", "段数"),
-                       ("cards_draw", "抽牌"), ("energy_gain", "获得能量"), ("hp_loss", "失去生命"),
-                       ("star_cost", "星费")):
-        if card.get(key):
-            nums.append("%s %s" % (label, card[key]))
-    if nums:
-        lines.append("- 数值：%s" % "，".join(nums))
-    if card.get("powers_applied"):
-        lines.append("- 施加：%s" % "、".join(
-            "%s %s 层" % (p.get("power"), p.get("amount")) for p in card["powers_applied"]))
-    if card.get("keywords"):
-        lines.append("- 关键词：%s" % "、".join(card["keywords"]))
-    if card.get("upgrade_description"):
-        lines.append("- 升级后：%s" % clean_text(card["upgrade_description"]))
-    elif card.get("upgrade"):
-        lines.append("- 升级：%s" % json.dumps(card["upgrade"], ensure_ascii=False))
-    lines.append("- 来源：spire-codex `/api/cards?lang=%s`（id=%s，版权 Mega Crit Games）"
-                 % (LANG, card.get("id")))
-    lines.append("")
-    return "\n".join(lines)
-
-
 def power_block(power):
+    # Never turn example values or [Amount] placeholders into live counters.
+    text = power.get("description") or ""
+    if power.get("stack_type") == "Counter":
+        # Rendered point gains / damage can contain example amounts. Leave
+        # percentages, durations and fixed per-turn decrements untouched.
+        text = re.sub(r"(获得|造成)\[blue\]\d+\[/blue\]点", r"\1相应", text)
+        if "{Amount:energyIcons()}" in (power.get("description_raw") or ""):
+            text = re.sub(r"\[energy:\d+\]", "相应能量", text)
+    effect = clean_text(text)
+    if power.get("id") == "ESCAPE_ARTIST":
+        effect = "试图在当前计数所示的回合后逃离战斗。"
+    elif power.get("id") == "HARD_TO_KILL":
+        effect = "单次伤害和生命减少均不超过该目标当前的上限。上限取已确认的状态数值，不是固定减伤。"
+    elif power.get("id") == "FLUTTER":
+        effect = "受到的攻击牌伤害减少50%。造成足够次数的攻击伤害可使其击晕，所需次数以当前确认的计数为准。"
+    elif power.get("id") == "SWIPE":
+        effect += "该图标不表示被偷的张数或牌名。"
+    name, rule_id = power.get("name", "?"), power.get("id", "")
+    if name == "Temporary Strength":
+        # Several sources share this effect; a translated label does not identify the card.
+        name, rule_id = "临时力量", "TEMPORARY_STRENGTH"
+        effect = "本回合临时获得力量。与力量同时显示时，不要将两个图标的数值直接相加。"
     return "\n".join([
-        "## 【%s】%s" % (power.get("name", "?"), power.get("id", "")),
+        "## 【%s】%s" % (name, rule_id),
         "",
-        "- 效果：%s" % clean_text(power.get("description")),
+        "- 效果：%s" % effect,
         "- 来源：spire-codex `/api/powers?lang=%s`（id=%s）" % (LANG, power.get("id")),
         "",
     ])
@@ -549,7 +528,27 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--offline", action="store_true", help="直接读取 data/knowledge_raw/*.json，不联网请求")
     parser.add_argument("--enemies-only", action="store_true", help="仅重生成 knowledge/敌人.md，保留其余知识文件")
+    parser.add_argument("--card-cache", nargs="?", const="", metavar="FILE",
+                        help="只安装固定版全牌库本机缓存；可传入已下载的 cards.json")
     args = parser.parse_args()
+    if args.card_cache is not None:
+        if args.card_cache:
+            with open(args.card_cache, "rb") as fp:
+                raw = fp.read()
+        else:
+            if args.offline:
+                parser.error("--offline 时请给 --card-cache 提供本地文件")
+            url = f"https://raw.githubusercontent.com/ptrlrd/spire-codex/{PINNED_REVISION}/data/zhs/cards.json"
+            with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=60) as resp:
+                raw = resp.read()
+        try:
+            cards = verified_cards(raw)
+        except ValueError as exc:
+            parser.error(str(exc))
+        CARD_FILE.parent.mkdir(parents=True, exist_ok=True)
+        CARD_FILE.write_bytes(raw)
+        print(f"已校验并安装 {len(cards)} 个卡牌条目：{CARD_FILE}")
+        return 0
 
     stamp = datetime.now().astimezone().isoformat(timespec="seconds")
     header = ("<!-- 由 scripts/build_kb.py 生成，更新时间 %s -->\n"
@@ -565,7 +564,8 @@ def main():
 
     print("加载 spire-codex（《杀戮尖塔 2》社区数据接口）")
     characters = fetch("/characters?lang=%s" % LANG, offline=args.offline)
-    cards = fetch("/cards?lang=%s" % LANG, offline=args.offline)
+    cards = (verified_cards(CARD_FILE.read_bytes()) if CARD_FILE.exists()
+             else fetch("/cards?lang=%s" % LANG, offline=args.offline))
     keywords = fetch("/keywords?lang=%s" % LANG, offline=args.offline)
     powers = fetch("/powers?lang=%s" % LANG, offline=args.offline)
     monsters = fetch("/monsters?lang=%s" % LANG, offline=args.offline)
@@ -579,8 +579,9 @@ def main():
     cbi, pbi, rbi = by_id(cards), by_id(powers), by_id(relics)
     starting = [norm_id(x) for x in (ironclad.get("starting_deck") or [])]
 
-    ironclad_cards = [c for c in cards if str(c.get("color", "")).lower() == "ironclad"]
-    auto_ids = [c["id"] for c in ironclad_cards if c.get("rarity_key") == "Common"]
+    # Published descriptions and target rules must stay in sync across balance patches.
+    with open(os.path.join(KB_DIR, "visual", "sts2", "action_rules.json"), encoding="utf-8") as fp:
+        auto_ids = [r["id"] for r in json.load(fp)]
     picked_ids, seen = [], set()
     for cid in list(dict.fromkeys(starting + [norm_id(x) for x in auto_ids + EXTRA_CARDS])):
         if cid in cbi and cid not in seen:
@@ -590,8 +591,8 @@ def main():
 
     os.makedirs(KB_DIR, exist_ok=True)
     with open(os.path.join(KB_DIR, "铁甲战士-卡牌.md"), "w", encoding="utf-8") as fp:
-        fp.write(header + "# 铁甲战士 · 卡牌\n\n"
-                 "> 覆盖范围：起始卡组 + 常见牌，共 %d 张。每张牌一个片段。\n\n" % len(picked_cards))
+        fp.write(header + f"# {CARD_SECTION}\n\n"
+                 "> 随库条目覆盖多种牌库，共 %d 张。静态费用不覆盖当前手牌费用。\n\n" % len(picked_cards))
         fp.write("\n".join(card_block(c) for c in picked_cards))
 
     kw_sel = keywords if KEYWORDS_KEEP is None else [
@@ -601,7 +602,7 @@ def main():
         fp.write(header + "# 机制 · 关键词与状态\n\n"
                  "> 技能关键词 %d 条 + 增益/减益 %d 条。解释“为什么这样打更好”时引用这里。\n\n"
                  % (len(kw_sel), len(pw_sel)))
-        fp.write("\n".join(keyword_block(k) for k in kw_sel))
+        fp.write("\n".join(keyword_block(k) for k in kw_sel) + "\n")
         fp.write("\n".join(power_block(p) for p in pw_sel))
 
     mon_sel = write_enemies_md(monsters, powers, header)

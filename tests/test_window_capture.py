@@ -63,6 +63,39 @@ class WindowCaptureTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(self.vision.calls[0][1], "sts2")
 
+    def test_anchored_window_and_import_use_the_same_local_preset(self):
+        from guanyi.app.vision_service import VisionService
+        from test_vision import FakeClient
+        local, cloud = FakeClient(), FakeClient()
+        service = VisionService(client=cloud, local_client=local, out_dir=self.root / "vision")
+        windows = WindowVisionService(service, self.backend, self.root)
+        opts = dict(backend="local", local_review="anchored")
+        captured = windows.run_once(self.backend.window, game="auto", **opts)
+        imported = service.recognize(captured["capture_path"], game="sts2", save=False, **opts)
+        for result in (captured, imported):
+            self.assertTrue(result["ok"], result["error"])
+            self.assertEqual(result["prompt_version"], "local-vl-v13")
+            self.assertEqual(result["request_settings"]["local_review"], "anchored")
+        self.assertEqual(local.messages[0], local.messages[1])
+        self.assertEqual(cloud.messages, [])
+
+    def test_cloud_window_and_import_use_the_same_sts2_preset(self):
+        from guanyi.app.vision_service import VisionService
+        from test_vision import FakeClient
+
+        client = FakeClient()
+        vision = VisionService(client=client, out_dir=self.root / "vision")
+        windows = WindowVisionService(vision, self.backend, self.root)
+        captured = windows.run_once(self.backend.window, game="auto", backend="cloud")
+        imported = vision.recognize(captured["capture_path"], game="sts2", backend="cloud", save=False)
+        for result in (captured, imported):
+            self.assertTrue(result["ok"], result["error"])
+            self.assertEqual(result["prompt_version"], "vision-v7-gallery")
+            self.assertEqual(result["request_settings"]["same_frame_crops"], ["status"])
+            self.assertEqual(result["references"], [])
+        self.assertEqual(len(client.messages), 2)
+        self.assertEqual(client.messages[0], client.messages[1])
+
     def test_04_manual_generic_is_respected(self):
         self.service.run_once(self.backend.window, game="generic")
         self.assertEqual(self.vision.calls[0][1], "generic")

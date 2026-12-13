@@ -8,6 +8,10 @@ RETRIES = 2
 MAX_EDGE = 1920
 THINKING = {"type": "disabled"}
 TITLE_MAX_TOKENS = 256
+# STS2 cloud uses local identity matches plus a same-frame strip only when statuses match.
+STS2_CLOUD_CROPS = frozenset({"status"})
+# Guard conflicting escapes and repeated hand slots; adaptive/full replay v11/v10.
+STS2_LOCAL_REVIEW = "guarded"
 
 BASELINE = {"version": "baseline-v1-reconstructed", "model": MODEL,
             "temperature": 0, "max_tokens": 2500, "thinking": None,

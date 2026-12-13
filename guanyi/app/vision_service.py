@@ -18,9 +18,17 @@ from ..vision.sts2_icons import match_status_icons, apply_icon_matches, icon_hin
 from ..vision.sts2_monsters import match_monsters, apply_monster_names, monster_hint, intent_detail, read_enemy_intents
 from ..vision.status_counters import read_status_counters
 from ..vision.card_upgrades import verify_card_upgrades
+from ..vision.hand_slots import verify_hand_slots
 from ..vision.diagnostics import model_error
 from ..vision.game_detection import detect_game
 from ..vision import config
+
+
+def _add_review_usage(record, review):
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        extra = (review.get("usage") or {}).get(key)
+        if type(extra) is int:
+            record["usage"][key] = record["usage"].get(key, 0) + extra
 
 
 class VisionService:
@@ -34,13 +42,32 @@ class VisionService:
     prepare_image = staticmethod(prepare_image)
 
     def recognize(self, image_path, timeout_s=config.TIMEOUT_S, save=True, game="generic", cancel=None, backend="cloud",
-                  *, cloud_gallery=False, cloud_crops=()):
+                  *, cloud_gallery=None, cloud_crops=(), local_review=None):
+        """Use the STS2 cloud preset unless an experiment explicitly selects a gallery mode.
+
+        False replays the static references; True uses exactly the specified crops.
+        Local STS2: 'full' always rereads located counters and intents; 'adaptive'
+        allows same-frame pixel checks to corroborate clear first-pass values;
+        'guarded' also checks contradictory escape and hand slot readings;
+        'anchored' additionally locates shielded and compact combat rows.
+        """
         if backend not in ("local", "cloud"):
             raise ValueError("请选择本地或云端识图")
         crops = frozenset(cloud_crops)
         if crops - {"hand", "intent", "status"} or (crops and not cloud_gallery):
             raise ValueError("云端局部图需要启用图库，并选择 hand、intent 或 status")
         local = backend == "local"
+        if local_review is None:
+            local_review = config.STS2_LOCAL_REVIEW
+        elif not local or local_review not in ("full", "adaptive", "guarded", "anchored"):
+            raise ValueError("本地识图复核模式须为 full、adaptive、guarded 或 anchored，不能用于云端")
+        anchored = local_review == "anchored"
+        guarded = anchored or local_review == "guarded"
+        adaptive = guarded or local_review == "adaptive"
+        if cloud_gallery is None and not local and game in ("sts2", "auto"):
+            # Keep native pixels before title detection. Only a resolved STS2 frame uses them.
+            cloud_gallery = True
+            crops = config.STS2_CLOUD_CROPS
         client = self.local_client if backend == "local" else self.client
         started = time.monotonic()
         record = {"ok": False, "status": "failed", "observation": None, "summary": "",
@@ -123,7 +150,7 @@ class VisionService:
             if cancel is not None and cancel.is_set():return finish()
             use_gallery = game == "sts2" and (local or cloud_gallery)
             references = [] if local or use_gallery else load_references(game)
-            gallery = match_status_icons(frame) if use_gallery else None
+            gallery = match_status_icons(frame, anchored=anchored) if use_gallery else None
             monsters = match_monsters(frame, gallery) if gallery is not None else None
         except (OSError, ValueError, ImageInputError) as exc:
             record["error"] = {"code": "reference_error", "message": "本地敌人参考图无法读取，尚未请求模型。",
@@ -131,9 +158,25 @@ class VisionService:
             return finish()
         try:
             record["references"] = [{k: v for k, v in entry.items() if k != "frame"} for entry in references]
+            include_hand = use_gallery and (local or "hand" in crops)
             messages = build_messages(frame, game=game, references=references, local=local,
-                                      include_hand_crop=local or (use_gallery and "hand" in crops))
+                                      include_hand_crop=include_hand)
+            if use_gallery:
+                # Unlike the requested set, this lists only crops in the first model call.
+                record["attached_crops"] = ["hand"] if include_hand else []
+                if local:
+                    record["request_settings"]["local_review"] = local_review
+                    if anchored:
+                        record["prompt_version"] = "local-vl-v13"
+                    elif adaptive:
+                        record["prompt_version"] = "local-vl-v12" if guarded else "local-vl-v11"
             options = {"response_format": observation_response_format()} if local else {}
+            if local and anchored and monsters and monsters["rows"] and all(
+                    row["candidate"] for row in monsters["rows"]):
+                # Single-line JSON saves decoding work, but may stop after one enemy
+                # if the list of visual identities has gaps. Keep the original grammar then.
+                options["response_format"]["json_schema"]["name"] = "compact_observation"
+                record["request_settings"]["compact_observation"] = True
             if use_gallery and not local:
                 record["request_settings"]["same_frame_crops"] = sorted(crops)
                 record["prompt_version"] = PROMPT_VERSION + "-gallery"
@@ -145,13 +188,19 @@ class VisionService:
                     if hint:
                         messages[1]["content"].append({"type":"text","text":hint})
                     if local or "intent" in crops:
-                        messages[1]["content"].extend(intent_detail(frame, monsters))
+                        detail = intent_detail(frame, monsters)
+                        if detail:
+                            messages[1]["content"].extend(detail)
+                            record["attached_crops"].append("intent")
                 if gallery is not None:
                     record["icon_gallery"] = gallery
                     hint = icon_hint(gallery)
+                    if local or "status" in crops:
+                        detail = status_detail(frame, gallery)
+                        if detail:
+                            messages[1]["content"].extend(detail)
+                            record["attached_crops"].append("status")
                     if hint:
-                        if local or "status" in crops:
-                            messages[1]["content"].extend(status_detail(frame, gallery))
                         messages[1]["content"].append({"type":"text","text":hint})
             if cancel is not None and cancel.is_set():return finish()
             llm = wait_call(lambda: client.chat(messages, temperature=config.TEMPERATURE,
@@ -192,22 +241,22 @@ class VisionService:
             return finish()
         try:
             annotate_tooltip_sources(observation)
+            review_combat = local and game == "sts2" and observation["scene"] == "combat"
+            if review_combat:
+                record["first_pass_usage"] = dict(record["usage"] or {})
+                record["usage"] = dict(record["first_pass_usage"])
             if gallery is not None:
                 apply_icon_matches(observation, gallery)
-                if local and observation["scene"] == "combat":
-                    counters = read_status_counters(frame, observation, gallery, client, deadline, cancel, folder)
+                if review_combat:
+                    counters = read_status_counters(frame, observation, gallery, client, deadline, cancel, folder,
+                                                    verify_digits=adaptive)
                     record["counter_pass"] = counters
                     if cancel is not None and cancel.is_set():
                         return finish()
-                    record["first_pass_usage"] = dict(record["usage"] or {})
-                    record["usage"] = dict(record["first_pass_usage"])
                     for batch in counters["batches"]:
-                        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-                            extra = (batch.get("usage") or {}).get(key)
-                            if type(extra) is int:
-                                record["usage"][key] = record["usage"].get(key, 0) + extra
+                        _add_review_usage(record, batch)
             record["normalizations"] = apply_rules(observation, game, check_enemy_names=gallery is not None)
-            if local and game == "sts2" and observation["scene"] == "combat":
+            if review_combat:
                 upgrade_pass, upgrade_changes = verify_card_upgrades(
                     frame, observation, client, deadline, cancel, folder
                 )
@@ -215,30 +264,31 @@ class VisionService:
                     record["upgrade_pass"] = upgrade_pass
                     if cancel is not None and cancel.is_set():
                         return finish()
-                    if "first_pass_usage" not in record:
-                        record["first_pass_usage"] = dict(record["usage"] or {})
-                        record["usage"] = dict(record["first_pass_usage"])
-                    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-                        extra = (upgrade_pass.get("usage") or {}).get(key)
-                        if type(extra) is int:
-                            record["usage"][key] = record["usage"].get(key, 0) + extra
+                    _add_review_usage(record, upgrade_pass)
                     record["normalizations"].extend(upgrade_changes)
             if monsters is not None:
                 apply_monster_names(observation, monsters)
-                if local and game == "sts2" and observation["scene"] == "combat":
-                    intents = read_enemy_intents(frame, observation, monsters, client, deadline, cancel, folder)
+                if review_combat:
+                    intents = read_enemy_intents(frame, observation, monsters, client, deadline, cancel, folder,
+                                                 verify_icon=adaptive, check_escape=guarded)
                     if intents["checked"]:
                         record["intent_pass"] = intents
                         if cancel is not None and cancel.is_set():
                             return finish()
-                        if "first_pass_usage" not in record:
-                            record["first_pass_usage"] = dict(record["usage"] or {})
-                            record["usage"] = dict(record["first_pass_usage"])
-                        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-                            extra = (intents.get("usage") or {}).get(key)
-                            if type(extra) is int:
-                                record["usage"][key] = record["usage"].get(key, 0) + extra
+                        _add_review_usage(record, intents)
                     record["normalizations"].extend(apply_intent_tooltips(observation))
+            if review_combat and guarded:
+                slots = verify_hand_slots(frame, observation["hand"], client, deadline, cancel, folder)
+                if slots:
+                    record["hand_pass"] = slots
+                    _add_review_usage(record, slots)
+                    if cancel is not None and cancel.is_set():
+                        return finish()
+                    if "inserted_index" in slots:
+                        record["normalizations"].append({
+                            "field": f"hand[{slots['inserted_index']}]", "previous": None,
+                            "reason": "同帧分槽复读确认相邻同名手牌漏读一张",
+                        })
         except (OSError, ValueError, KeyError):
             record["error"] = {"code": "reference_error", "message": "本地卡牌规则资料无法读取，本次未采用识别结果。",
                                "action": "检查knowledge/visual/sts2/card_rules.json，或切换通用识别。"}
@@ -258,12 +308,22 @@ class VisionService:
             record["summary"] += f"\n\n本地状态图库：{gallery['gallery_size']}种，已按当前画面匹配并采用{count}处图标名称。数值请对照图标旁文字核对。"
             counters = record.get("counter_pass")
             if counters and counters["total"]:
-                record["summary"] += f"\n原图二次读数：{counters['read']}/{counters['total']} 个状态数值已读出。"
+                record["summary"] += f"\n原图复核：{counters['read']}/{counters['total']} 个状态或格挡数值已读出。"
+                if counters["pixel_verified"]:
+                    record["summary"] += f"其中 {counters['pixel_verified']} 个与原图字形一致，未请求模型复读。"
                 if counters["read"] < counters["total"]:
-                    record["warnings"].append("部分状态数值未能从局部图确认，已保留未知。")
+                    record["warnings"].append("部分状态或格挡数值未能从局部图确认，已保留未知。")
             upgrades = record.get("upgrade_pass")
             if upgrades and upgrades["checked"]:
                 record["summary"] += f"\n原图升级复核：核对{upgrades['checked']}张矛盾手牌，确认{upgrades['resolved']}张。"
+            slots = record.get("hand_pass")
+            if slots:
+                if "inserted_index" in slots:
+                    record["summary"] += f"\n原图手牌复核：确认相邻同名牌，手牌从{slots['first_count']}张修正为{len(observation['hand'])}张。"
+                else:
+                    warning = "画面中的费用球与手牌数量不符，复核未确认漏牌，已保留初读。请核对手牌顺序与数量。"
+                    record["warnings"].append(warning)
+                    record["summary"] += "\n" + warning
             if gallery.get("enemy_alignment") == "ambiguous":
                 warning = "敌人数量与可定位血条数不一致，请核对敌人及对应状态。"
                 record["warnings"].append(warning)

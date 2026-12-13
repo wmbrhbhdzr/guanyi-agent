@@ -20,4 +20,30 @@ Spire Codex 的版本列表中，按版本号排序，稳定条目最高为 v0.1
 
 同日按同一稳定快照（198a4ea1446c6e4e62a39aba46baa9a8c8776519）补充状态参考图「逃脱大师」（ESCAPE_ARTIST，escape_artist_power.webp，SHA-256 为 d0b38db90cad45a759b82d7258f81f9757cc880bda02f4735c3f7e66b20576c7）及对应状态说明条目；并新增 `scripts/sync_sts2_powers.py`，按同一快照 `data/zhs/powers.json` 同步全部 265 个状态条目至本机缓存 `data/power-gallery/`（263 个可用图标模板、1 个同图别名归并、1 个无图标条目，逐项记录源地址与 SHA-256，不随仓库分发完整图片集）。图像等游戏素材版权归 Mega Crit Games。
 
-同日按同一稳定快照（198a4ea1446c6e4e62a39aba46baa9a8c8776519）`data/zhs/monsters.json` 与 `powers.json` 更新 `scripts/build_kb.py` 并生成 `knowledge/敌人.md`（替代原 4 条目的 `第一章-敌人.md`），收录全部 115 个敌人的基础属性、初始状态、招式数值及中文转写的出招状态机规律（`attack_pattern`）。当前知识库共 **169** 条片段（卡牌 29、关键词 7、状态 13、敌人 115、遗物 5）。敌人招式与出招规律仅在玩家确认局面后的操作分析（`AnalysisService._sources`）、知识库问答与战后复盘中按需检索注入，不进入视觉识别（`VisionService`）请求，避免识图阶段将资料默认值误作当前画面像素真值。游戏数据版权归 Mega Crit Games。
+同日按同一稳定快照（198a4ea1446c6e4e62a39aba46baa9a8c8776519）`data/zhs/monsters.json` 与 `powers.json` 更新 `scripts/build_kb.py` 并生成 `knowledge/敌人.md`（替代原 4 条目的 `第一章-敌人.md`），收录全部 115 个敌人的基础属性、初始状态、招式数值及中文转写的出招状态机规律（`attack_pattern`）。当时知识库共 **169** 条片段（卡牌 29、关键词 7、状态 13、敌人 115、遗物 5）。敌人招式与出招规律仅在玩家确认局面后的操作分析（`AnalysisService._sources`）、知识库问答与战后复盘中按需检索注入，不进入视觉识别（`VisionService`）请求，避免识图阶段将资料默认值误作当前画面像素真值。游戏数据版权归 Mega Crit Games。
+
+## 2026-12-12 确认局面的决策资料增量
+
+我按 [Spire Codex](https://spire-codex.com) 的稳定中文目录 `198a4ea1446c6e4e62a39aba46baa9a8c8776519` 核对了本轮新增条目。下表是固定提交中下载原文件的 SHA-256，不是本机旧版 API 缓存或玩家安装版本。数据版权归 Mega Crit Games；按社区资料的教育用途保留少量中文规则说明和出处，不分发完整数据。该快照的 API 条款针对托管服务，不替代上游代码许可（PolyForm Noncommercial 1.0.0），也不将游戏数据改授本仓库的 MIT 许可。
+
+| 文件 | SHA-256 | 核对范围 |
+|---|---|---|
+| [cards.json](https://github.com/ptrlrd/spire-codex/blob/198a4ea1446c6e4e62a39aba46baa9a8c8776519/data/zhs/cards.json) | `54ee4a900bdadd014831a90b212783b46dad8bb4c125efe9da214207b42b7160` | `INFLAME`、`CLUMSY`；逐项核对原 30 张牌的名称与目标类型 |
+| [powers.json](https://github.com/ptrlrd/spire-codex/blob/198a4ea1446c6e4e62a39aba46baa9a8c8776519/data/zhs/powers.json) | `784cfb773302d54057f97ab9c16f75f10fd5d4281e75deb3a2253f524408757d` | `HARD_TO_KILL`、`SWIPE`、`FLUTTER` 及 `ESCAPE_ARTIST` 计数语义 |
+| [API_TERMS.md](https://github.com/ptrlrd/spire-codex/blob/198a4ea1446c6e4e62a39aba46baa9a8c8776519/API_TERMS.md) | `37b890977ca1cc5ccf1b29d60b77265b4adf006475121acd5680c2a88af564ff` | 托管 API 使用范围、代码许可说明及游戏数据归属 |
+
+「燃烧」补自身目标和升级效果。「笨拙」属于诅咒，沿用不可打出规则；原始说明为空，结合 `Ethereal` 和 `Unplayable` 关键词解释，不把 -1 当实际费用。状态说明中的当前计数只取确认局面；「顺走」不推断被偷的张数或牌名。图标缓存、敌人条目和识图请求没有改变。
+
+新增 5 个独立条目后共 **174** 个检索片段（卡牌 31，含诅咒；关键词 7、状态 16、敌人 115、遗物 5）。另有 31 条目标规则，不重复计作卡牌说明。`scripts/build_kb.py` 已同步选取范围和说明转写；目标表仍单独维护。`--offline` 使用本机各类缓存，默认联网则取接口当时的数据，均不保证等于上述固定提交。若只补几项，请先在临时目录生成并核对差异，不要用全量结果覆盖其他已核对条目。
+
+### 2026-12-12 区分状态计数与规则示例
+
+我对照本机 `data/knowledge_raw/powers.json` 中 `Counter` 的描述格式，调整 `scripts/build_kb.py` 的状态文本清理，并同步修改「恶魔形态、势不可当、下回合格挡、火焰屏障、薪火之源」五条已有说明。对「获得/造成」后以蓝色数字标出的点数，以及明确由 `Amount` 渲染的能量图标，改为只描述机制，不把示例数值写死。保留规则本身的比例和每回合固定递减量。未修改卡牌基础或升级说明，也未新增外部来源。本机旧缓存不等同于上表固定提交。状态发生在谁身上、当前计数是多少，只以玩家确认局面为准。
+
+### 2026-12-13 跨牌库检索与确认后的状态说明
+
+我复用上表的中文稳定快照 `198a4ea1446c6e4e62a39aba46baa9a8c8776519`，校验 `cards.json`、`powers.json` 和 `API_TERMS.md`，许可和 SHA-256 见上表。游戏数据仍归 Mega Crit Games，课程用途仅保留少量说明和出处。595 条卡牌快照仅在本机 `data/knowledge_raw/cards-198a4ea1.json`，不随本项目分发。安装方法见[部署指南](../docs/本地模型部署与训练指南.md#2-用确认局面测试决策)。
+
+1. 保留原文件名 `铁甲战士-卡牌.md`，检索分类改为「卡牌」，条目列明原始 `color`。补 `STOMP`、`ULTIMATE_STRIKE`、`NEUTRALIZE` 和对应目标规则；对照固定版本同步「预备打击」「恶魔形态」的基础与升级效果以及「放血」稀有度。重名的「打击」「防御」在本快照五个角色间费用、目标和基础 / 升级效果相同，沿用随库代表条目，不据此认定玩家角色。当前费用、升级与状态仍以玩家确认值为准。
+2. 新增 `IMBALANCED`、`PLATING`、`SLUMBER`、`ARTIFACT`、`AGGRESSION`、`MAYHEM`、`MINION` 与「临时力量」。后者是同名效果 `Temporary Strength` 的中文统称，正文参照 `SETUP_STRIKE`；“不直接相加”是避免未经核实重复计算的处理约定，不是游戏内部结算证据。身份仍按对应图标匹配，不能从英文名称推导出具体来源牌。
+3. 共 **185** 个随库片段（卡牌 34、关键词 7、状态 24、敌人 115、遗物 5）。目标规则不重复计数。确认后的单步分析优先用随库同类别唯一同名资料，缺牌时才读取已校验缓存；没有把全牌库加入视觉提示、通用问答索引或复盘上下文。按牌名在本机精确查找，不从实拍记录或牌堆推断隐藏信息。

@@ -2,15 +2,20 @@ import json
 import base64
 import io
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from PIL import Image, ImageDraw
 
+from guanyi.ai.llm_client import LlmResult
 from guanyi.vision.images import prepare_image
-from guanyi.vision.sts2_monsters import BUNDLED, apply_monster_names, match_monsters, monster_hint, intent_detail
+from guanyi.vision.sts2_monsters import (BUNDLED, apply_monster_names, match_monsters, monster_hint,
+                                          intent_detail, read_enemy_intents)
 from scripts.sync_sts2_monsters import sync
+from test_vision import FakeClient
 
 
 class MonsterGalleryTests(unittest.TestCase):
@@ -91,6 +96,135 @@ class MonsterGalleryTests(unittest.TestCase):
             manifest = sync(rows,"test-snapshot",self.root)
         self.assertEqual([r["status"] for r in manifest["entries"]],
                          ["ambiguous_image"]*3 + ["no_image"])
+
+    def _check_icon(self, kind, initial, *, adaptive=True, **row_options):
+        # Synthetic geometry only. A real second call would overwrite the intent with 防守.
+        icon = Image.new("RGB", (200, 142))
+        draw = ImageDraw.Draw(icon)
+        if kind in ("up", "compound"):
+            draw.polygon([(90, 40), (108, 58), (98, 58), (98, 76), (82, 76), (82, 58), (72, 58)],
+                         fill=(65, 175, 215))
+            if kind == "compound":
+                draw.rectangle((120, 45, 134, 72), fill="orange")
+        elif kind in ("loop", "digits", "arc"):
+            draw.ellipse((70, 42, 95, 68), outline="red", width=7)
+            draw.rectangle((84, 56, 106, 65), fill="red")
+            if kind == "digits":
+                draw.text((55, 65), "6", fill="white", font_size=20)
+            if kind == "arc":
+                draw.rectangle((68, 41, 98, 53), fill="black")
+        self.image.paste(icon, (0, 0))
+        path = self.root / "intent.png"
+        self.image.save(path)
+        frame = prepare_image(path, keep_source=True)
+        obs = {"scene": "combat", "enemies": [{"intent": initial, "intent_damage": None, "intent_hits": None}]}
+        row = {"index": 0, "intent_source_box": (0, 0, 200, 142), "applied": True, **row_options}
+        client = FakeClient(LlmResult(ok=True, text='{"E1":{"icons":["defend"],"raw_text":null}}'))
+        report = read_enemy_intents(frame, obs, {"rows": [row]}, client, time.monotonic()+5, None,
+                                    self.root, verify_icon=adaptive)
+        self.assertTrue(Path(report["image_path"]).is_file())
+        return report, len(client.messages), obs["enemies"][0]["intent"]
+
+    def test_adaptive_review_only_confirms_clear_single_icon(self):
+        for kind, intent in [("up", "增益"), ("loop", "逃跑")]:
+            with self.subTest(kind=kind):
+                report, calls, resolved = self._check_icon(kind, intent)
+                self.assertEqual((calls, resolved, report.get("pixel_verified")), (0, intent, 1))
+                self.assertNotIn("usage", report)
+                self.assertEqual(report["items"]["E1"]["resolved"], [intent, None, None])
+                self.assertEqual(self._check_icon(kind, intent, adaptive=False)[1:], (1, "防守"))
+
+    def test_uncertain_compound_or_conflicting_icon_still_calls_model(self):
+        for kind, initial, options in [
+            ("blank", "增益", {}), ("compound", "增益", {}), ("up", "攻击", {}), ("up", None, {}),
+            ("up", "增益", {"applied": False}), ("loop", "逃跑", {"conflict": True}),
+            ("loop", "逃跑", {"intent_locator": "vivid_fallback"}), ("arc", "逃跑", {}),
+            ("loop", "攻击", {}), ("digits", "逃跑", {}),
+        ]:
+            with self.subTest(kind=kind, initial=initial, options=options):
+                self.assertEqual(self._check_icon(kind, initial, **options)[1:], (1, "防守"))
+
+    def _escape_conflict(self, verdict, *, guarded=True, initial="逃跑", timeout=False):
+        # Identical red shapes; only the second row has separate white text.
+        draw = ImageDraw.Draw(self.image)
+        for x in (0, 200):
+            draw.line([(x+80, 35), (x+89, 49), (x+95, 47), (x+113, 74)], fill="red", width=7)
+        draw.text((270, 62), "12", fill="white", font_size=19)
+        path = self.root / "conflict.png"
+        self.image.save(path)
+        enemies = [dict(intent=t, intent_damage=None, intent_hits=None) for t in ("逃跑", initial)]
+        rows = [dict(index=i, intent_source_box=(i*200, 0, i*200+200, 142)) for i in range(2)]
+        answer = {"E1": {"icons": ["escape"], "raw_text": None}, "E2": verdict}
+        client = FakeClient(LlmResult(ok=True, text=json.dumps(answer)))
+        report = read_enemy_intents(prepare_image(path), {"scene": "combat", "enemies": enemies},
+                                    {"rows": rows}, client, time.monotonic() + (-1 if timeout else 5),
+                                    None, verify_icon=True, check_escape=guarded)
+        self.assertEqual(enemies[0]["intent"], "逃跑")
+        self.assertNotIn("escape_conflict", report["items"]["E1"])
+        self.assertEqual(len(client.messages), 0 if timeout else 1)
+        if not timeout:
+            hint = client.messages[0][0]["content"][-1]["text"]
+            self.assertEqual("特别核对 E2" in hint, guarded and initial == "逃跑")
+            self.assertNotIn("特别核对 E1", hint)
+        row = report["items"]["E2"]
+        self.assertEqual(row["resolved"], [enemies[1][k] for k in ("intent", "intent_damage", "intent_hits")])
+        return row
+
+    def test_anchored_digitless_red_shape_is_not_evidence_of_escape(self):
+        draw = ImageDraw.Draw(self.image)
+        draw.rectangle((69, 50, 98, 78), fill="red")
+        path = self.root / "red.png"
+        self.image.save(path)
+        for icons, expected in [(["attack"], None), (["debuff"], "减益"), (["escape"], "逃跑")]:
+            enemy = dict(intent="攻击", intent_damage=3, intent_hits=2)
+            answer = {"E1": {"icons": icons, "raw_text": None}}
+            client = FakeClient(LlmResult(ok=True, text=json.dumps(answer)))
+            rows = [{"index": 0, "intent_source_box": (0, 0, 190, 142)}]
+            read_enemy_intents(prepare_image(path), {"scene": "combat", "enemies": [enemy]},
+                               {"rows": rows, "anchored": True}, client, time.monotonic()+4, None,
+                               verify_icon=True, check_escape=True)
+            self.assertEqual(enemy, dict(intent=expected, intent_damage=None, intent_hits=None))
+
+    def test_white_text_conflict_focuses_only_the_disputed_row_and_reads_actual_digits(self):
+        for icons, text, expected in [(["attack"], "12", ["攻击", 12, 1]),
+                                      (["attack", "card_debuff"], "2×6", ["攻击+卡牌减益", 2, 6])]:
+            row = self._escape_conflict({"icons": icons, "raw_text": text})
+            self.assertTrue(row["escape_conflict"])
+            self.assertEqual(row["first_pass"], ["逃跑", None, None])
+            self.assertEqual(row["resolved"], expected)
+
+    def test_conflicting_escape_is_unknown_without_a_valid_reread(self):
+        escape = {"icons": ["escape"], "raw_text": None}
+        self.assertEqual(self._escape_conflict(escape, guarded=False)["resolved"][0], "逃跑")
+        self.assertEqual(self._escape_conflict(escape, timeout=True)["resolved"], [None]*3)
+        self.assertEqual(self._escape_conflict(escape, initial="攻击")["resolved"], [None]*3)
+        for verdict in [escape, {"icons": ["attack"], "raw_text": None},
+                        {"icons": ["attack"], "raw_text": "5×0"}, {"icons": [], "raw_text": "12"}]:
+            with self.subTest(verdict=verdict):
+                row = self._escape_conflict(verdict)
+                self.assertEqual(row["pixel_guard"], "unresolved_escape_with_digits")
+                self.assertEqual(row["resolved"], [None]*3)
+
+    def test_conflict_review_cancellation_discards_even_a_valid_late_read(self):
+        draw = ImageDraw.Draw(self.image)
+        draw.line([(80, 35), (90, 52), (112, 74)], fill="red", width=7)
+        draw.text((70, 62), "12", fill="white", font_size=19)
+        path = self.root / "cancel.png"
+        self.image.save(path)
+        enemy = dict(intent="逃跑", intent_damage=None, intent_hits=None)
+        cancel = threading.Event()
+
+        def late_response(*args, **kwargs):
+            cancel.set()
+            return LlmResult(ok=True, text='{"E1":{"icons":["attack"],"raw_text":"12"}}')
+
+        client = FakeClient()
+        client.chat = late_response
+        result = read_enemy_intents(prepare_image(path), {"scene": "combat", "enemies": [enemy]},
+                                    {"rows": [{"index": 0, "intent_source_box": (0, 0, 200, 142)}]},
+                                    client, time.monotonic()+5, cancel, check_escape=True)
+        self.assertTrue(result["items"]["E1"]["escape_conflict"])
+        self.assertEqual((result["error"], result["updated"], enemy["intent"]), ("cancelled", 0, "逃跑"))
 
     def test_read_enemy_intents_resolves_null_buff_and_standardizes_attack(self):
         import time

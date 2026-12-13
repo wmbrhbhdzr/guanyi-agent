@@ -173,6 +173,11 @@ class LlmClient:
                     break
             except urllib.error.URLError as exc:
                 reason = exc.reason
+                # WSAEACCES at connect time is a local permission denial, not HTTP 403.
+                if getattr(reason, "winerror", None) == 10013:
+                    last_error = {"code": "network_error", "winerror": 10013,
+                                  "message": "Windows 拒绝建立网络连接（WinError 10013），已停止重试。"}
+                    break
                 if isinstance(reason, TimeoutError) or "timed out" in str(reason).lower():
                     last_error = {"code": "timeout",
                                   "message": "调用超时（%.1f 秒）：%s" % (timeout, reason)}

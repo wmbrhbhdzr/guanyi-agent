@@ -12,6 +12,10 @@ def model_error(llm, max_tokens):
         message = "输出预算耗尽，未获得完整识别答案（输出%d token，其中推理%d，预算%d）。" % (
             details["output_tokens"], details["reasoning_tokens"], max_tokens)
         action = "已采用关闭深度思考的提取模式；若仍发生，请减少参考图或调整输出预算，无需反复检查密钥。"
+    elif code == "network_error" and llm.error.get("winerror") == 10013:
+        details["winerror"] = 10013
+        message = "Windows 拒绝建立网络连接（WinError 10013），未收到模型服务响应。"
+        action = "请在允许联网的终端启动应用，或检查当前进程的出站权限。这不是接口鉴权错误。"
     else:
         messages = {
             "missing_api_key": ("没有配置有效的模型密钥，尚未发送请求。", "检查项目.env中的DEEPSEEK_API_KEY。"),

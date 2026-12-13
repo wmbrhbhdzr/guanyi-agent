@@ -12,10 +12,13 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
 from .profiles import ROOT
+from .schema import load_unique_json
 
 
 CACHE = ROOT / "data/monster-gallery"
 BUNDLED = ROOT / "knowledge/visual/sts2"
+# Evidence threshold on a 310×142 contained crop, not a damage value.
+MIN_WHITE_PIXELS = 8
 
 
 def _features(image, mask=None, limit=600):
@@ -112,6 +115,8 @@ def _candidate(template, positions, descriptors, matcher, anchor, height, bar_ri
 def match_monsters(frame, gallery, index_file=None):
     rows = [r for r in gallery["rows"] if r["owner"] == "enemy"]
     result = {"method":"sift-affine-v1", "rows":[]}
+    if gallery.get("method") == "sts2-power-template-v3":
+        result["anchored"] = True
     if not rows:
         return result
     index_file = index_file or CACHE/"manifest.json"
@@ -157,7 +162,11 @@ def match_monsters(frame, gallery, index_file=None):
         if hits:
             runner = hits[1]["inliers"] if len(hits)>1 else 0
             entry["runner_up_inliers"] = runner
-            if hits[0]["inliers"] >= max(6, runner+3, runner*1.4):
+            # Shared sprite details can yield many points in one small patch.
+            # Require a lead and broader spatial support for such a close vote.
+            broad = (result.get("anchored") and runner >= 10 and hits[0]["inliers"] >= runner+2
+                     and hits[0]["coverage"] >= max(.30, hits[1]["coverage"]*2.5))
+            if broad or hits[0]["inliers"] >= max(6, runner+3, runner*1.4):
                 entry["candidate"] = hits[0]
     return result
 
@@ -175,7 +184,10 @@ def apply_monster_names(obs, matches):
         if isinstance(cur, str) and cur.strip().lower() in ("null", "none"):
             cur = None
             enemy["name"] = None
-        if hit and (cur is None or cur == hit["name"]):
+        suffix = hit["name"].removeprefix(cur) if hit and isinstance(cur, str) and cur else ""
+        abbreviated = (matches.get("anchored") and suffix.startswith("（") and suffix.endswith("）")
+                       and not obs.get("tooltips"))
+        if hit and (cur is None or cur == hit["name"] or abbreviated):
             enemy["name"] = hit["name"]
             row["applied"] = True
         elif hit:
@@ -252,7 +264,7 @@ def _ensure_intent_boxes(frame, matches):
         for r in rows
     )
     rgb_frame = None
-    if need_frame:
+    if need_frame or (matches.get("anchored") and any(not r.get("intent_source_box") for r in rows)):
         with Image.open(io.BytesIO(frame.png)) as im:
             rgb_frame = np.asarray(im.convert("RGB"))
     width, height = frame.size
@@ -273,6 +285,12 @@ def _ensure_intent_boxes(frame, matches):
                     round(min(bottom, y + 0.035 * height) * sy),
                 )
                 if cand_box[2] > cand_box[0] and cand_box[3] > cand_box[1]:
+                    if matches.get("anchored"):
+                        # Extend only a clipped coloured icon at the top edge, not the adjacent column.
+                        x0, y0, x1, y1 = cand_box
+                        edge = rgb_frame[round(y0/sy):round(y0/sy)+3, round(x0/sx):round(x1/sx)]
+                        if ((edge.max(2) > 145) & (np.ptp(edge, axis=2) > 50)).sum() >= 12:
+                            cand_box = (x0, max(round(top*sy), y0-round(.05*height*sy)), x1, y1)
                     row["intent_source_box"] = cand_box
                     box = cand_box
             elif rgb_frame is not None:
@@ -286,7 +304,7 @@ def _ensure_intent_boxes(frame, matches):
     return located
 
 
-def _analyze_intent_crop(contained_crop):
+def _analyze_intent_crop(contained_crop, *, anchored=False):
     """Check whether an intent crop contains a red icon, crisp white damage digits, or is a blank test canvas."""
     arr = np.asarray(contained_crop.convert("RGB"))
     is_blank = int(np.ptp(arr, axis=(0, 1)).max()) <= 20
@@ -294,6 +312,9 @@ def _analyze_intent_crop(contained_crop):
     red = ((r - g > 65) & (r - b > 55) & (r > 145)).astype(np.uint8)
     n_red, _, rstats, _ = cv2.connectedComponentsWithStats(red)
     red_boxes = [rstats[i] for i in range(1, n_red) if rstats[i, cv2.CC_STAT_AREA] >= 18]
+    if anchored:
+        # Ignore the sprite entering the bottom of the overhead crop.
+        red_boxes = [box for box in red_boxes if box[1] < arr.shape[0]*.80]
     dark = (np.minimum(np.minimum(r, g), b) < 85).astype(np.uint8)
     dark_near = cv2.dilate(dark, np.ones((5, 5), np.uint8)) > 0
     if not red_boxes:
@@ -308,7 +329,7 @@ def _analyze_intent_crop(contained_crop):
     white_digits = 0
     for rx, ry, rw, rh, _ in red_boxes:
         pad_x = max(18, round(max(rw, rh) * 0.85))
-        pad_y = max(16, round(max(rw, rh) * 0.65))
+        pad_y = max(14, round(max(rw, rh) * .43)) if anchored else max(16, round(max(rw, rh) * .65))
         x0, x1 = max(0, int(rx) - pad_x), min(arr.shape[1], int(rx + rw) + 12)
         y0, y1 = max(0, int(ry) + int(rh) // 4), min(arr.shape[0], int(ry + rh) + pad_y)
         sr, sg, sb = r[y0:y1, x0:x1], g[y0:y1, x0:x1], b[y0:y1, x0:x1]
@@ -346,7 +367,37 @@ def intent_detail(frame, matches):
             {"type":"image_url","image_url":{"url":"data:image/png;base64,"+base64.b64encode(data.getvalue()).decode("ascii")}}]
 
 
-def read_enemy_intents(frame, observation, matches, client, deadline, cancel, folder=None):
+def _confirms_single_icon(crop, first_pass, stats):
+    """Corroborate only a lone up arrow or loop, never infer an intent from colour."""
+    red, white, blank = stats
+    if blank or white or first_pass != ["逃跑" if red else "增益", None, None]:
+        return False
+    rgb = np.asarray(crop.convert("RGB"), dtype=np.int16)
+    r, g, b = rgb.transpose(2, 0, 1)
+    # Even a second coloured symbol with no damage text needs the compound-icon prompt.
+    bright = (rgb.max(2) > 145) & (np.ptp(rgb, axis=2) > 45)
+    if cv2.connectedComponents(bright.astype(np.uint8))[0] != 2:
+        return False
+    colour = ((r-g > 65) & (r-b > 55) & (r > 145) if red else
+              (b-r > 65) & (g-r > 50) & (g > 155) & (b > 160))
+    x, y, w, h = cv2.boundingRect(colour.astype(np.uint8))
+    if not (24 <= w <= 50 and 24 <= h <= 50 and x > 0 and y > 0
+            and x+w < crop.width and y+h < crop.height and colour.sum() >= 0.85 * bright.sum()):
+        return False
+    icon = colour[y:y+h, x:x+w]
+    if red:
+        # An enclosed loop on the left, with a rightward tail. A partial arc is uncertain.
+        outside = np.pad(~icon, 1, constant_values=True).astype(np.uint8)
+        n, _, boxes, _ = cv2.connectedComponentsWithStats(outside)
+        return (n == 3 and boxes[2, cv2.CC_STAT_AREA] >= 8 and boxes[2, 0] < w/2
+                and icon[h//2:, 3*w//4:].mean() > 0.25)
+    # The tip widens towards the middle, then narrows into a centred stem.
+    return (icon[:h//5].mean() < 0.35 and icon[2*h//5:h//2].mean() > 0.75
+            and icon[2*h//3:, w//3:2*w//3].mean() > 0.85 and icon[2*h//3:].mean() < 0.65)
+
+
+def read_enemy_intents(frame, observation, matches, client, deadline, cancel, folder=None, *,
+                       verify_icon=False, check_escape=False):
     """Verify located enemy intent crops directly from native pixels."""
     from ..agent.runtime import wait_call
     import time
@@ -368,6 +419,8 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
         return report
 
     crop_stats = {}
+    conflicts = {}
+    confirmed_icon = False
     with frame.native_image() as image:
         panel = Image.new("RGB", (360, 144 * len(targets)), "white")
         draw = ImageDraw.Draw(panel)
@@ -376,7 +429,7 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
             idx = row["index"]
             key = f"E{idx + 1}"
             crop = ImageOps.contain(image.crop(row["intent_source_box"]), (310, 142), Image.Resampling.LANCZOS)
-            has_red, white_digits, is_blank = _analyze_intent_crop(crop)
+            has_red, white_digits, is_blank = _analyze_intent_crop(crop, anchored=matches.get("anchored"))
             crop_stats[key] = (has_red, white_digits, is_blank)
             panel.paste(crop, (45, 144 * i))
             draw.text((4, 144 * i + 45), key, fill="black", font_size=20)
@@ -387,6 +440,16 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
                 "red_icon": has_red,
                 "white_digit_pixels": white_digits,
             }
+            intent = enemy.get("intent") or ""
+            if (check_escape and has_red and white_digits >= MIN_WHITE_PIXELS
+                    and ("逃跑" in intent or "懦弱" in intent)):
+                items[key]["escape_conflict"] = True
+                conflicts[key] = enemy
+            if (verify_icon and len(rows) == 1 and row.get("applied") and not row.get("conflict")
+                    and not row.get("intent_locator") and matches.get("alignment") != "ambiguous"
+                    and _confirms_single_icon(crop, items[key]["first_pass"], crop_stats[key])):
+                confirmed_icon = True
+                items[key]["resolved"] = items[key]["first_pass"][:]
         buf = io.BytesIO()
         panel.save(buf, format="PNG")
         pixels = buf.getvalue()
@@ -400,8 +463,24 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
         except OSError:
             report["storage_warning"] = "意图复核图保存失败"
 
-    if (cancel is not None and cancel.is_set()) or deadline <= time.monotonic():
-        report["error"] = "cancelled" if cancel is not None and cancel.is_set() else "timeout"
+    def failed_review(code):
+        # A failed reread cannot justify keeping a disputed escape. Cancellation
+        # discards the whole result instead, so leave the caller's input alone.
+        if cancel is not None and cancel.is_set():
+            return dict(report, error="cancelled")
+        for key, enemy in conflicts.items():
+            enemy.update(intent=None, intent_damage=None, intent_hits=None)
+            items[key].update(resolved=[None, None, None], pixel_guard="unresolved_escape_with_digits")
+        return dict(report, error=code, updated=len(conflicts))
+
+    if cancel is not None and cancel.is_set():
+        report["error"] = "cancelled"
+        return report
+    if deadline <= time.monotonic():
+        return failed_review("timeout")
+
+    if confirmed_icon:
+        report["pixel_verified"] = 1
         return report
 
     content = [
@@ -420,6 +499,20 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
             ),
         },
     ]
+    if matches.get("anchored"):
+        content[-1]["text"] = (
+            "逐行抄右侧的所有意图图标，按从左到右顺序，不要抄角色身体。先找白字。"
+            "红剑（含波浪刃）带白字是 attack，raw_text 原样抄数字或乘式。"
+            "旁边另有蓝色向上箭头时 icons 必须是 [\"attack\",\"buff\"]，不要拆分剑身和剑柄。"
+            "无攻击数字时 raw_text=null；蓝色上箭头 buff，红色向下箭头 debuff，盾牌 defend，"
+            "橙色卡牌 card_debuff，Z字 sleep，眩晕 stun。只有无数字的红色打圈弯箭头才是 escape。"
+            "其余图标 other 并填 label，看不清填 []。"
+        )
+    if conflicts:
+        content[-1]["text"] += (
+            f"特别核对 {'、'.join(conflicts)}：红色图形旁检测到疑似白字。先逐字读白色描边数字，再辨认图标；"
+            "红剑的剑身也可能呈波浪形。只有没有白色伤害数字的弯箭头才是逃跑。"
+        )
     known = {"enum": ["attack", "buff", "defend", "card_debuff", "debuff", "escape", "stun", "sleep"]}
     any_icon = {"enum": [*known["enum"], "other"]}
     raw_text = {"anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}]}
@@ -465,17 +558,15 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
         )
         report.update(usage=response.usage, latency_ms=response.latency_ms, model=response.model)
         if not response.ok or response.finish_reason == "length":
-            report["error"] = (response.error or {}).get("code", "incomplete")
-            return report
-        result = json.loads(response.text)
-        if not isinstance(result, dict) or set(result.keys()) != set(items.keys()):
+            return failed_review((response.error or {}).get("code", "incomplete"))
+        result = load_unique_json(response.text)
+        if (not isinstance(result, dict) or result.keys() != items.keys()
+                or not all(isinstance(v, dict) for v in result.values())):
             raise ValueError("无效的意图复核结果")
     except TimeoutError:
-        report["error"] = "timeout"
-        return report
-    except (TypeError, ValueError):
-        report["error"] = "invalid_intent_check"
-        return report
+        return failed_review("timeout")
+    except (TypeError, ValueError, RecursionError):
+        return failed_review("invalid_intent_check")
 
     if cancel is not None and cancel.is_set():
         report["error"] = "cancelled"
@@ -520,15 +611,19 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
         before = (enemy.get("intent"), enemy.get("intent_damage"), enemy.get("intent_hits"))
 
         has_red, white_digits, is_blank = crop_stats.get(key, (False, 0, True))
+        readable_attack = (m_mul or m_single) and dmg <= 1_000_000 and 1 <= hits <= 1_000_000
         parts = []
         has_valid_attack = False
         for icon in icons:
             if icon == "attack":
-                if has_red and white_digits < 8:
+                if has_red and white_digits < MIN_WHITE_PIXELS:
+                    if matches.get("anchored"):
+                        items[key]["pixel_guard"] = "rejected_digitless_attack"
+                        continue
                     parts.append("逃跑")
                     items[key]["pixel_guard"] = "red_icon_without_digits->escape"
                     continue
-                if not is_blank and not has_red and white_digits < 8:
+                if not is_blank and not has_red and white_digits < MIN_WHITE_PIXELS:
                     items[key]["pixel_guard"] = "rejected_digitless_attack"
                     continue
                 if dmg is not None:
@@ -543,7 +638,12 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
             elif icon in intent_labels:
                 parts.append(intent_labels[icon])
 
-        if parts:
+        # White pixels flag a conflict; they do not identify the icon or read its value.
+        disputed_escape = check_escape and has_red and white_digits >= MIN_WHITE_PIXELS and "escape" in icons
+        if disputed_escape or (key in conflicts and not (has_valid_attack and readable_attack)):
+            enemy.update(intent=None, intent_damage=None, intent_hits=None)
+            items[key]["pixel_guard"] = "unresolved_escape_with_digits"
+        elif parts:
             enemy["intent"] = "+".join(dict.fromkeys(parts))
             if has_valid_attack:
                 enemy["intent_damage"] = dmg
@@ -551,10 +651,10 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
             else:
                 enemy["intent_damage"] = None
                 enemy["intent_hits"] = None
-        elif white_digits < 8 and (
+        elif white_digits < MIN_WHITE_PIXELS and (
             enemy.get("intent_damage") is not None or "攻击" in (enemy.get("intent") or "")
         ):
-            if has_red:
+            if has_red and not matches.get("anchored"):
                 enemy["intent"] = "逃跑"
                 items[key]["pixel_guard"] = "red_icon_without_digits->escape"
             else:

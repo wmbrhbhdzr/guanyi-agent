@@ -7,6 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import cv2
+import numpy as np
 from PIL import Image, ImageDraw
 
 from guanyi.ai.llm_client import LlmResult
@@ -39,6 +41,51 @@ class StatusGalleryTests(unittest.TestCase):
             icon.thumbnail((18, 18))
             cx = x + (7 if x < 400 else 13) + 24*slot
             self.base.paste(icon, (cx-icon.width//2, y+16-icon.height//2), icon)
+
+    def test_anchored_separates_level_bars_and_accepts_short_fill_but_not_floor(self):
+        from guanyi.vision.sts2_icons import _health_bars
+        self.draw_row(455, 301, [])
+        self.draw_row(547, 301, [])
+        self.draw_row(690, 333, [])
+        d = ImageDraw.Draw(self.base)
+        d.rectangle((701, 332, 724, 334), fill="#302818")
+        d.rectangle((736, 332, 755, 334), fill="#302818")
+        d.rectangle((792, 344, 831, 346), fill=(241, 55, 62))
+        bars = _health_bars(np.asarray(self.base, dtype=np.int16), anchored=True)
+        self.assertEqual([(x, y) for x, y, _ in bars], [(455, 301), (547, 301), (690, 333)])
+
+    def test_blue_rim_requires_two_edges_and_label_and_binds_block_to_the_correct_owner(self):
+        draw = ImageDraw.Draw(self.base)
+        for y in (300, 306):
+            for x in (167, 229, 617, 679):
+                draw.line((x, y, x+35, y), fill="#a8d5ef")
+        draw.text((202, 294), "3/9", fill="#fff6e2", font_size=13)
+        self.base.save(self.path)
+        frame = prepare_image(self.path)
+        gallery = match_status_icons(frame, index_file=self.path.parent/"missing", anchored=True)
+        self.assertEqual([(r["owner"], r["blue_rim"]) for r in gallery["rows"]], [("player", True)])
+        obs = valid_observation()
+        before = list(obs["player"]["statuses"] or [])
+        for text, expected in [('{"A":12}', 12), ('{"A":-3}', None), ('{"A":null}', None)]:
+            client = FakeClient(LlmResult(ok=True, text=text))
+            report = read_status_counters(frame, obs, gallery, client, time.monotonic()+5, None)
+            self.assertEqual(obs["player"]["block"], expected)
+            self.assertEqual(obs["player"]["statuses"] or [], before)
+            self.assertEqual(report["batches"][0]["regions"]["A"]["field"], "block")
+        gallery["rows"][0]["owner"] = "enemy"
+        obs["enemies"] = []
+        self.assertEqual(read_status_counters(frame, obs, gallery, client, time.monotonic()+5, None)["total"], 0)
+
+    def test_copied_status_row_requires_empty_pixels_matching_neighbor_and_no_tooltip(self):
+        gallery = {"method": "sts2-power-template-v3", "rows": [
+            {"owner": "enemy", "index": 0, "matches": [], "quiet_slots": [0]},
+            {"owner": "enemy", "index": 1, "matches": [{"name": "易伤", "slot": 0, "id": "VULNERABLE"}]}]}
+        for status, cleared in [({"name": "易伤", "amount": 2}, True),
+                                ({"name": "易伤", "amount": 2, "source": "tooltip"}, False),
+                                ({"name": "力量", "amount": 2}, False)]:
+            obs = {"scene": "combat", "enemies": [{"statuses": [status]}, {"statuses": []}]}
+            apply_icon_matches(obs, gallery)
+            self.assertEqual(not obs["enemies"][0]["statuses"], cleared)
 
     def test_service_uses_gallery_on_translated_scaled_frame(self):
         self.draw_row(160, 295, ["power_pyre.webp", "power_strength.webp"])
@@ -112,12 +159,42 @@ class StatusGalleryTests(unittest.TestCase):
         self.assertEqual(v["player"]["statuses"], [tooltip])
         self.assertTrue(all(not e.get("statuses") for e in v["enemies"]))
 
-    def test_generic_and_cloud_skip_local_matching(self):
+    def test_generic_and_explicit_cloud_baseline_skip_local_matching(self):
         self.base.save(self.path)
         svc = VisionService(client=FakeClient(), local_client=FakeClient())
         with patch("guanyi.app.vision_service.match_status_icons", side_effect=AssertionError):
-            for backend, game in (("local","generic"), ("cloud","sts2")):
-                self.assertTrue(svc.recognize(self.path, backend=backend, game=game, save=False)["ok"])
+            for backend in ("local", "cloud"):
+                self.assertTrue(svc.recognize(self.path, backend=backend, game="generic", save=False)["ok"])
+            result = svc.recognize(self.path, backend="cloud", game="sts2", cloud_gallery=False, save=False)
+            self.assertTrue(result["ok"])
+            self.assertNotIn("icon_gallery", result)
+
+    def test_cloud_default_is_status_only_with_bundled_templates(self):
+        self.draw_row(160, 295, ["power_pyre.webp"])
+        self.base.resize((2560, 1440), Image.Resampling.LANCZOS).save(self.path)
+        cloud = FakeClient()
+        svc = VisionService(client=cloud, out_dir=self.path.parent / "records")
+        # A clean installation has no external gallery cache. Match the bundled icons locally.
+        with patch("guanyi.vision.sts2_icons.CACHE", self.path.parent / "empty"):
+            result = svc.recognize(self.path, backend="cloud", game="sts2")
+            baseline = svc.recognize(self.path, backend="cloud", game="sts2", cloud_gallery=True, save=False)
+        self.assertTrue(result["ok"], result["error"])
+        self.assertEqual(result["icon_gallery"]["revision"], "bundled")
+        self.assertEqual(result["references"], [])
+        self.assertEqual(result["request_settings"]["same_frame_crops"], ["status"])
+        self.assertEqual(result["attached_crops"], ["status"])
+        self.assertEqual(json.loads(Path(result["saved_path"]).read_text(encoding="utf-8"))["attached_crops"], ["status"])
+        self.assertEqual(result["observation"]["player"]["statuses"][0]["name"], "薪火之源")
+        self.assertIsNone(result["observation"]["player"]["statuses"][0]["amount"])
+        self.assertFalse({"counter_pass", "upgrade_pass", "intent_pass"}.intersection(result))
+        self.assertEqual(len(cloud.messages), 2)  # one call per frame, including the gallery-only control
+        content = cloud.messages[0][1]["content"]
+        images = [part["image_url"]["url"] for part in content if part["type"] == "image_url"]
+        self.assertEqual(len(images), 2)
+        self.assertIn("第1个=薪火之源", content[-1]["text"])
+        self.assertIn("状态栏的放大图", content[-3]["text"])
+        self.assertEqual(baseline["attached_crops"], [])
+        self.assertEqual(cloud.messages[1][1]["content"], content[:-3] + content[-1:])
 
     def test_power_misused_as_enemy_name_and_triplicated_unknowns(self):
         for x in (490, 665, 825):
@@ -214,6 +291,63 @@ class StatusGalleryTests(unittest.TestCase):
             self.assertEqual(report["batches"][0]["error"], "invalid_counters")
             self.assertIsNone(obs["player"]["statuses"][0]["amount"])
 
+    @staticmethod
+    def _digit_tile(text, colour=(255, 255, 255)):
+        tile = np.zeros((30, 36, 3), dtype=np.uint8)
+        cv2.putText(tile, text, (9, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.55, colour, 1, cv2.LINE_AA)
+        return Image.fromarray(tile)
+
+    def _counter_fixture(self, amounts):
+        # Native 1080p geometry, generic printed text, no gallery cache required.
+        frame = Image.new("RGB", (1920, 1080))
+        tile = self._digit_tile("2")
+        row = {"owner": "player", "index": 0, "anchor": [320, 480], "matches": []}
+        for i in range(len(amounts)):
+            x = 340 + 48*i
+            frame.paste(tile, (x+4, 510))
+            row["matches"].append({"slot": i, "applied": True, "center": [x, 510], "name": "测试"})
+        frame.save(self.path)
+        obs = {"player": {"statuses": [{"amount": a} for a in amounts]}}
+        return prepare_image(self.path, keep_source=True), obs, {"rows": [row]}
+
+    def test_clear_digit_only_confirms_initial_value_and_keeps_audit_crops(self):
+        frame, obs, gallery = self._counter_fixture([2])
+        client = FakeClient(LlmResult(ok=True, text='{"A":5}'))
+        report = read_status_counters(frame, obs, gallery, client, time.monotonic()+5, None,
+                                      self.path.parent, verify_digits=True)
+        self.assertEqual((report["read"], report["pixel_verified"], report["batches"]), (1, 1, []))
+        self.assertEqual(client.messages, [])
+        check = report["pixel_checks"][0]
+        self.assertTrue(Path(check["ocr_image_path"]).is_file())
+        self.assertEqual(check["regions"]["A"]["amount"], 2)
+        self.assertEqual(obs["player"]["statuses"][0]["amount"], 2)
+        read_status_counters(frame, obs, gallery, client, time.monotonic()+5, None, verify_digits=False)
+        self.assertEqual(obs["player"]["statuses"][0]["amount"], 5)
+
+    def test_uncertain_digit_preserves_whole_batch_and_row_labels(self):
+        frame, obs, gallery = self._counter_fixture([2]*9)
+        obs["player"]["statuses"][-1]["amount"] = 1
+        client = FakeClient(LlmResult(ok=True, text='{"A":null}'))
+        report = read_status_counters(frame, obs, gallery, client, time.monotonic()+5, None, verify_digits=True)
+        self.assertEqual((report["read"], report["total"], report["pixel_verified"]), (8, 9, 8))
+        self.assertEqual(len(client.messages), 1)
+        self.assertEqual(report["batches"][0]["regions"]["A"]["slot"], 8)
+        self.assertIsNone(obs["player"]["statuses"][-1]["amount"])
+        frame, obs, gallery = self._counter_fixture([2, None])
+        client = FakeClient(LlmResult(ok=True, text='{"A":2,"B":-1}'))
+        report = read_status_counters(frame, obs, gallery, client, time.monotonic()+5, None, verify_digits=True)
+        self.assertEqual(list(report["batches"][0]["regions"]), ["A", "B"])
+        self.assertEqual([s["amount"] for s in obs["player"]["statuses"]], [2, -1])
+
+    def test_digit_guard_rejects_ambiguous_or_unsupported_values(self):
+        from guanyi.vision.status_counters import _confirms_digit
+        for text, colour, amount in [("", 255, 1), ("2", 0, 2), ("-2", 255, 2), ("22", 255, 2),
+                                     ("2", 255, -2), ("2", 255, 0), ("2", 255, 12), ("2", 255, True)]:
+            with self.subTest(text=text, colour=colour, amount=amount):
+                tile = self._digit_tile(text, (255, colour, colour))
+                region = {"counter_box": (0, 0, *tile.size), "first_pass_amount": amount}
+                self.assertFalse(_confirms_digit(tile, region))
+
     def test_no_secondary_request_for_cancel_timeout_or_unmatched_rows(self):
         self.draw_row(160,295, ["power_pyre.webp"])
         self.base.save(self.path)
@@ -301,6 +435,35 @@ class StatusGalleryTests(unittest.TestCase):
             # Point temporary ROOT's bundled files and cached power-gallery for rule enrichment check
             pass
         self.assertEqual([s["rule_id"] for s in obs["player"]["statuses"]], ["BACK_ATTACK_LEFT", "BACK_ATTACK_RIGHT"])
+
+    def test_coarse_tile_scores_equal_full_frame_at_both_edges(self):
+        import numpy as np
+        from guanyi.vision import sts2_icons as icons
+
+        rng = np.random.default_rng(17)
+        pixels = rng.integers(0, 256, (43, 67, 3)).astype(np.float32)
+        # Different sample counts exercise the zero-weight padding in the index.
+        def variant(n):
+            ys, xs = rng.integers(-10, 10, (2, n))
+            rgb = rng.uniform(0, 255, (n, 3)).astype(np.float32)
+            alpha = rng.uniform(.65, 1, (n, 1)).astype(np.float32)
+            return ys, xs, rgb, alpha, ys, xs
+
+        variants = [variant(21), variant(45)]
+        templates = {str(i): (str(i), [v]) for i, v in enumerate(variants)}
+        _, indices, rgb, alpha, weights, _ = icons._coarse_index(templates)
+        for cx, cy in ((16, 16), (50, 26)):
+            bg = np.median(pixels[cy + icons._OUTER_Y, cx + icons._OUTER_X], axis=0)
+            refs = [alpha * np.minimum(255, rgb + boost) + (1 - alpha) * bg for boost in (0, 36)]
+            tiled = icons._coarse_errors(pixels, cx, cy, indices, weights, refs)
+            # Reference implementation: gather all alignments in frame coordinates.
+            ys, xs = np.zeros((2, *weights.shape), dtype=np.int32)
+            for i, (y, x, *_) in enumerate(variants):
+                ys[i, :len(y)], xs[i, :len(x)] = y, x
+            samples = pixels[cy + icons._COARSE_DY[:, None, None] + ys,
+                             cx + icons._COARSE_DX[:, None, None] + xs]
+            errors = [(np.abs(samples - ref).sum(axis=3) * weights).sum(axis=2) for ref in refs]
+            np.testing.assert_array_equal(tiled, np.min(errors, axis=(0, 1)))
 
     def test_highlighted_countdown_icon_still_matches_escape_artist(self):
         import numpy as np

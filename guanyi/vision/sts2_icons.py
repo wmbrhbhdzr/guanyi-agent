@@ -29,6 +29,8 @@ _FINE_DY, _FINE_DX = np.mgrid[-3:4, -4:5].reshape(2, -1)
 _RING_Y, _RING_X = np.mgrid[-10:11, -10:11]
 _OUTER_MASK = (np.maximum(np.abs(_RING_Y), np.abs(_RING_X)) >= 9) & (_RING_Y < 7)
 _OUTER_Y, _OUTER_X = _RING_Y[_OUTER_MASK], _RING_X[_OUTER_MASK]
+# Foreground samples of the largest (20 px) icon fit inside this tile.
+_COARSE_RADIUS = 12
 _COARSE_CACHE = {}
 
 
@@ -136,11 +138,32 @@ def _coarse_index(templates):
         caf_arr[i, :n] = af
         cw_arr[i, :n] = 1.0 / (n * 3.0)
     owner_arr = np.array(coarse_owner, dtype=np.int32)
-    built = (items, cy_arr, cx_arr, crgb_arr, caf_arr, cw_arr, owner_arr)
+    # The same offsets apply at every alignment, independently of frame width.
+    r = _COARSE_RADIUS
+    indices = ((cy_arr + r) * (2*r + 1) + cx_arr + r).astype(np.intp)
+    built = (items, indices, crgb_arr, caf_arr, cw_arr, owner_arr)
     if len(_COARSE_CACHE) >= 2:
         _COARSE_CACHE.clear()
     _COARSE_CACHE[cache_key] = (templates, built)
     return built
+
+
+def _coarse_errors(px_f, cx, cy, indices, weights, expected):
+    """Keep only the best error per template variant, one alignment at a time."""
+    best = np.full(len(indices), np.inf, dtype=np.float32)
+    r = _COARSE_RADIUS
+    for dy, dx in zip(_COARSE_DY, _COARSE_DX):
+        y, x = cy + dy, cx + dx
+        tile = px_f[y-r:y+r+1, x-r:x+r+1].reshape(-1, 3)
+        red, green, blue = np.take(tile.T, indices, axis=1)
+        for ref in expected:
+            # Preserve RGB addition order and zero weights for padded samples.
+            diff = np.abs(red - ref[..., 0])
+            diff += np.abs(green - ref[..., 1])
+            diff += np.abs(blue - ref[..., 2])
+            diff *= weights
+            np.minimum(best, diff.sum(axis=1), out=best)
+    return best
 
 
 def _score_template(px_f, cx, cy, variants):
@@ -172,11 +195,40 @@ def _score_template(px_f, cx, cy, variants):
     return best_err, best_gain
 
 
-def _health_bars(pixels):
+def _shield_bars(pixels, top, bottom):
+    """Two parallel light blue strokes, interrupted by the centred HP label.
+
+    Look at both edges, not the amount of blue fill: even a nearly empty
+    blocked bar keeps its outline. Coordinates are in the 540-high frame.
+    """
+    r, g, b = pixels[top:bottom].transpose(2, 0, 1)
+    rim = (b-r >= 24) & (g-r >= 19) & (g >= 140) & (r > 104) & (b+10 >= g)
+    rim = cv2.morphologyEx(rim.astype(np.uint8), cv2.MORPH_OPEN, np.ones((1, 12), np.uint8))
+    bars = []
+    for gap in (6, 5, 7):
+        paired = rim[:-gap] & rim[gap:]
+        for row in np.flatnonzero(paired.any(axis=1)):
+            spans = np.flatnonzero(np.diff(paired[row], prepend=0, append=0)).reshape(-1, 2)
+            for (left, a), (b0, right) in zip(spans, spans[1:]):
+                if not (14 <= b0-a <= 48 and min(a-left, right-b0) >= 10
+                        and abs((a-left)-(right-b0)) <= 19):
+                    continue
+                y = int(top+row+gap//2)
+                label = pixels[y-5:y+6, a:b0]
+                if (label.min(2) >= 176).sum() < 5:
+                    continue
+                # The shield covers the left cap. The first status sits below it.
+                x = int(left) - (7 if left < pixels.shape[1]*.43 else 12)
+                if x > 10 and not any(abs(x-bx) < 8 and abs(y-by) < 6 for bx, by, _ in bars):
+                    bars.append((x, y, int(right)))
+    return bars
+
+
+def _health_bars(pixels, *, anchored=False, shields=None):
     height, width = pixels.shape[:2]
     # The flat red fill is broken by the hp text. Merge collinear runs on either side.
     fill_color = np.array((241, 55, 62), dtype=np.int16)
-    red = np.max(np.abs(pixels - fill_color), axis=2) <= 18
+    red = np.max(np.abs(pixels - fill_color), axis=2) <= (34 if anchored else 18)
     segments = []
     for y in range(int(height*.32), int(height*.79)):
         edges = np.flatnonzero(np.diff(red[y], prepend=False, append=False))
@@ -187,6 +239,12 @@ def _health_bars(pixels):
     for x, y, end in sorted(segments):
         for bar in bars:
             if abs(y - bar[1]) <= 4 and x - bar[2] <= 56:
+                if anchored and x - bar[2] > 9:
+                    # Adjacent creatures can be level. Join broken fill only
+                    # across the bright digits of one HP label, not dark floor.
+                    between = pixels[y-5:y+6, bar[2]:x]
+                    if (between.min(2) >= 165).sum() < 3:
+                        continue
                 bar[1] = min(bar[1], y)
                 bar[2] = max(bar[2], end)
                 bar[3] = max(bar[3], y)
@@ -196,13 +254,17 @@ def _health_bars(pixels):
     candidates = [
         (x, top, end, bottom)
         for x, top, end, bottom in bars
-        if top < bottom and bottom - top <= 6 and x > 10 and end < width - 4
+        if top < bottom and bottom - top <= (3 if anchored else 6) and x > 10 and end < width - 4
     ]
-    anchors = []
+    anchors = _shield_bars(pixels, int(height*.32), int(height*.79)) if anchored else []
+    if shields is not None:
+        shields.update((x, y) for x, y, _ in anchors)
     for x, top, end, bottom in candidates:
         y = (top + bottom) // 2
+        if anchored and any(left-10 <= x <= right and abs(by-y) < 20 for left, by, right in anchors):
+            continue  # e.g. a red status icon below a blue bar
         next_x = min(
-            (ox - 4 for ox, otop, _, obot in candidates if ox > x and abs((otop + obot) // 2 - y) <= 18),
+            (ox - 4 for ox, otop, _, obot in candidates if ox > (end if anchored else x) and abs((otop + obot) // 2 - y) <= (6 if anchored else 18)),
             default=width,
         )
         search_r = min(width, max(end, min(next_x, x + 165)))
@@ -210,11 +272,13 @@ def _health_bars(pixels):
             continue
         # HP text sits centered on the full bar, drawn in cream with a deep-red outline.
         label = pixels[max(0, top-5):bottom+6, x:search_r]
-        cream = np.max(np.abs(label-(255, 246, 226)), axis=2) <= 33
+        cream = np.max(np.abs(label-(255, 246, 226)), axis=2) <= (58 if anchored else 33)
         outline = np.max(np.abs(label-(144, 0, 0)), axis=2) <= 24
         if cream.sum() >= 4 and outline.sum() >= 5:
             near_outline = cv2.dilate(outline.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
             c_xs = np.where((cream & near_outline).any(axis=0))[0]
+            if anchored and len(c_xs) < 2:
+                continue
             if not len(c_xs):
                 c_xs = np.where(cream.any(axis=0))[0]
             bar_end = end
@@ -224,10 +288,22 @@ def _health_bars(pixels):
                 txt_cx = x + float(cluster[0] + cluster[-1]) / 2.0
                 bar_end = min(next_x, max(end, round(2 * txt_cx - x)))
             anchors.append((x, y, bar_end))
-    return anchors
+    return sorted(anchors)
 
 
-def _match(pixels, cx, cy, templates, *, px_f=None):
+def _compact_layout(pixels, bars):
+    """HP text scales with the combat sprites; HUD and screen height do not."""
+    heights = []
+    for x, y, right in bars:
+        r, g, b = pixels[y-10:y+11, x:right].transpose(2, 0, 1)
+        outline = (r >= 104) & (r < 195) & (g <= 36) & (b < 45)
+        rows = np.flatnonzero(outline.sum(axis=1) > 2)
+        if len(rows) >= 8:
+            heights.append(rows[-1] - rows[0] + 1)
+    return len(heights) >= 2 and np.median(heights) <= 12
+
+
+def _match(pixels, cx, cy, templates, *, px_f=None, anchored=False):
     # Search alignment and size independently for each candidate icon.
     if cx < 16 or cx + 16 >= pixels.shape[1] or cy < 16 or cy + 16 >= pixels.shape[0]:
         return None
@@ -236,14 +312,11 @@ def _match(pixels, cx, cy, templates, *, px_f=None):
     coarse = _coarse_index(templates) if len(templates) > 32 else None
     scores = []
     if coarse is not None:
-        items, cy_arr, cx_arr, crgb_arr, caf_arr, cw_arr, owner_arr = coarse
+        items, indices, crgb_arr, caf_arr, cw_arr, owner_arr = coarse
         bg_est = np.median(px_f[cy + _OUTER_Y, cx + _OUTER_X], axis=0)
-        sampled = px_f[cy + _COARSE_DY[:, None, None] + cy_arr[None], cx + _COARSE_DX[:, None, None] + cx_arr[None]]
         exp_c0 = caf_arr * crgb_arr + (1.0 - caf_arr) * bg_est
         exp_c1 = caf_arr * np.minimum(255.0, crgb_arr + 36.0) + (1.0 - caf_arr) * bg_est
-        errs0 = (np.abs(sampled - exp_c0[None]).sum(axis=3) * cw_arr[None]).sum(axis=2).min(axis=0)
-        errs1 = (np.abs(sampled - exp_c1[None]).sum(axis=3) * cw_arr[None]).sum(axis=2).min(axis=0)
-        row_errs = np.minimum(errs0, errs1)
+        row_errs = _coarse_errors(px_f, cx, cy, indices, cw_arr, (exp_c0, exp_c1))
         t_errs = np.full(len(items), 999.0, dtype=np.float32)
         np.minimum.at(t_errs, owner_arr, row_errs)
         top_k = min(24, len(items))
@@ -262,7 +335,14 @@ def _match(pixels, cx, cy, templates, *, px_f=None):
         return None
     err, gain, name, rule_id = scores[0]
     margin = scores[1][0] - err
-    if err <= MAX_ERROR and margin >= MIN_MARGIN and gain >= MIN_BG_GAIN:
+    accept = err <= MAX_ERROR and margin >= MIN_MARGIN and gain >= MIN_BG_GAIN
+    if anchored and gain >= 40 and margin >= 4 and margin >= .20 * err:
+        # A high contrast icon must beat its runner by both an absolute and
+        # relative margin. Never accept a tie or a background-coloured patch.
+        accept |= err <= MAX_ERROR or (err <= 28 and margin >= MIN_MARGIN and scores[1][1] < 0)
+    if accept:
+        if anchored and name == "Temporary Strength":
+            name = "临时力量"
         return {"name": name, "id": rule_id, "error": round(err, 2), "margin": round(margin, 2)}
     return None
 
@@ -276,7 +356,7 @@ def _looks_empty(pixels, cx, cy):
     return np.ptp(centre, axis=(0, 1)).max() <= 32 and counter.min(axis=2).max() < 90
 
 
-def match_status_icons(frame, index_file=None):
+def match_status_icons(frame, index_file=None, *, anchored=False):
     if index_file is None:
         templates = _templates()
         manifest_path = CACHE / "manifest.json"
@@ -288,7 +368,7 @@ def match_status_icons(frame, index_file=None):
         width, height = im.size
         scale = height / HEIGHT
         result = {
-            "method": "sts2-power-template-v2",
+            "method": "sts2-power-template-v3" if anchored else "sts2-power-template-v2",
             "revision": revision,
             "gallery_size": len(templates),
             "rows": [],
@@ -298,8 +378,18 @@ def match_status_icons(frame, index_file=None):
             return result
         pixels = np.asarray(im.convert("RGB").resize((round(width/scale), HEIGHT),
                             Image.Resampling.LANCZOS)).astype(np.int16)
+        shields = set()
+        bars = _health_bars(pixels, anchored=anchored, shields=shields)
+        if anchored and _compact_layout(pixels, bars):
+            # Sample the original frame once at the icon template scale.
+            factor = 1.2
+            result["icon_scale"] = factor
+            scale /= factor
+            pixels = np.asarray(im.convert("RGB").resize((round(width/scale), round(height/scale)),
+                                Image.Resampling.LANCZOS)).astype(np.int16)
+            bars = [tuple(round(coord * factor) for coord in bar) for bar in bars]
+            shields = {(round(x*factor), round(y*factor)) for x, y in shields}
     px_f = pixels.astype(np.float32)
-    bars = _health_bars(pixels)
     mid = pixels.shape[1] * .43
     for owner, anchors in (("player", [b for b in bars if b[0] < mid]),
                            ("enemy", [b for b in bars if b[0] >= mid])):
@@ -317,14 +407,17 @@ def match_status_icons(frame, index_file=None):
                 if wide.size and np.ptp(wide, axis=(0, 1)).max() <= 32 and _looks_empty(pixels, cx, cy):
                     quiet_slots.append(slot)
                     continue
-                hit = _match(pixels, cx, cy, templates, px_f=px_f)
+                hit = _match(pixels, cx, cy, templates, px_f=px_f, anchored=anchored)
                 if hit:
                     matches.append({**hit, "slot":slot, "center":[round(cx*scale), round(cy*scale)]})
-                elif _looks_empty(pixels, cx, cy):
+                elif _looks_empty(pixels, cx, cy) or (anchored and wide.shape[:2] == (21, 21)
+                                                      and wide[4:19].max() < 85):
                     quiet_slots.append(slot)
             result["rows"].append({"owner":owner, "index":index, "anchor":[round(x*scale), round(y*scale)],
                                    "span":[round(x*scale), round(bar_end*scale)],
                                    "matches":matches, "quiet_slots":quiet_slots})
+            if anchored:
+                result["rows"][-1]["blue_rim"] = (x, y) in shields
     return result
 
 
@@ -345,6 +438,17 @@ def apply_icon_matches(observation, gallery):
             continue
         owner = observation["player"] if row["owner"] == "player" else enemies[row["index"]]
         statuses = owner.get("statuses") or []
+        # On a dark, empty row a neighbouring row may have been copied in full.
+        # Require both the same ordered identities elsewhere and quiet local slots.
+        if (gallery.get("method") == "sts2-power-template-v3" and not hits and statuses
+                and row["owner"] == "enemy" and set(range(len(statuses))) <= set(row["quiet_slots"])
+                and all(s.get("name") and not s.get("source") and not s.get("description") for s in statuses)):
+            labels = list(enumerate(s["name"] for s in statuses))
+            if any(other["owner"] == "enemy" and labels == [(h["slot"], h["name"]) for h in other["matches"]]
+                   for other in gallery["rows"]):
+                row["discarded_copied_slots"] = list(range(len(statuses)))
+                owner["statuses"] = []
+                continue
         # A quiet player row can be misread as a zero-cost hand card.
         if row["owner"] == "player" and not hits and statuses:
             quiet = set(row.get("quiet_slots", []))
@@ -412,7 +516,7 @@ def icon_hint(gallery):
 
 def status_detail(frame, gallery):
     """Enlarge matched screenshot rows so counters can be read from source pixels."""
-    rows = [r for r in gallery["rows"] if r["matches"]]
+    rows = [r for r in gallery["rows"] if r["matches"] or r.get("blue_rim")]
     if not rows:
         return []
     with frame.native_image() as image:
@@ -421,20 +525,46 @@ def status_detail(frame, gallery):
         strips = []
         for row in rows:
             x, y = round(row["anchor"][0]*sx/scale), round(row["anchor"][1]*sy/scale)
-            last_x = row["matches"][-1]["center"][0]*sx / scale
-            box = (max(0, round((x-5)*scale)), max(0, round((y-9)*scale)),
-                   min(image.width, round(max(x+108, last_x+20)*scale)),
+            last_x = row["matches"][-1]["center"][0]*sx / scale if row["matches"] else x
+            right = max(x+108, last_x+20)
+            left = x-5
+            if gallery.get("method") == "sts2-power-template-v3":
+                left = x-19  # include any shield and its count, not only the HP fraction
+                right = max(right, min(row["span"][1]*sx/scale+3, x+170))
+                for other in gallery["rows"]:
+                    ox, oy = other["anchor"]
+                    if ox > row["anchor"][0] and abs(oy*sy/scale-y) < 32:
+                        right = min(right, ox*sx/scale-5)
+            box = (max(0, round(left*scale)), max(0, round((y-9)*scale)),
+                   min(image.width, round(right*scale)),
                    min(image.height, round((y+31)*scale)))
             crop = image.crop(box)
             strips.append(crop.resize((round(3*crop.width/scale), round(3*crop.height/scale)),
                                       Image.Resampling.LANCZOS))
-    panel = Image.new("RGB", (40+max(s.width for s in strips), sum(s.height for s in strips)), "white")
-    draw, top = ImageDraw.Draw(panel), 0
+        # Keep the energy fraction separate from small enemy attack counts.
+        energy = None
+        if any(row.get("blue_rim") and row["owner"] == "player" for row in rows):
+            energy = image.crop((0, round(.735*image.height), round(.24*image.height), round(.89*image.height)))
+            energy.thumbnail((220, 130), Image.Resampling.LANCZOS)
+    top = energy.height if energy else 0
+    panel = Image.new("RGB", (40+max(s.width for s in strips), top+sum(s.height for s in strips)), "white")
+    draw = ImageDraw.Draw(panel)
+    if energy:
+        draw.text((4, 10), "ENERGY", fill="black")
+        panel.paste(energy, (45, 0))
     for row, strip in zip(rows, strips):
         draw.text((4, top+8), "P" if row["owner"] == "player" else f'E{row["index"]+1}', fill="black")
         panel.paste(strip, (40, top))
         top += strip.height
     data = io.BytesIO()
     panel.save(data, format="PNG")
-    return [{"type":"text","text":"同一截图血条和状态栏的放大图。P=玩家，E=从左到右的敌人。每条敌人血条只算一个敌人。血量是血条内的分数；状态数值只抄下方相应图标旁的数字。"},
+    hint = "同一截图血条和状态栏的放大图。P=玩家，E=从左到右的敌人。每条敌人血条只算一个敌人。血量是血条内的分数；状态数值只抄下方相应图标旁的数字。"
+    if gallery.get("method") == "sts2-power-template-v3":
+        hint += "格挡只读血条左端盾牌内的数字，盾牌下方状态旁数字绝非格挡。"
+        if energy:
+            hint += "首行 ENERGY 是玩家左下能量球，抄斜杠两侧数字，包括零。"
+        shielded = ["P" if r["owner"] == "player" else f'E{r["index"]+1}' for r in rows if r.get("blue_rim")]
+        if shielded:
+            hint += "请放大核对蓝框血条左端的格挡数字：" + "、".join(shielded) + "。"
+    return [{"type":"text","text":hint},
             {"type":"image_url","image_url":{"url":"data:image/png;base64,"+base64.b64encode(data.getvalue()).decode("ascii")}}]
