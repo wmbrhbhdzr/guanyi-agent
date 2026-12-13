@@ -356,7 +356,8 @@ def _looks_empty(pixels, cx, cy):
     return np.ptp(centre, axis=(0, 1)).max() <= 32 and counter.min(axis=2).max() < 90
 
 
-def match_status_icons(frame, index_file=None, *, anchored=False):
+def match_status_icons(frame, index_file=None, *, anchored=False, align_rows=False):
+    """Share bar geometry without opting the default into all precision heuristics."""
     if index_file is None:
         templates = _templates()
         manifest_path = CACHE / "manifest.json"
@@ -379,8 +380,15 @@ def match_status_icons(frame, index_file=None, *, anchored=False):
         pixels = np.asarray(im.convert("RGB").resize((round(width/scale), HEIGHT),
                             Image.Resampling.LANCZOS)).astype(np.int16)
         shields = set()
-        bars = _health_bars(pixels, anchored=anchored, shields=shields)
-        if anchored and _compact_layout(pixels, bars):
+        align_rows = anchored or align_rows
+        if align_rows:
+            result["aligned_rows"] = True
+        bars = _health_bars(pixels, anchored=align_rows, shields=shields)
+        # A small player label plus a single enemy is not enough to change
+        # the ordinary icon pitch. Confirm the crowded layout on the enemy side.
+        crowded = sum(x >= pixels.shape[1] * .43 for x, _, _ in bars) >= 2
+        compact = align_rows and (anchored or crowded) and _compact_layout(pixels, bars)
+        if compact:
             # Sample the original frame once at the icon template scale.
             factor = 1.2
             result["icon_scale"] = factor
@@ -396,6 +404,7 @@ def match_status_icons(frame, index_file=None, *, anchored=False):
         if owner == "player" and len(anchors) != 1:
             continue
         for index, (x, y, bar_end) in enumerate(anchors):
+            shielded = (x, y) in shields
             matches = []
             quiet_slots = []
             for slot in range(12):
@@ -407,7 +416,7 @@ def match_status_icons(frame, index_file=None, *, anchored=False):
                 if wide.size and np.ptp(wide, axis=(0, 1)).max() <= 32 and _looks_empty(pixels, cx, cy):
                     quiet_slots.append(slot)
                     continue
-                hit = _match(pixels, cx, cy, templates, px_f=px_f, anchored=anchored)
+                hit = _match(pixels, cx, cy, templates, px_f=px_f, anchored=anchored or shielded or compact)
                 if hit:
                     matches.append({**hit, "slot":slot, "center":[round(cx*scale), round(cy*scale)]})
                 elif _looks_empty(pixels, cx, cy) or (anchored and wide.shape[:2] == (21, 21)
@@ -416,8 +425,8 @@ def match_status_icons(frame, index_file=None, *, anchored=False):
             result["rows"].append({"owner":owner, "index":index, "anchor":[round(x*scale), round(y*scale)],
                                    "span":[round(x*scale), round(bar_end*scale)],
                                    "matches":matches, "quiet_slots":quiet_slots})
-            if anchored:
-                result["rows"][-1]["blue_rim"] = (x, y) in shields
+            if align_rows:
+                result["rows"][-1]["blue_rim"] = shielded
     return result
 
 
@@ -534,7 +543,7 @@ def status_detail(frame, gallery):
             last_x = row["matches"][-1]["center"][0]*sx / scale if row["matches"] else x
             right = max(x+108, last_x+20)
             left = x-5
-            if gallery.get("method") == "sts2-power-template-v3":
+            if gallery.get("aligned_rows") or gallery.get("method") == "sts2-power-template-v3":
                 left = x-19  # include any shield and its count, not only the HP fraction
                 right = max(right, min(row["span"][1]*sx/scale+3, x+170))
                 for other in gallery["rows"]:
@@ -565,7 +574,7 @@ def status_detail(frame, gallery):
     data = io.BytesIO()
     panel.save(data, format="PNG")
     hint = "同一截图血条和状态栏的放大图。P=玩家，E=从左到右的敌人。每条敌人血条只算一个敌人。血量是血条内的分数；状态数值只抄下方相应图标旁的数字。"
-    if gallery.get("method") == "sts2-power-template-v3":
+    if gallery.get("method") == "sts2-power-template-v3" or any(r.get("blue_rim") for r in rows):
         hint += "格挡只读血条左端盾牌内的数字，盾牌下方状态旁数字绝非格挡。"
         if energy:
             hint += "首行 ENERGY 是玩家左下能量球，抄斜杠两侧数字，包括零。"

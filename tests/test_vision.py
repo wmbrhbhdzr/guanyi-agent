@@ -62,7 +62,7 @@ class VisionTests(unittest.TestCase):
             record = self.service.recognize(self.image, game="auto", save=False, backend="local")
         self.assertTrue(record["ok"], record["error"])
         self.assertEqual((record["backend"], record["request_settings"]["model"]), ("local", LOCAL_MODEL))
-        self.assertEqual(record["prompt_version"], "local-vl-v14")
+        self.assertEqual(record["prompt_version"], "local-vl-v16")
         self.assertEqual(record["request_settings"]["local_review"], "guarded")
         self.assertEqual(self.client.messages, [])
         requests = [call.args[0] for call in chat.call_args_list]
@@ -82,7 +82,7 @@ class VisionTests(unittest.TestCase):
         adaptive = service.recognize(self.image, local_review="adaptive", **opts)
         full = service.recognize(self.image, local_review="full", **opts)
         self.assertTrue(guarded["ok"] and adaptive["ok"] and full["ok"])
-        self.assertEqual(guarded["prompt_version"], "local-vl-v14")
+        self.assertEqual(guarded["prompt_version"], "local-vl-v16")
         self.assertEqual((adaptive["prompt_version"], full["prompt_version"]), ("local-vl-v11", "local-vl-v10"))
         self.assertEqual(full["request_settings"]["local_review"], "full")
         self.assertEqual(local.messages, [local.messages[0]] * 3)

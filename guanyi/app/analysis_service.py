@@ -236,7 +236,8 @@ class AnalysisService:
                     return self._finish(analysis_id,"failed",started,error={"code":"image_changed","message":"原始图片已被替换，请重新采集核对"},summary="来源图片哈希不一致，未请求分析。")
                 content.append({"type":"image_url","image_url":{"url":frame.data_uri}})
                 image_status="attached"
-            messages=[{"role":"system","content":config.SYSTEM},{"role":"user","content":content}]
+            messages = [{"role": "system", "content": config.system_prompt(context["tactics"])},
+                        {"role": "user", "content": content}]
             with self._lock:
                 job=self._jobs[analysis_id]
                 if job["state"]=="cancelled": return copy.deepcopy(job)
@@ -270,14 +271,17 @@ class AnalysisService:
                 return self._finish(analysis_id,"failed",started,error={"code":"invalid_proposal","message":str(exc)},
                                     summary="分析返回格式不符合要求，未采用建议。",**metadata)
             check=adapter.check(proposal,payload,sources,tactics=context["tactics"])
+            notes = hit_summary(check)
+            if check["basic_ok"]:
+                notes += tactical_summary(payload, context["tactics"], sources, check["reason_check"]["estimate"],
+                                          selected=proposal["card_index"])
             if not check["ok"]:
                 prefix = "动作通过基础检查，但理由未通过核对：" if check["basic_ok"] else "建议未通过程序检查："
                 return self._finish(analysis_id,"blocked",started,candidate=proposal,check=check,proposal=None,
-                    summary=prefix+"；".join(check["errors"])+hit_summary(check),**metadata)
-            summary=proposal_summary(proposal,payload)+hit_summary(check)
-            summary += tactical_summary(payload, context["tactics"], sources, check["reason_check"]["estimate"])
-            notes = check["warnings"] + proposal["cautions"]
-            summary += "\n\n提醒：" + "；".join(note.rstrip("。") for note in notes) + "。"
+                    summary=prefix+"；".join(check["errors"])+notes,**metadata)
+            summary = proposal_summary(proposal, payload) + notes
+            warnings = check["warnings"] + proposal["cautions"]
+            summary += "\n\n提醒：" + "；".join(note.rstrip("。") for note in warnings) + "。"
             return self._finish(analysis_id,"abstained" if proposal["action"]=="abstain" else "succeeded",started,
                                 proposal=proposal,candidate=proposal,check=check,summary=summary,**metadata)
         except TimeoutError:

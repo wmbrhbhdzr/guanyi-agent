@@ -74,7 +74,7 @@ class WindowCaptureTests(unittest.TestCase):
         imported = service.recognize(captured["capture_path"], game="sts2", save=False, **opts)
         for result in (captured, imported):
             self.assertTrue(result["ok"], result["error"])
-            self.assertEqual(result["prompt_version"], "local-vl-v15")
+            self.assertEqual(result["prompt_version"], "local-vl-v17")
             self.assertEqual(result["request_settings"]["local_review"], "anchored")
         self.assertEqual(local.messages[0], local.messages[1])
         self.assertEqual(cloud.messages, [])

@@ -6,6 +6,8 @@ from pathlib import Path
 
 from ..knowledge.sts2_cards import CARD_SECTION, card_rule, lookup
 from .sts2_damage import calculation, check_hit_reason, check_untargeted_reason, estimate_hit
+from .sts2_tactics import (attacking, card_effects, check_loss, check_payment, check_pressure,
+                           loss_context, loss_notes, payment_context)
 
 ROOT = Path(__file__).resolve().parents[2]
 STATUS_SECTION = "机制 · 关键词与状态"
@@ -153,6 +155,7 @@ class Sts2AnalysisAdapter:
         """Confirmed attack pressure and available block, not a damage forecast."""
         enemies = payload["enemies"] or []
         attacks = {}
+        attack_paths = []
         incomplete = False
         for i, enemy in enumerate(enemies):
             if enemy.get("hp") == 0:
@@ -160,14 +163,15 @@ class Sts2AnalysisAdapter:
             intent = enemy.get("intent")
             if not intent:
                 incomplete = True
-            elif re.search(r"(?:^|[+＋])\s*攻击", intent):
+            elif attacking(enemy):
+                attack_paths.append(f"payload.enemies[{i}].intent")
                 damage, hits = enemy.get("intent_damage"), enemy.get("intent_hits")
                 if type(damage) is int and type(hits) is int:
                     attacks[i] = damage * hits
                 else:
                     incomplete = True
         player = payload["player"]
-        focus = {}
+        focus = payment_context(payload, rules)
         if not any(rule["allowed_target_indices"] for rule in rules):
             # Missing rules or an unread cost are not proof that a turn is over.
             energy = player.get("energy")
@@ -178,9 +182,13 @@ class Sts2AnalysisAdapter:
             focus["allowed_actions"] = ["end_turn", "abstain"] if exhausted else ["abstain"]
             focus["手牌限制"] = ("若结束回合，reason只写：当前没有能在现有能量内打出的手牌。不要添加后续效果。" if exhausted
                                  else "没有依据充分的可选牌，仅暂缓建议，不能据此断定需要结束回合。")
+        total = sum(attacks.values())
+        effects = list(card_effects(payload, sources, rules))
+        focus.update(loss_context(player, effects, total))
+        if attack_paths:
+            focus["攻击意图依据"] = attack_paths
         if not attacks:
             return {**focus, "当前意图": [e.get("intent") if e.get("hp") != 0 else None for e in enemies]}
-        total = sum(attacks.values())
         focus.update({"已知攻击意图合计": total, "当前格挡": player.get("block")})
         if len(enemies) > 1:
             focus["按敌人索引的攻击小计"] = [attacks.get(i) for i in range(len(enemies))]
@@ -188,18 +196,12 @@ class Sts2AnalysisAdapter:
             focus["部分意图或攻击数字未知"] = True
         if player.get("block") is None or player["block"] >= total:
             return focus
-        texts = {s["id"]: s["text"] for s in sources if s.get("section") == CARD_SECTION}
         options = []
-        for card, rule in zip(payload["hand"] or [], rules):
-            if (rule.get("target") != "Self" or rule["allowed_target_indices"] != [None]
-                    or type(card.get("cost")) is not int
-                    or type(card.get("upgraded")) is not bool
-                    or (not card["upgraded"] and card["name"].endswith(("+", "＋")))):
-                continue
-            ref = rule["card_source_id"]
-            field = "升级后" if card.get("upgraded") else "效果"
-            if re.search(rf"^- {field}：获得\d+点格挡", texts.get(ref, ""), re.M):
-                options.append({"card_index": rule["card_index"], "name": card["name"], "card_source_id": ref})
+        for card, rule, effect in effects:
+            if (rule.get("target") == "Self" and type(card.get("cost")) is int
+                    and re.match(r"获得\d+点格挡", effect)):
+                options.append({"card_index": rule["card_index"], "name": card["name"],
+                                "card_source_id": rule["card_source_id"]})
         if options:
             focus["可考虑的格挡牌"] = options
         return focus
@@ -254,8 +256,10 @@ class Sts2AnalysisAdapter:
             reason_errors.append("引用了本次未提供的资料")
         if any(not known_path(payload, path) for path in proposal["evidence"]):
             reason_errors.append("依据字段不存在或仍为未知")
-        if proposal["action"] != "abstain" and not proposal["evidence"]:
-            reason_errors.append("建议缺少可核对的观察依据")
+        if proposal["action"] != "abstain":
+            if not proposal["evidence"]:
+                reason_errors.append("建议缺少可核对的观察依据")
+            check_pressure(proposal, payload, reason_errors)
 
         hit = None
         uncited = []
@@ -263,6 +267,10 @@ class Sts2AnalysisAdapter:
         if not action_errors and proposal["action"] == "play_card":
             index = proposal["card_index"]
             rule = self.rule_for(payload["hand"][index]["name"])
+            if tactics is None:
+                tactics = self.tactics(payload, sources, self.context(payload, sources))
+            check_payment(proposal, payload, tactics, reason_errors, warnings)
+            check_loss(proposal, tactics, reason_errors)
             ref = _card_source_id(rule, sources)
             if proposal["target_index"] is not None:
                 hit = estimate_hit(payload, index, proposal["target_index"], rule, sources) if ref else None
@@ -294,16 +302,21 @@ class Sts2AnalysisAdapter:
                                  "errors": reason_errors, "estimate": hit, "uncited_statuses": uncited}}
 
 
-def tactical_summary(payload, tactics, sources, hit=None):
+def tactical_summary(payload, tactics, sources, hit=None, *, selected=None):
     """Separate program notes from model evidence, citations and estimates."""
     lines = []
     if "已知攻击意图合计" in tactics:
         block = tactics["当前格挡"]
         partial = "，另有未知项" if tactics.get("部分意图或攻击数字未知") else ""
         pressure = f"已知攻击意图合计 {tactics['已知攻击意图合计']}，当前格挡 {block if block is not None else '未知'}"
+        amounts = tactics.get("按敌人索引的攻击小计", [])
+        detail = "、".join(f"敌人{i}：{n}" for i, n in enumerate(amounts, 1) if n is not None)
+        if detail:
+            pressure += f"；攻击来源：{detail}"
         lines.append(f"{pressure}{partial}。意图不等于最终扣血。")
         if hit and hit["hp_after"] > 0:
             lines.append("按上述估算，目标仍有生命，不能据此排除本轮攻击。")
+    lines.extend(loss_notes(payload, tactics, selected))
     # Show matching trigger text verbatim, not a name-based interpretation of
     # the counter. Only actual owners qualify, never cards still in hand.
     statuses = {_source_name(s): s for s in sources if s.get("section") == STATUS_SECTION}

@@ -117,6 +117,8 @@ def match_monsters(frame, gallery, index_file=None):
     result = {"method":"sift-affine-v1", "rows":[]}
     if gallery.get("method") == "sts2-power-template-v3":
         result["anchored"] = True
+    if gallery.get("aligned_rows"):
+        result["aligned_rows"] = True
     if not rows:
         return result
     index_file = index_file or CACHE/"manifest.json"
@@ -143,6 +145,8 @@ def match_monsters(frame, gallery, index_file=None):
         top = max(0, int(ay-.55*height))
         entry = {"index":row["index"], "anchor":row["anchor"], "roi":[left,top,right,ay],
                  "candidate":None}
+        if "blue_rim" in row:
+            entry["blue_rim"] = row["blue_rim"]
         if isinstance(span, (list, tuple)) and len(span) >= 2:
             entry["span"] = [int(span[0]), int(span[1])]
         result["rows"].append(entry)
@@ -185,7 +189,8 @@ def apply_monster_names(obs, matches):
             cur = None
             enemy["name"] = None
         suffix = hit["name"].removeprefix(cur) if hit and isinstance(cur, str) and cur else ""
-        abbreviated = (matches.get("anchored") and suffix.startswith("（") and suffix.endswith("）")
+        abbreviated = ((matches.get("anchored") or matches.get("aligned_rows"))
+                       and suffix.startswith("（") and suffix.endswith("）")
                        and not obs.get("tooltips"))
         if hit and (cur is None or cur == hit["name"] or abbreviated):
             enemy["name"] = hit["name"]
@@ -268,7 +273,8 @@ def _ensure_intent_boxes(frame, matches):
         for r in rows
     )
     rgb_frame = None
-    if need_frame or (matches.get("anchored") and any(not r.get("intent_source_box") for r in rows)):
+    extend = matches.get("anchored") or matches.get("aligned_rows")
+    if need_frame or (extend and any(not r.get("intent_source_box") for r in rows)):
         with Image.open(io.BytesIO(frame.png)) as im:
             rgb_frame = np.asarray(im.convert("RGB"))
     width, height = frame.size
@@ -289,7 +295,7 @@ def _ensure_intent_boxes(frame, matches):
                     round(min(bottom, y + 0.035 * height) * sy),
                 )
                 if cand_box[2] > cand_box[0] and cand_box[3] > cand_box[1]:
-                    if matches.get("anchored"):
+                    if extend:
                         # Extend only a clipped coloured icon at the top edge, not the adjacent column.
                         x0, y0, x1, y1 = cand_box
                         edge = rgb_frame[round(y0/sy):round(y0/sy)+3, round(x0/sx):round(x1/sx)]
@@ -489,8 +495,12 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
                     items[key]["card_count_candidate"] = True
                     card_rows.append(key)
             intent = enemy.get("intent") or ""
-            if (check_escape and has_red and white_digits >= MIN_WHITE_PIXELS
-                    and ("逃跑" in intent or "懦弱" in intent)):
+            if row.get("recovered") and has_red and not down and white_digits >= MIN_WHITE_PIXELS:
+                # This row has no initial intent reading to cross-check against.
+                conflicts.append(key)
+                disputed[key] = "unresolved_recovered_icon_with_digits"
+            elif (check_escape and has_red and white_digits >= MIN_WHITE_PIXELS
+                  and ("逃跑" in intent or "懦弱" in intent)):
                 items[key]["escape_conflict"] = True
                 conflicts.append(key)
                 disputed[key] = "unresolved_escape_with_digits"
@@ -553,7 +563,7 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
             ),
         },
     ]
-    if matches.get("anchored") or card_rows:
+    if matches.get("anchored") or card_rows or (matches.get("aligned_rows") and len(rows) > 1):
         number_label = "白字" if card_rows else "攻击数字"
         content[-1]["text"] = (
             "逐行抄右侧的所有意图图标，按从左到右顺序，不要抄角色身体。先找白字。"
@@ -725,7 +735,7 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
             items[key]["pixel_guard"] = "unresolved_down_arrow"
         elif disputed_escape or (key in conflicts and not (has_valid_attack and readable_attack)):
             enemy.update(intent=None, intent_damage=None, intent_hits=None)
-            items[key]["pixel_guard"] = "unresolved_escape_with_digits"
+            items[key]["pixel_guard"] = disputed.get(key, "unresolved_escape_with_digits")
         elif parts:
             enemy["intent"] = "+".join(dict.fromkeys(parts))
             if has_valid_attack:

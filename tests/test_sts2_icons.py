@@ -54,6 +54,25 @@ class StatusGalleryTests(unittest.TestCase):
         bars = _health_bars(np.asarray(self.base, dtype=np.int16), anchored=True)
         self.assertEqual([(x, y) for x, y, _ in bars], [(455, 301), (547, 301), (690, 333)])
 
+    def test_guarded_locates_level_bars_but_leaves_cloud_and_legacy_layout_alone(self):
+        for x in (455, 547, 639):
+            self.draw_row(x, 301, [])
+        self.base.save(self.path)
+        local, cloud = FakeClient(), FakeClient()
+        service = VisionService(client=cloud, local_client=local)
+        with patch("guanyi.vision.sts2_icons.CACHE", self.path.parent), \
+                patch("guanyi.vision.sts2_monsters.CACHE", self.path.parent):
+            for backend, opts, expected in (("local", {}, 3), ("local", {"local_review": "anchored"}, 3),
+                                             ("local", {"local_review": "adaptive"}, 1), ("cloud", {}, 1)):
+                result = service.recognize(self.path, backend=backend, game="sts2", save=False, **opts)
+                self.assertTrue(result["ok"], result.get("error"))
+                self.assertEqual(len(result["monster_gallery"]["rows"]), expected)
+                self.assertNotIn("enemy_row_pass", result)  # no sprite matches
+                if expected == 3:
+                    self.assertIn("识别 1，定位 3", result["summary"])
+                    self.assertEqual(len(result["observation"]["enemies"]), 1)
+        self.assertEqual(len(cloud.messages), 1)
+
     def test_blue_rim_requires_two_edges_and_label_and_binds_block_to_the_correct_owner(self):
         draw = ImageDraw.Draw(self.base)
         for y in (300, 306):
@@ -64,6 +83,9 @@ class StatusGalleryTests(unittest.TestCase):
         frame = prepare_image(self.path)
         gallery = match_status_icons(frame, index_file=self.path.parent/"missing", anchored=True)
         self.assertEqual([(r["owner"], r["blue_rim"]) for r in gallery["rows"]], [("player", True)])
+        guarded = match_status_icons(frame, index_file=self.path.parent/"missing", align_rows=True)
+        self.assertEqual([(r["owner"], r["blue_rim"]) for r in guarded["rows"]], [("player", True)])
+        self.assertNotEqual(guarded["method"], gallery["method"])
         obs = valid_observation()
         before = list(obs["player"]["statuses"] or [])
         for text, expected in [('{"A":12}', 12), ('{"A":-3}', None), ('{"A":null}', None)]:

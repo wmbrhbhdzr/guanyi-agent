@@ -19,6 +19,7 @@ from ..vision.sts2_monsters import match_monsters, apply_monster_names, monster_
 from ..vision.status_counters import read_status_counters
 from ..vision.card_upgrades import verify_card_upgrades
 from ..vision.hand_slots import verify_hand_slots
+from ..vision.enemy_rows import verify_enemy_rows
 from ..vision.diagnostics import model_error
 from ..vision.game_detection import detect_game
 from ..vision import config
@@ -48,8 +49,8 @@ class VisionService:
         False replays the static references; True uses exactly the specified crops.
         Local STS2: 'full' always rereads located counters and intents; 'adaptive'
         allows same-frame pixel checks to corroborate clear first-pass values;
-        'guarded' also checks contradictory escape and hand slot readings;
-        'anchored' additionally locates shielded and compact combat rows.
+        'guarded' also aligns adjacent or shielded bars and checks contradictory
+        escape and hand slot readings; 'anchored' adds detailed template checks.
         """
         if backend not in ("local", "cloud"):
             raise ValueError("请选择本地或云端识图")
@@ -150,7 +151,7 @@ class VisionService:
             if cancel is not None and cancel.is_set():return finish()
             use_gallery = game == "sts2" and (local or cloud_gallery)
             references = [] if local or use_gallery else load_references(game)
-            gallery = match_status_icons(frame, anchored=anchored) if use_gallery else None
+            gallery = match_status_icons(frame, anchored=anchored, align_rows=local and guarded) if use_gallery else None
             monsters = match_monsters(frame, gallery) if gallery is not None else None
         except (OSError, ValueError, ImageInputError) as exc:
             record["error"] = {"code": "reference_error", "message": "本地敌人参考图无法读取，尚未请求模型。",
@@ -167,9 +168,9 @@ class VisionService:
                 if local:
                     record["request_settings"]["local_review"] = local_review
                     if anchored:
-                        record["prompt_version"] = "local-vl-v15"
+                        record["prompt_version"] = "local-vl-v17"
                     elif adaptive:
-                        record["prompt_version"] = "local-vl-v14" if guarded else "local-vl-v11"
+                        record["prompt_version"] = "local-vl-v16" if guarded else "local-vl-v11"
             options = {"response_format": observation_response_format()} if local else {}
             if local and anchored and monsters and monsters["rows"] and all(
                     row["candidate"] for row in monsters["rows"]):
@@ -245,6 +246,13 @@ class VisionService:
             if review_combat:
                 record["first_pass_usage"] = dict(record["usage"] or {})
                 record["usage"] = dict(record["first_pass_usage"])
+                if guarded and monsters:
+                    row_pass = verify_enemy_rows(frame, observation, monsters, client, deadline, cancel, folder)
+                    if row_pass:
+                        record["enemy_row_pass"] = row_pass
+                        _add_review_usage(record, row_pass)
+                        if cancel is not None and cancel.is_set():
+                            return finish()
             if gallery is not None:
                 apply_icon_matches(observation, gallery)
                 if review_combat:
@@ -256,6 +264,11 @@ class VisionService:
                     for batch in counters["batches"]:
                         _add_review_usage(record, batch)
             record["normalizations"] = apply_rules(observation, game, check_enemy_names=gallery is not None)
+            if record.get("enemy_row_pass", {}).get("inserted_indices"):
+                record["normalizations"].append({
+                    "field": "enemies", "previous_count": record["enemy_row_pass"]["first_count"],
+                    "reason": "同帧连续血条复读与原有血量顺序一致，补入初读遗漏的同名敌人",
+                })
             if review_combat:
                 upgrade_pass, upgrade_changes = verify_card_upgrades(
                     frame, observation, client, deadline, cancel, folder
@@ -329,8 +342,16 @@ class VisionService:
                     warning = "画面中的费用球与手牌数量不符，复核未能确认差异，已保留初读。请核对手牌顺序与数量。"
                     record["warnings"].append(warning)
                     record["summary"] += "\n" + warning
-            if gallery.get("enemy_alignment") == "ambiguous":
-                warning = "敌人数量与可定位血条数不一致，请核对敌人及对应状态。"
+            row_pass = record.get("enemy_row_pass")
+            if row_pass and row_pass.get("inserted_indices"):
+                numbers = "、".join(str(i+1) for i in row_pass["inserted_indices"])
+                warning = f"同帧血条复核补入敌人 {numbers}，请核对顺序、血量、意图和状态。"
+                record["warnings"].append(warning)
+                record["summary"] += "\n" + warning
+            elif gallery.get("enemy_alignment") == "ambiguous":
+                located = sum(r["owner"] == "enemy" for r in gallery["rows"])
+                warning = (f"敌人数量与可定位血条数不一致（识别 {len(observation['enemies'] or [])}，定位 {located}），"
+                           "未按血条行号合并，请对照原图核对敌人及对应状态。")
                 record["warnings"].append(warning)
                 record["summary"] += "\n" + warning
         if any(item.get("pixel_guard") == "unreadable_card_count"

@@ -63,6 +63,11 @@ def request_format(messages):
         if name in payload:
             collect(payload[name], f"payload.{name}")
     paths = list(dict.fromkeys(paths))
+    # Prefer relevant intent fields in long lists, without changing
+    # the allowed set or filling in any evidence on the model's behalf.
+    intent_paths = content.get("tactics", {}).get("攻击意图依据", [])
+    if intent_paths:
+        paths.sort(key=lambda path: path not in intent_paths)
     if paths:
         schema["properties"]["evidence"]["items"] = {"type": "string", "enum": paths}
         content["allowed_evidence_paths"] = paths

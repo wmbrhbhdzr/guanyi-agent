@@ -61,7 +61,14 @@ class SingleHitTests(unittest.TestCase):
         self.assertFalse(rejected["ok"])
         self.assertTrue(rejected["basic_ok"])
         self.assertEqual(rejected["reason_check"]["status"], "blocked")
-        good = self.check(reason="优先处理即将攻击的残血敌人，这张牌不消耗能量。")
+        reason = "优先处理即将攻击的残血敌人，这张牌不消耗能量。"
+        # The HP field supports low health, not the claim that this enemy will attack.
+        missing = self.check(reason=reason)
+        self.assertTrue(missing["basic_ok"])
+        self.assertFalse(missing["ok"])
+        self.assertIn("攻击敌人", missing["errors"][0])
+        good = self.check(reason=reason, evidence=["payload.hand[1].name", "payload.hand[1].cost",
+                                                  "payload.enemies[0].hp", "payload.enemies[0].intent"])
         self.assertTrue(good["ok"])
         hit = good["reason_check"]["estimate"]
         self.assertEqual([hit[k] for k in ("base", "player_strength", "before_cap", "cap", "damage",
