@@ -63,7 +63,7 @@ class VisionTests(unittest.TestCase):
         self.assertTrue(record["ok"], record["error"])
         self.assertEqual((record["backend"], record["request_settings"]["model"]), ("local", LOCAL_MODEL))
         self.assertEqual(record["prompt_version"], "local-vl-v16")
-        self.assertEqual(record["request_settings"]["local_review"], "guarded")
+        self.assertEqual(record["request_settings"]["local_review"], "balanced")
         self.assertEqual(self.client.messages, [])
         requests = [call.args[0] for call in chat.call_args_list]
         for request in requests:
@@ -113,11 +113,22 @@ class VisionTests(unittest.TestCase):
                                   "predicted_per_second": float("inf")}}
             self.assertEqual(_server_timings(result), {"prompt_ms": 10})
 
+    def test_draft_coverage_uses_the_server_output_count_when_available(self):
+        from guanyi.ai.llamacpp import _server_timings
+
+        counts = {"draft_n": 500, "draft_n_accepted": 130}
+        valid = {**counts, "predicted_n": 320}
+        self.assertEqual(_server_timings({"timings": valid}), valid)
+        impossible = {**counts, "predicted_n": 129}
+        self.assertEqual(_server_timings({"timings": impossible}), {"predicted_n": 129})
+        for missing in (None, True, -1, 320.5, "320"):
+            self.assertEqual(_server_timings({"timings": {**counts, "predicted_n": missing}}), counts)
+
     def test_local_review_switch_preserves_initial_request_and_separates_backends(self):
         local = FakeClient()
         service = VisionService(client=self.client, local_client=local)
         opts = dict(game="sts2", backend="local", save=False)
-        guarded = service.recognize(self.image, **opts)
+        guarded = service.recognize(self.image, local_review="guarded", **opts)
         adaptive = service.recognize(self.image, local_review="adaptive", **opts)
         full = service.recognize(self.image, local_review="full", **opts)
         self.assertTrue(guarded["ok"] and adaptive["ok"] and full["ok"])
@@ -135,16 +146,25 @@ class VisionTests(unittest.TestCase):
             service.recognize(self.image, local_review="guarded", backend="cloud", save=False)
         with self.assertRaises(ValueError):
             service.recognize(self.image, local_review="compact", backend="cloud", save=False)
+        with self.assertRaises(ValueError):
+            service.recognize(self.image, local_review="balanced", backend="cloud", save=False)
         self.assertEqual(self.client.messages, [])
 
-    def test_local_row_format_requires_distinct_visible_candidates(self):
+    def test_local_layouts_follow_visible_candidates_and_requested_review(self):
         for names, mode, version, fmt in [
+                ([], "balanced", 16, "observation"),
+                (["甲"], "balanced", 20, "player_observation"),
+                ([None], "balanced", 16, "observation"),
+                (["甲"], "guarded", 16, "observation"),
+                (["甲", None], "balanced", 16, "observation"),
+                (["甲", "乙"], "balanced", 19, "inline_observation"),
+                (["甲", "甲"], "balanced", 19, "inline_observation"),
                 (["甲"], "compact", 18, "row_observation"),
                 (["甲", "乙"], "compact", 18, "row_observation"),
                 (["甲", None], "compact", 16, "observation"),
                 (["甲", "乙", "甲"], "compact", 16, "observation"),
                 ([], "compact", 16, "observation"),
-                (["甲", "乙"], None, 16, "observation"),
+                (["甲", "乙"], None, 19, "inline_observation"),
                 (["甲", "乙"], "guarded", 16, "observation"),
                 (["甲", "乙"], "anchored", 17, "compact_observation"),
                 (["甲", "乙"], "adaptive", 11, "observation"),
@@ -161,8 +181,46 @@ class VisionTests(unittest.TestCase):
                 self.assertTrue(result["ok"], result["error"])
                 self.assertEqual(result["prompt_version"], f"local-vl-v{version}")
                 self.assertEqual(result["request_settings"].get("compact_rows", False), version == 18)
+                self.assertEqual(result["request_settings"].get("inline_edges", False), version == 19)
+                self.assertEqual(result["request_settings"].get("player_rows", False), version == 20)
                 self.assertEqual(local.options[0]["response_format"]["json_schema"]["name"], fmt)
         self.assertEqual(self.client.messages, [])
+
+    def test_balanced_and_guarded_send_identical_pixels_and_instructions(self):
+        from guanyi.ai.llamacpp import LlamaCppVisionClient
+
+        rows = [{"index": i, "candidate": {"name": "同名", "coverage": .2, "inliers": 16}}
+                for i in range(2)]
+        response = LlmResult(ok=True, text=json.dumps(valid_observation()), model="test", finish_reason="stop")
+        service = VisionService(client=self.client, local_client=LlamaCppVisionClient())
+        with patch("guanyi.app.vision_service.match_monsters", return_value={"rows": rows, "templates": 1}), \
+                patch("guanyi.app.vision_service.intent_detail", return_value=[]), \
+                patch("guanyi.app.vision_service.verify_enemy_rows", return_value=None) as check_rows, \
+                patch("guanyi.app.vision_service.read_enemy_intents", return_value={"checked": 0}) as check_intents, \
+                patch("guanyi.ai.llamacpp._local_chat", return_value=response) as send:
+            for mode, points, version in [("guarded", 16, 16), ("balanced", 16, 19), ("balanced", 11, 20)]:
+                rows[0]["candidate"]["inliers"] = points
+                result = service.recognize(self.image, save=False, game="sts2", backend="local", local_review=mode)
+                self.assertTrue(result["ok"], result.get("error"))
+                self.assertEqual(result["prompt_version"], f"local-vl-v{version}")
+            self.assertEqual(check_rows.call_count, 3)
+            self.assertEqual(check_intents.call_count, 3)
+            self.assertTrue(all(c.kwargs["check_escape"] for c in check_intents.call_args_list))
+        requests = [dict(call.args[0]) for call in send.call_args_list]
+        self.assertEqual(len({r.pop("grammar") for r in requests}), 3)
+        self.assertEqual(requests, [requests[0]] * 3)
+        self.assertFalse(self.client.messages)
+
+    def test_balanced_cli_is_local_only_for_window_and_import(self):
+        from contextlib import redirect_stderr
+        from guanyi.cli import build_parser, main
+
+        parser = build_parser()
+        for args in (["vision", "--image", "frame.png"], ["windows", "--recognize"]):
+            self.assertEqual(parser.parse_args([*args, "--local-review", "balanced"]).local_review, "balanced")
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                main([*args, "--backend", "cloud", "--local-review", "balanced"])
+            self.assertEqual(error.exception.code, 2)
 
     def test_local_vision_failure_never_falls_back_to_cloud(self):
         self.service.local_client = FakeClient(LlmResult(ok=False, error={"code":"network_error"}))

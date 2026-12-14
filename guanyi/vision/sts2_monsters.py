@@ -201,17 +201,23 @@ def match_monsters(frame, gallery, index_file=None):
     return result
 
 
+def _strong_candidate(row):
+    candidate = row.get("candidate") or {}
+    return (bool(candidate.get("name")) and candidate.get("coverage", 0) >= _NORMAL_COVERAGE
+            and candidate.get("inliers", 0) >= _STRONG_INLIERS)
+
+
 def supports_compact_rows(matches):
-    """A formatting hint only: never prescribe how many enemies to transcribe."""
-    names = set()
-    for row in matches["rows"]:
-        candidate = row.get("candidate") or {}
-        name = candidate.get("name")
-        if (not name or name in names or candidate.get("coverage", 0) < _NORMAL_COVERAGE
-                or candidate.get("inliers", 0) < _STRONG_INLIERS):
-            return False
-        names.add(name)
-    return bool(names)
+    """The tight v18 format additionally requires distinct identities."""
+    rows = matches["rows"]
+    return (bool(rows) and all(map(_strong_candidate, rows))
+            and len({r["candidate"]["name"] for r in rows}) == len(rows))
+
+
+def supports_inline_edges(matches):
+    """Use the gentler layout only for well-located groups, including duplicates."""
+    rows = matches["rows"]
+    return len(rows) >= 2 and all(map(_strong_candidate, rows))
 
 
 def apply_monster_names(obs, matches):

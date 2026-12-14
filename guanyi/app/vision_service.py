@@ -16,7 +16,7 @@ from ..vision.schema import ObservationError, observation_response_format, obser
 from ..vision.profiles import apply_rules, apply_intent_tooltips, load_references
 from ..vision.sts2_icons import match_status_icons, apply_icon_matches, icon_hint, status_detail
 from ..vision.sts2_monsters import (match_monsters, apply_monster_names, monster_hint, intent_detail,
-                                    read_enemy_intents, supports_compact_rows)
+                                    read_enemy_intents, supports_compact_rows, supports_inline_edges)
 from ..vision.status_counters import read_status_counters
 from ..vision.card_upgrades import verify_card_upgrades
 from ..vision.hand_slots import verify_hand_slots
@@ -53,6 +53,8 @@ class VisionService:
         'guarded' also aligns adjacent or shielded bars and checks contradictory
         escape and hand slot readings; 'anchored' adds detailed template checks.
         'compact' experiments with tighter first-pass JSON under guarded review.
+        'balanced' trims player/card line breaks with complete visual candidates,
+        extending this to other rows only for well-located enemy groups.
         """
         if backend not in ("local", "cloud"):
             raise ValueError("请选择本地或云端识图")
@@ -62,10 +64,10 @@ class VisionService:
         local = backend == "local"
         if local_review is None:
             local_review = config.STS2_LOCAL_REVIEW
-        elif not local or local_review not in ("full", "adaptive", "guarded", "anchored", "compact"):
-            raise ValueError("本地识图复核模式须为 full、adaptive、guarded、anchored 或 compact，不能用于云端")
+        elif not local or local_review not in ("full", "adaptive", "guarded", "anchored", "compact", "balanced"):
+            raise ValueError("本地识图复核模式须为 full、adaptive、guarded、anchored、compact 或 balanced，不能用于云端")
         anchored = local_review == "anchored"
-        guarded = local_review in ("guarded", "anchored", "compact")
+        guarded = local_review in ("guarded", "anchored", "compact", "balanced")
         adaptive = guarded or local_review == "adaptive"
         if cloud_gallery is None and not local and game in ("sts2", "auto"):
             # Keep native pixels before title detection. Only a resolved STS2 frame uses them.
@@ -184,7 +186,16 @@ class VisionService:
                     elif adaptive:
                         record["prompt_version"] = "local-vl-v16" if guarded else "local-vl-v11"
             options = {"response_format": observation_response_format()} if local else {}
-            if local and local_review == "compact" and monsters and supports_compact_rows(monsters):
+            if local and local_review == "balanced" and monsters and monsters["rows"]:
+                if supports_inline_edges(monsters):
+                    options["response_format"]["json_schema"]["name"] = "inline_observation"
+                    record["request_settings"]["inline_edges"] = True
+                    record["prompt_version"] = "local-vl-v19"
+                elif all((row.get("candidate") or {}).get("name") for row in monsters["rows"]):
+                    options["response_format"]["json_schema"]["name"] = "player_observation"
+                    record["request_settings"]["player_rows"] = True
+                    record["prompt_version"] = "local-vl-v20"
+            elif local and local_review == "compact" and monsters and supports_compact_rows(monsters):
                 options["response_format"]["json_schema"]["name"] = "row_observation"
                 record["request_settings"]["compact_rows"] = True
                 record["prompt_version"] = "local-vl-v18"

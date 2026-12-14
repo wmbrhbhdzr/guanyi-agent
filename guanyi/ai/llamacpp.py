@@ -95,8 +95,14 @@ def _server_timings(result):
         return {}
     valid = {key: value for key in ("prompt_ms", "predicted_ms", "predicted_per_second")
              if type(value := timings.get(key)) in (int, float) and 0 <= value < math.inf}
+    # Use the server's own output count when measuring draft coverage, not
+    # the combined token usage after follow-up vision requests.
+    predicted = timings.get("predicted_n")
+    if type(predicted) is int and predicted >= 0:
+        valid["predicted_n"] = predicted
     draft, accepted = timings.get("draft_n"), timings.get("draft_n_accepted")
-    if type(draft) is int and type(accepted) is int and 0 <= accepted <= draft:
+    if (type(draft) is int and type(accepted) is int and 0 <= accepted <= draft
+            and accepted <= valid.get("predicted_n", math.inf)):
         valid.update(draft_n=draft, draft_n_accepted=accepted)
     return valid
 

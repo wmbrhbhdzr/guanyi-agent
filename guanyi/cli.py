@@ -348,8 +348,9 @@ def build_parser():
     p.add_argument("--tools", action="store_true", help="只列出工具白名单与参数 Schema")
     p.set_defaults(func=cmd_agent)
 
-    review_choices = ("guarded", "anchored", "compact")
-    review_help = "本地 STS2：guarded 常规识图，anchored 精读，compact 紧凑初读实验（不适用时沿用常规格式）"
+    review_choices = ("guarded", "anchored", "compact", "balanced")
+    review_help = ("本地 STS2：balanced 默认，按外形匹配情况简化换行；guarded 固定 v16，"
+                   "anchored 精读，compact 紧凑初读实验")
     p = sub.add_parser("vision", help="识别指定游戏截图，输出结构化局面（会请求模型）")
     p.add_argument("--image", required=True, help="只包含游戏画面的本地图片路径")
     p.add_argument("--timeout", type=float, default=60.0, help="含重试的最长等待，默认60秒")

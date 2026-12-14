@@ -66,6 +66,37 @@ class LocalVisionGrammarTests(unittest.TestCase):
         self.assertNotIn(r'"\n"?', grammar)
         self.assertIn('"-"?', grammar)
 
+    def test_inline_edges_only_change_nested_object_boundaries(self):
+        fmt = observation_response_format()
+        baseline = self.request(fmt)["grammar"]
+        fmt["json_schema"]["name"] = "inline_observation"
+        inline = self.request(fmt)["grammar"]
+        expected = []
+        for line in baseline.splitlines():
+            if '::= "{"' in line and r'"\"scene\""' not in line:
+                line = line.replace(r'"{" "\n"?', '"{" ').replace(r'"\n"? "}"', ' "}"')
+            expected.append(line)
+        self.assertNotEqual(inline, baseline)
+        self.assertEqual(inline.splitlines(), expected)
+        fmt["json_schema"]["schema"]["properties"]["turn"]["multipleOf"] = 2
+        self.assertEqual(self.request(fmt)["response_format"], fmt)
+
+    def test_player_layout_shares_only_player_and_card_braces_with_inline(self):
+        fmt = observation_response_format()
+
+        def rules(name):
+            fmt["json_schema"]["name"] = name
+            return self.request(fmt)["grammar"].splitlines()
+
+        standard = rules("observation")
+        inline = rules("inline_observation")
+        player = rules("player_observation")
+        changed = [i for i, line in enumerate(standard) if r'"\"energy\""' in line or r'"\"cost\""' in line]
+        self.assertEqual(len(changed), 2)
+        self.assertNotEqual(player, standard)
+        self.assertNotEqual(player, inline)
+        self.assertEqual(player, [inline[i] if i in changed else line for i, line in enumerate(standard)])
+
     def test_native_format_for_upgrade_and_unknown_constraint(self):
         fmt = observation_response_format()
         fmt["json_schema"]["name"] = "card_upgrade_check"

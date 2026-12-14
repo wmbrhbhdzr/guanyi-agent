@@ -13,7 +13,8 @@ from PIL import Image, ImageDraw
 from guanyi.ai.llm_client import LlmResult
 from guanyi.vision.images import prepare_image
 from guanyi.vision.sts2_monsters import (BUNDLED, apply_monster_names, match_monsters, monster_hint,
-                                          intent_detail, read_enemy_intents, supports_compact_rows)
+                                          intent_detail, read_enemy_intents, supports_compact_rows,
+                                          supports_inline_edges)
 from scripts.sync_sts2_monsters import sync
 from test_vision import FakeClient
 
@@ -89,6 +90,15 @@ class MonsterGalleryTests(unittest.TestCase):
         self.assertNotIn("1234", hint)
         self.assertNotIn("敌人1", monster_hint({"rows": rows}))
         self.assertFalse(monster_hint({"rows": rows[:1]}, keep_slots=True))
+
+    def test_inline_edges_allow_repeats_but_require_two_strong_candidates(self):
+        hit = {"name": "同名", "coverage": .025, "inliers": 12}
+        rows = [{"candidate": hit}, {"candidate": hit.copy()}]
+        self.assertTrue(supports_inline_edges({"rows": rows}))
+        self.assertFalse(supports_compact_rows({"rows": rows}))
+        self.assertFalse(supports_inline_edges({"rows": rows[:1]}))
+        for weak in (None, {}, dict(hit, name=""), dict(hit, coverage=.024), dict(hit, inliers=11)):
+            self.assertFalse(supports_inline_edges({"rows": [*rows, {"candidate": weak}]}))
 
     def test_card_intent_uses_only_its_own_count_in_the_existing_batch(self):
         from guanyi.ai.vision_grammar import vision_output_format

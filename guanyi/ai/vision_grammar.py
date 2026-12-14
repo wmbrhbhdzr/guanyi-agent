@@ -17,9 +17,14 @@ def _literal(value):
     return json.dumps(json.dumps(value, ensure_ascii=False), ensure_ascii=False)
 
 
+_MULTILINE = {"observation", "row_observation", "inline_observation", "player_observation"}
+_SUPPORTED = _MULTILINE | {"compact_observation", "enemy_intent_check", "visible_counters", "hand_slot_check"}
+
+
 class _Grammar:
-    def __init__(self, multiline, *, compact_rows=False):
-        self.compact_rows = compact_rows
+    def __init__(self, layout):
+        self.layout = layout
+        multiline = layout in _MULTILINE
         self.edge = r'"\n"?' if multiline else ""
         self.comma = r'"," (" " | "\n")?' if multiline else '"," " "?'
         self.rules = {}
@@ -84,10 +89,16 @@ class _Grammar:
             raise ValueError("Expected required fields followed by optional fields")
         # Keep line breaks between array entries and top-level sections. Only
         # remove structural whitespace inside records, never inside strings.
-        tight = self.compact_rows and not root
+        tight = self.layout == "row_observation" and not root
         colon = '":"' if tight else '":" " "?'
         comma = '","' if tight else self.comma
-        edge = "" if tight else self.edge
+        # Share the player and card layout across fights, but keep the
+        # original braces for enemies and status items in player-only mode.
+        player_row = self.layout == "player_observation" and (
+            "max_energy" in properties or "upgraded" in properties
+        )
+        inline = not root and (tight or player_row or self.layout == "inline_observation")
+        edge = "" if inline else self.edge
         fields = []
         for index, (key, child) in enumerate(properties.items()):
             field = f'{_literal(key)} {colon} {self.value(child)}'
@@ -103,12 +114,8 @@ def vision_output_format(response_format):
     """Keep native schema constraints for other requests or an unhandled schema revision."""
     spec = response_format.get("json_schema", {})
     name = spec.get("name")
-    if response_format.get("type") == "json_schema" and name in {
-        "observation", "compact_observation", "row_observation",
-        "enemy_intent_check", "visible_counters", "hand_slot_check",
-    }:
-        grammar = _Grammar(multiline=name in ("observation", "row_observation"),
-                           compact_rows=name == "row_observation")
+    if response_format.get("type") == "json_schema" and name in _SUPPORTED:
+        grammar = _Grammar(name)
         try:
             root = grammar.value(spec["schema"], root=True)
         except (KeyError, ValueError):
