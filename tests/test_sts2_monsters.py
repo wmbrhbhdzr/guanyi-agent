@@ -8,12 +8,15 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import cv2
+import numpy as np
 from PIL import Image, ImageDraw
 
 from guanyi.ai.llm_client import LlmResult
+from guanyi.vision import sts2_monsters as monsters
 from guanyi.vision.images import prepare_image
 from guanyi.vision.sts2_monsters import (BUNDLED, apply_monster_names, match_monsters, monster_hint,
-                                          intent_detail, read_enemy_intents, supports_compact_rows,
+                                          intent_detail, intent_hint, read_enemy_intents, supports_compact_rows,
                                           supports_inline_edges)
 from scripts.sync_sts2_monsters import sync
 from test_vision import FakeClient
@@ -54,6 +57,185 @@ class MonsterGalleryTests(unittest.TestCase):
         self.image.paste(icon,(580,207),icon)
         ImageDraw.Draw(self.image).rectangle((560,155,710,307), fill="#29251d")
         self.assertIsNone(self.match()["rows"][0]["candidate"])
+
+    def test_outline_requires_the_center_and_a_pose_that_fits_the_slot(self):
+        # Perfect descriptor pairs at distinct positions, independent of gallery art.
+        pts = np.float32([(x, y) for x in (10, 35, 65, 90) for y in (10, 50, 90)])
+        desc = np.eye(len(pts), 128, dtype=np.float32)
+        neighbors = monsters._neighbors(desc, desc)
+
+        def fit(coords, width):
+            template = ("shape", "mark", (100, 100), coords, desc)
+            return monsters._candidate(template, coords + np.float32([580, 212]), neighbors,
+                                       [580, 320], 540, outline_width=width)
+
+        self.assertEqual(fit(pts, 120)["inliers"], 12)
+        self.assertIsNone(fit(pts, 90))
+        left = pts * np.float32([.5, 1])
+        self.assertIsNotNone(fit(left, None))  # Still counts against a rival.
+        self.assertIsNone(fit(left, 120))
+
+    def test_batched_neighbors_match_individual_queries_and_do_not_pool_votes(self):
+        rng = np.random.default_rng(424)
+        observed = rng.random((32, 128), dtype=np.float32)
+        # Unequal variants, tied distances, duplicates, and a point near the cutoff.
+        observed[:2] = 0
+        observed[1, 0] = 1.76
+        samples = [observed[[0, 1, 2, 3, 4, 5, 6]], observed[3:15], observed[[3, 3, 4, 5]]]
+        samples[0][0, 0] = .76
+        batch = monsters._neighbors(np.concatenate(samples), observed)
+        matcher = cv2.BFMatcher(cv2.NORM_L2)
+        start = 0
+        for variant in samples:
+            expected = matcher.knnMatch(variant, observed, k=2)
+            for i, (first, second) in enumerate(expected, start):
+                self.assertEqual(batch[0][i], first.distance)
+                self.assertEqual(batch[1][i], first.trainIdx)
+                self.assertEqual(batch[2][i], first.distance < .76 * second.distance)
+            start += len(variant)
+        points = np.float32([(x, y) for x in (10, 35, 65, 90) for y in (10, 50, 90)])
+        positions = np.zeros((32, 2), np.float32)
+        positions[3:15] = points + np.float32([580, 212])
+        middle = ("shape", "mark", (100, 100), points, samples[1])
+        hit = monsters._candidate(middle, positions, batch, (580, 320), 540, offset=len(samples[0]))
+        self.assertEqual(hit["inliers"], 12)
+        last = ("part", "piece", (100, 100), points[:4], samples[2])
+        self.assertIsNone(monsters._candidate(last, positions, batch, (580, 320), 540,
+                                              offset=len(samples[0]) + len(samples[1])))
+
+    def test_refinement_preserves_rival_votes_and_only_suggests_a_name(self):
+        entries = json.loads((BUNDLED / "references.json").read_text(encoding="utf-8"))
+        first, rival = [e for e in entries if e.get("kind") != "power"][:2]
+        a, b = first["id"], rival["id"]
+        row = {"anchor": [590, 320], "roi": [545, 30, 734, 320]}
+        hits = [{"id": a, "inliers": 12}, {"id": b, "inliers": 11}]
+
+        def refine(support):
+            return monsters._refine_identity(self.root / "missing.json", 0, support, hits,
+                                             None, np.eye(8, 128, dtype=np.float32), row, 540)
+
+        with patch.object(monsters, "_outline_features", side_effect=AssertionError("not shortlisted")):
+            self.assertIsNone(refine({a: 90, b: 100}))  # No clear lead.
+            self.assertIsNone(refine({a: 100, b: 50}))  # A different leader.
+
+        short = {a: 60, b: 150, "other": 120}
+        winner = {"id": a, "name": first["name"], "inliers": 18, "coverage": .4,
+                  "center": [630, 230], "top_center": [630, 140]}
+        with patch.object(monsters, "_candidate", side_effect=[dict(winner, inliers=14), None,
+                                                              winner, {"id": b, "inliers": 15},
+                                                              winner, None]) as match:
+            self.assertIsNone(refine(short))  # Original runner still too close.
+            self.assertIsNone(refine(short))  # Stronger runner on the new pixels.
+            hit, runner = refine(short)
+        self.assertEqual(runner, 11)
+        self.assertEqual([call.args[0][0] for call in match.call_args_list], [a, b] * 3)
+        self.assertTrue(hit["identity_only"])
+        self.assertNotIn("top_center", hit)
+        self.assertNotIn("center", hit)
+        rows = [{"index": 0, "candidate": hit}, {"index": 1, "candidate": dict(winner, name="other")}]
+        self.assertIn(first["name"], monster_hint({"rows": rows}))
+        self.assertFalse(supports_inline_edges({"rows": rows}))
+        self.assertFalse(supports_compact_rows({"rows": rows}))
+
+    def test_independent_parts_must_agree_on_one_bar_with_strong_mutual_matches(self):
+        # Synthetic geometry only. Two separately translated halves of a 100 px sprite.
+        points = np.float32([(x, y) for x in (10, 20, 30, 70, 80, 90) for y in (10, 30, 50, 70)])
+        features = np.eye(len(points), 128, dtype=np.float32)
+        template = ("sprite", "外形", (100, 100), points, features)
+        row = {"roi": [440, 30, 700, 320], "anchor": [480, 320], "span": [480, 640]}
+
+        def match(shift, bar=row, descriptors=features):
+            seen = points + np.float32([500, 205])
+            seen[12:] += shift
+            return monsters._articulated_identity(template, seen, descriptors, bar, 540,
+                                                   monsters._neighbors(features, descriptors))
+
+        found = match([0, 15])
+        self.assertEqual(sorted(found["part_inliers"]), [12, 12])
+        self.assertTrue(found["identity_only"])
+        self.assertNotIn("center", found)
+        self.assertNotIn("top_center", found)
+        self.assertIsNone(match([0, 0]))  # A single patch cannot vote twice.
+        self.assertIsNone(match([35, 0]))  # Projected centres disagree.
+        self.assertIsNone(match([0, 15], dict(row, span=[480, 580])))  # Points on another bar.
+        self.assertIsNone(match([0, 15], descriptors=features * .6))  # Only relatively close.
+        duplicates = features.copy()
+        duplicates[12:] = duplicates[:12]
+        self.assertIsNone(match([0, 15], descriptors=duplicates))
+
+    def test_partial_name_rejected_for_shared_art_or_incomplete_gallery(self):
+        index = self.root / "index.json"
+        index.write_text(json.dumps({"revision": "test", "entries": [{"id": "A"}, {"id": "B"}]}))
+        stamp = index.stat().st_mtime_ns
+        pairs = np.eye(18, 128, dtype=np.float32)
+        first = [("A", "甲", (64, 64), None, pairs)]
+        near = [("B", "乙", (64, 64), None, pairs.copy())]
+        other = [("B", "乙", (64, 64), None, np.roll(pairs, 40, axis=1))]
+        for group, expected in [([first, near], False), ([first], False), ([first, other], True)]:
+            with patch.object(monsters, "_load", return_value=("test", group)):
+                monsters._distinct_sprite.cache_clear()
+                self.assertEqual(monsters._distinct_sprite(index, stamp, "A"), expected)
+                self.assertFalse(monsters._distinct_sprite(index, stamp+1, "A"))
+                self.assertFalse(monsters._distinct_sprite(index, 0, "A"))
+        monsters._distinct_sprite.cache_clear()
+
+    def test_post_candidate_never_primes_a_model_or_overwrites_visible_text(self):
+        hit = {"name": "仅局部匹配", "identity_only": True, "part_inliers": [12, 13]}
+        first = {"index": 0, "candidate": {"name": "甲"}}
+        second = {"index": 1, "candidate": None, "post_candidate": hit}
+        before = {"rows": [first, {"index": 1, "candidate": None}]}
+        matches = {"rows": [first, second]}
+        for keep in (False, True):
+            self.assertEqual(monster_hint(matches, keep_slots=keep), monster_hint(before, keep_slots=keep))
+        self.assertFalse(supports_compact_rows(matches))
+        self.assertFalse(supports_inline_edges(matches))
+        for name, tips, index, expected in [(None, [], 1, hit["name"]), ("悬停本名", [], 1, "悬停本名"),
+                                             (None, [{"title": "悬停"}], 1, None), (None, [], 2, None)]:
+            row = dict(second, index=index)
+            enemy = {"name": name, "intent": "攻击", "intent_damage": 8, "intent_hits": 2}
+            obs = {"scene": "combat", "enemies": [{"name": "甲"}, enemy], "tooltips": tips}
+            apply_monster_names(obs, {"rows": [first.copy(), row]})
+            self.assertEqual(enemy, {"name": expected, "intent": "攻击", "intent_damage": 8, "intent_hits": 2})
+            self.assertEqual(bool(row.get("applied")), expected == hit["name"])
+            self.assertEqual(bool(row.get("conflict")), name == "悬停本名")
+
+    def test_post_candidate_is_auditable_without_sending_it_or_rewriting_raw_answer(self):
+        from guanyi.app.vision_service import VisionService
+        from test_vision import valid_observation
+
+        path = self.root / "test.png"
+        self.image.save(path)
+        reply = valid_observation()
+        reply["enemies"][0]["name"] = None
+        model = FakeClient(LlmResult(ok=True, text=json.dumps(reply), finish_reason="stop"))
+        hit = {"name": "局部外形名", "identity_only": True, "part_inliers": [12, 13]}
+        row = {"index": 0, "candidate": None, "post_candidate": hit}
+        with patch("guanyi.app.vision_service.match_monsters", return_value={"rows": [row], "templates": 2}):
+            rec = VisionService(client=model).recognize(path, game="sts2", backend="cloud", save=False)
+        self.assertTrue(rec["ok"], rec["error"])
+        self.assertEqual(len(model.messages), 1)
+        self.assertNotIn(hit["name"], json.dumps(model.messages, ensure_ascii=False))
+        self.assertEqual(json.loads(rec["raw_response"]), reply)
+        self.assertEqual(rec["observation"]["enemies"][0]["name"], hit["name"])
+        self.assertEqual(rec["monster_gallery"]["rows"][0]["post_candidate"], hit)
+        self.assertEqual(rec["status"], "partial")
+        self.assertTrue(any("敌人1" in w and hit["name"] in w for w in rec["warnings"]))
+
+    def test_missing_outline_rival_cannot_promote_a_candidate(self):
+        entries = json.loads((BUNDLED / "references.json").read_text(encoding="utf-8"))
+        first, rival = [e for e in entries if e.get("kind") != "power"][:2]
+        directory = self.root / "assets"
+        directory.mkdir()
+        for e in (first, rival):
+            (directory / e["file"]).write_bytes((BUNDLED / e["file"]).read_bytes())
+        index = self.root / "manifest.json"
+        index.write_text(json.dumps({"entries": [first, rival], "revision": "test"}), encoding="utf-8")
+        stamp = index.stat().st_mtime_ns
+        self.assertEqual(len(monsters._load(index, stamp)[1]), 2)
+        (directory / rival["file"]).write_bytes(b"corrupt")
+        with patch.object(monsters, "_candidate", side_effect=AssertionError("incomplete shortlist")):
+            self.assertIsNone(monsters._refine_identity(index, stamp, {first["id"]: 10, rival["id"]: 40},
+                                                       [], None, None, {}, 540))
 
     def test_conflict_and_ambiguous_slots_preserve_observed_name(self):
         result = {"rows":[{"candidate":{"id":"EXOSKELETON","name":"外骨骼虫"}}]}
@@ -134,6 +316,41 @@ class MonsterGalleryTests(unittest.TestCase):
                                {"rows":rows[:1]}, client, time.monotonic()-1, None, check_escape=True)
         self.assertEqual(r["error"], "timeout")
         self.assertEqual(r["items"]["E1"]["resolved"], [None]*3)
+
+    def test_intent_hints_group_shapes_without_copying_values_or_closing_gaps(self):
+        draw = ImageDraw.Draw(self.image)
+        for x, digits in [(0, "17"), (200, ""), (400, "8"), (600, "5")]:
+            draw.rounded_rectangle((x+75, 43, x+102, 80), radius=4, fill=(139, 94, 205))
+            draw.text((x+53, 67), digits, fill="white", font_size=18)
+        # A second, red symbol makes ownership of the last white number uncertain.
+        draw.line((728, 41, 751, 70), fill="red", width=7)
+        path = self.root / "cards.png"
+        self.image.save(path)
+        frame = prepare_image(path, keep_source=True)
+        rows = [{"index": 0}] + [dict(index=i+1, intent_source_box=(i*200, 0, i*200+200, 142))
+                                 for i in range(4)]
+        self.assertEqual(intent_hint(frame, {"rows": rows, "alignment": "ambiguous"}), "")
+        hint = intent_hint(frame, {"rows": rows})
+        self.assertIn("敌人2、4：", hint)
+        self.assertEqual(hint.count("添加状态牌×N"), 1)
+        self.assertNotIn("17", hint)
+        self.assertEqual([r.get("intent_hint") for r in rows], [None, "card_count", None, "card_count", None])
+
+    def test_intent_hint_needs_a_loop_not_just_red_or_a_partial_arc(self):
+        draw = ImageDraw.Draw(self.image)
+        for x in (0, 200, 400):
+            draw.ellipse((x+70, 42, x+95, 68), outline="red", width=7)
+            draw.rectangle((x+84, 56, x+106, 65), fill="red")
+        draw.text((255, 65), "9", fill="white", font_size=20)
+        draw.rectangle((468, 41, 498, 53), fill="black")
+        draw.rectangle((670, 42, 705, 74), fill="red")
+        path = self.root / "red-shapes.png"
+        self.image.save(path)
+        frame = prepare_image(path)
+        rows = [dict(index=i, intent_source_box=(i*200, 0, i*200+200, 142)) for i in range(4)]
+        self.assertEqual(intent_hint(frame, {"rows": rows[1:]}), "")
+        self.assertIn("敌人1：若是无白字", intent_hint(frame, {"rows": rows}))
+        self.assertEqual([r.get("intent_hint") for r in rows], ["loop", None, None, None])
 
     def test_intent_strip_uses_native_pixels_and_keeps_unmatched_enemy_index_gap(self):
         path = self.root/"large.png"
@@ -238,6 +455,71 @@ class MonsterGalleryTests(unittest.TestCase):
         self.assertEqual(row["resolved"], [enemies[1][k] for k in ("intent", "intent_damage", "intent_hits")])
         return row
 
+    def test_arrow_check_uses_relative_colour_only_for_a_corresponding_description(self):
+        for colour, matches in [((69, 144, 173), True), ((40, 170, 110), False), ((30, 90, 200), False)]:
+            with self.subTest(colour=colour):
+                image = Image.new("RGB", (200, 142))
+                ImageDraw.Draw(image).polygon([(90, 40), (108, 58), (98, 58), (98, 76),
+                                               (82, 76), (82, 58), (72, 58)], fill=colour)
+                self.assertEqual(monsters._single_icon_shape(image, "up_arrow", above_sprite=True), matches)
+                self.assertFalse(monsters._single_icon_shape(image, "up_arrow"))  # Local skip threshold unchanged.
+                self.assertFalse(monsters._single_icon_shape(image, "down_arrow", above_sprite=True))
+                self.assertFalse(monsters._single_icon_shape(image.crop((0, 40, 200, 142)), "up_arrow", above_sprite=True))
+
+    def test_first_pass_requires_an_isolated_matching_arrow_without_numbers(self):
+        draw = ImageDraw.Draw(self.image)
+        for x in (0, 200, 400, 600):
+            draw.polygon([(x+85, 42), (x+107, 42), (x+107, 63), (x+115, 63),
+                          (x+115, 69), (x+96, 85), (x+77, 69), (x+77, 63), (x+85, 63)],
+                         outline="red", width=2)
+        draw.rectangle((221, 45, 245, 70), fill="orange")
+        draw.text((455, 70), "8", fill="white", font_size=18)
+        draw.rectangle((672, 40, 725, 88), fill="red")  # Right colour, wrong shape.
+        path = self.root / "arrow.png"
+        self.image.save(path)
+        frame = prepare_image(path, keep_source=True)
+        rows = [dict(index=i, applied=True, intent_source_box=(i*200, 0, i*200+200, 142)) for i in range(4)]
+        matches = {"rows": rows}
+        intent_hint(frame, matches)
+        self.assertEqual([r.get("intent_hint") for r in rows], ["down_arrow"] * 3 + [None])
+        rows[-1]["intent_hint"] = "down_arrow"  # A false candidate alone cannot change a field.
+        enemies = [dict(intent="红色向下箭头", intent_damage=None, intent_hits=None) for _ in rows]
+        obs = {"scene": "combat", "enemies": enemies}
+        changes = monsters.check_first_pass_intents(frame, obs, matches)
+        self.assertEqual([x["field"] for x in changes], ["enemies[0].intent"])
+        self.assertEqual([e["intent"] for e in enemies], ["减益"] + ["红色向下箭头"] * 3)
+
+    def test_first_pass_preserves_existing_labels_numbers_and_uncertain_locations(self):
+        row = dict(index=0, applied=True, intent_source_box=(0, 0, 200, 142), intent_hint="down_arrow")
+        for text, extra, location, tips in [
+            ("红色向下箭头，减益", {}, {}, []), ("攻击+红色向下箭头", {}, {}, []), (None, {}, {}, []),
+            ("红色向下箭头", {"intent_hits": 1}, {}, []), ("红色向下箭头", {"intent_damage": 0}, {}, []),
+            ("红色向下箭头", {}, {"applied": False}, []), ("红色向下箭头", {}, {"conflict": True}, []),
+            ("红色向下箭头", {}, {"intent_locator": "vivid_fallback"}, []),
+            ("红色向下箭头", {}, {"candidate": {"identity_only": True}}, []),
+            ("红色向下箭头", {}, {"index": 1}, []), ("红色向下箭头", {}, {}, [{"title": "攻势"}]),
+        ]:
+            with self.subTest(text=text, extra=extra, location=location, tips=tips):
+                enemy = dict(intent=text, **extra)
+                obs = {"scene": "combat", "enemies": [enemy], "tooltips": tips}
+                # No frame needed: reject ambiguous evidence before decoding pixels.
+                self.assertEqual(monsters.check_first_pass_intents(None, obs, {"rows": [{**row, **location}]}), [])
+                self.assertEqual(enemy, dict(intent=text, **extra))
+
+    def test_first_pass_shape_conflicts_only_warn_on_the_correct_row(self):
+        for hint, text, warn in [("loop", "添加状态牌", True), ("loop", "逃跑", False),
+                                 ("card_count", "卡牌减益", True), ("card_count", "添加状态牌×2", False),
+                                 ("down_arrow", "逃跑", True), ("down_arrow", "减益", False)]:
+            with self.subTest(hint=hint, text=text):
+                rows = [dict(index=0), dict(index=1, intent_source_box=(0, 0, 200, 142), intent_hint=hint)]
+                enemies = [dict(intent="攻击"), dict(intent=text)]
+                obs = {"scene": "combat", "enemies": enemies}
+                for matches in ({"rows": rows, "alignment": "ambiguous"}, {"rows": rows[:1]}, {"rows": rows}):
+                    self.assertEqual(monsters.check_first_pass_intents(None, obs, matches), [])
+                    self.assertNotIn("intent_warning", rows[0])
+                    self.assertEqual("intent_warning" in rows[1], warn and matches == {"rows": rows})
+                    self.assertEqual(enemies[1], dict(intent=text))
+
     def test_red_down_arrow_ignores_white_sprite_but_not_an_adjacent_numbered_sword(self):
         draw = ImageDraw.Draw(self.image)
         for x in (0, 200):
@@ -250,6 +532,9 @@ class MonsterGalleryTests(unittest.TestCase):
         path = self.root / "down.png"
         self.image.save(path)
         rows = [dict(index=i, intent_source_box=(i*200, 0, i*200+200, 142)) for i in range(2)]
+        hint = intent_hint(prepare_image(path), {"rows": rows})
+        self.assertIn("敌人1：若是红色直向下箭头", hint)
+        self.assertNotIn("敌人2", hint)  # Compound attack: the sword owns its own number.
         for verdict, expected in [("debuff", "减益"), ("attack", None), ("escape", None)]:
             enemies = [dict(intent="逃跑", intent_damage=None, intent_hits=None) for _ in rows]
             answer = {"E1":{"icons":[verdict], "raw_text":"1"},

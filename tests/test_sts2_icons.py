@@ -54,7 +54,7 @@ class StatusGalleryTests(unittest.TestCase):
         bars = _health_bars(np.asarray(self.base, dtype=np.int16), anchored=True)
         self.assertEqual([(x, y) for x, y, _ in bars], [(455, 301), (547, 301), (690, 333)])
 
-    def test_guarded_locates_level_bars_but_leaves_cloud_and_legacy_layout_alone(self):
+    def test_cloud_and_local_share_level_bars_legacy_local_replay_opts_out(self):
         for x in (455, 547, 639):
             self.draw_row(x, 301, [])
         self.base.save(self.path)
@@ -63,23 +63,51 @@ class StatusGalleryTests(unittest.TestCase):
         with patch("guanyi.vision.sts2_icons.CACHE", self.path.parent), \
                 patch("guanyi.vision.sts2_monsters.CACHE", self.path.parent):
             for backend, opts, expected in (("local", {}, 3), ("local", {"local_review": "anchored"}, 3),
-                                             ("local", {"local_review": "adaptive"}, 1), ("cloud", {}, 1)):
+                                             ("local", {"local_review": "adaptive"}, 1), ("cloud", {}, 3)):
                 result = service.recognize(self.path, backend=backend, game="sts2", save=False, **opts)
                 self.assertTrue(result["ok"], result.get("error"))
                 self.assertEqual(len(result["monster_gallery"]["rows"]), expected)
+                self.assertEqual(result["request_settings"]["align_rows"], expected == 3)
                 self.assertNotIn("enemy_row_pass", result)  # no sprite matches
                 if expected == 3:
                     self.assertIn("识别 1，定位 3", result["summary"])
                     self.assertEqual(len(result["observation"]["enemies"]), 1)
         self.assertEqual(len(cloud.messages), 1)
 
-    def test_blue_rim_requires_two_edges_and_label_and_binds_block_to_the_correct_owner(self):
+    def draw_shield_fixture(self):
         draw = ImageDraw.Draw(self.base)
         for y in (300, 306):
             for x in (167, 229, 617, 679):
                 draw.line((x, y, x+35, y), fill="#a8d5ef")
         draw.text((202, 294), "3/9", fill="#fff6e2", font_size=13)
         self.base.save(self.path)
+
+    def test_shield_panel_keeps_the_same_pixels_in_both_first_reads(self):
+        # No icon template is required to see a shield. A second pair of lines without
+        # a central label is scenery, not another enemy. No extra cloud call is allowed.
+        self.draw_shield_fixture()
+        cloud, local = FakeClient(), FakeClient()
+        service = VisionService(client=cloud, local_client=local)
+        with patch("guanyi.vision.sts2_icons.CACHE", self.path.parent / "empty"):
+            for backend in ("cloud", "local"):
+                result = service.recognize(self.path, backend=backend, game="sts2", save=False)
+                self.assertTrue(result["ok"], result["error"])
+                self.assertIn("status", result["attached_crops"])
+                self.assertEqual(result["monster_gallery"]["rows"], [])
+                if backend == "cloud":
+                    self.assertEqual(result["attached_crops"], ["status"])
+                    self.assertFalse(any(k.endswith("_pass") for k in result))
+        self.assertEqual(len(cloud.messages), 1)
+
+        def images(client):
+            return [p["image_url"]["url"] for p in client.messages[0][1]["content"] if p["type"] == "image_url"]
+
+        self.assertEqual(len(images(cloud)), 2)
+        self.assertEqual(images(cloud), [images(local)[0], images(local)[-1]])
+        self.assertIn("ENERGY", json.dumps(cloud.messages[0]))
+
+    def test_blue_rim_requires_two_edges_and_label_and_binds_block_to_the_correct_owner(self):
+        self.draw_shield_fixture()
         frame = prepare_image(self.path)
         gallery = match_status_icons(frame, index_file=self.path.parent/"missing", anchored=True)
         self.assertEqual([(r["owner"], r["blue_rim"]) for r in gallery["rows"]], [("player", True)])
@@ -167,6 +195,59 @@ class StatusGalleryTests(unittest.TestCase):
         with patch("guanyi.vision.sts2_icons._templates", return_value=identical):
             row = match_status_icons(prepare_image(self.path))["rows"][0]
         self.assertEqual(row["matches"], [])
+
+    def test_subpixel_alignment_recovers_thin_strokes_but_not_a_tie(self):
+        from guanyi.vision import sts2_icons as icons
+
+        # A synthetic mark, not a shipped status or a screen-specific name. Each
+        # one-unit movement here is a third of a pixel on the matching grid.
+        icon = Image.new("RGBA", (114, 114))
+        draw = ImageDraw.Draw(icon)
+        for inset in (0, 16, 32):
+            draw.ellipse((inset, inset, 113-inset, 113-inset), outline="#f1cd3e", width=8)
+        variants = icons._build_variants(icon)
+        templates = {"mark": ("M", variants), "other": icons._templates(self.path.parent/"empty")["力量"]}
+        source = Image.new("RGB", (144, 144), "#302818")
+        icon.thumbnail((51, 51), Image.Resampling.LANCZOS)
+        source.paste(icon, (47, 47), icon)
+        pixels = np.asarray(source.resize((48, 48), Image.Resampling.LANCZOS)).astype(np.int16)
+        self.assertIsNone(icons._match(pixels, 24, 24, templates))
+        hit = icons._match(pixels, 24, 24, templates, source=source)
+        self.assertEqual(hit["id"], "M")
+        self.assertGreater(hit["initial_error"], icons.MAX_ERROR)
+        self.assertLessEqual(hit["error"], icons.MAX_ERROR)
+        self.assertLessEqual(hit["error"], .75 * hit["initial_error"])
+        self.assertGreaterEqual(hit["margin"], icons.MIN_MARGIN)
+        templates["duplicate"] = ("D", variants)
+        self.assertIsNone(icons._match(pixels, 24, 24, templates, source=source))
+
+    def test_resampling_rejects_marginal_improvement_and_both_kinds_of_competitor(self):
+        from guanyi.vision import sts2_icons as icons
+
+        source = Image.new("RGB", (128, 128), "#302818")
+        for before, after, rival_before, rival_after, gain, expected in [
+            (24, 17, 29, 28, 65, (17, 11)),
+            (24, 19, 29, 32, 65, None),  # Error reduction below 25%.
+            (24, 17, 25, 40, 65, None),  # Original rival still too close.
+            (24, 17, 29, 20, 65, None),  # Rival fits the new pixels too.
+            (24, 17, 29, 12, 65, None),  # Never swap the winner.
+            (24, 17, 29, 28, 10, None),  # Weak contrast on the new pixels.
+        ]:
+            scores = [(before, 60, "first", "A", "a"), (rival_before, 50, "second", "B", "b")]
+            def score(tile, samples):
+                return (after, gain) if samples == "a" else (rival_after, 50)
+            with self.subTest(scores=scores, after=after, rival_after=rival_after, gain=gain), \
+                    patch.object(icons, "_score_template", side_effect=score):
+                self.assertEqual(icons._refine_alignment(source, (64, 64), 32, 32, scores), expected)
+
+    def test_resampling_skips_ties_weak_contrast_and_native_scale(self):
+        from guanyi.vision import sts2_icons as icons
+
+        source = Image.new("RGB", (128, 128), "#302818")
+        with patch.object(source, "resize", side_effect=AssertionError("unneeded resampling")):
+            for size, gain, second in [((128, 128), 60, 30), ((64, 64), 20, 30), ((64, 64), 60, 24)]:
+                scores = [(24, gain, "first", "A", []), (second, 50, "second", "B", [])]
+                self.assertIsNone(icons._refine_alignment(source, size, 32, 32, scores))
 
     def test_shifted_recognized_status_does_not_leave_a_count_on_a_different_icon(self):
         for name, source, expected in [("爪牙", None, None), (None, None, 2), ("爪牙", "tooltip", 2)]:
@@ -474,27 +555,34 @@ class StatusGalleryTests(unittest.TestCase):
 
         rng = np.random.default_rng(17)
         pixels = rng.integers(0, 256, (43, 67, 3)).astype(np.float32)
-        # Different sample counts exercise the zero-weight padding in the index.
+        # Non-uniform lengths must not mix adjacent templates or change summation order.
         def variant(n):
             ys, xs = rng.integers(-10, 10, (2, n))
             rgb = rng.uniform(0, 255, (n, 3)).astype(np.float32)
             alpha = rng.uniform(.65, 1, (n, 1)).astype(np.float32)
             return ys, xs, rgb, alpha, ys, xs
 
-        variants = [variant(21), variant(45)]
+        variants = [variant(n) for n in (21, 45, 16, 139, 60, 33, 17)]
         templates = {str(i): (str(i), [v]) for i, v in enumerate(variants)}
-        _, indices, colors, transparency, weights, _ = icons._coarse_index(templates)
-        rgb = np.zeros((*weights.shape, 3), dtype=np.float32)
-        alpha = np.zeros((*weights.shape, 1), dtype=np.float32)
+        _, layout, colors, transparency, owners = icons._coarse_index(templates)
+        indices, _, slots, shape = layout
+        self.assertEqual(indices.size, sum(len(v[0]) for v in variants))
+        np.testing.assert_array_equal(owners, range(len(variants)))
+        self.assertEqual(shape, (len(variants), 139))
+        weights = np.zeros(shape, dtype=np.float32)
+        rgb = np.zeros((*shape, 3), dtype=np.float32)
+        alpha = np.zeros((*shape, 1), dtype=np.float32)
         for i, (y, x, fg, af, *_) in enumerate(variants):
+            weights[i, :len(y)] = 1.0 / (3 * len(y))
             rgb[i, :len(y)], alpha[i, :len(y)] = fg, af
+        np.testing.assert_array_equal(slots, np.flatnonzero(weights))
         for cx, cy in ((16, 16), (50, 26)):
             bg = np.median(pixels[cy + icons._OUTER_Y, cx + icons._OUTER_X], axis=0)
             refs = [alpha * np.minimum(255, rgb + boost) + (1 - alpha) * bg for boost in (0, 36)]
-            planes = [color + transparency * bg[:, None, None] for color in colors]
-            for actual, ref in zip(planes, refs, strict=True):
-                np.testing.assert_array_equal(actual, ref.transpose(2, 0, 1))
-            tiled = icons._coarse_errors(pixels, cx, cy, indices, weights, planes)
+            packed = [color + transparency * bg for color in colors]
+            for actual, ref in zip(packed, refs, strict=True):
+                np.testing.assert_array_equal(actual, ref[weights > 0])
+            tiled = icons._coarse_errors(pixels, cx, cy, layout, packed)
             # Reference implementation: gather all alignments in frame coordinates.
             ys, xs = np.zeros((2, *weights.shape), dtype=np.int32)
             for i, (y, x, *_) in enumerate(variants):

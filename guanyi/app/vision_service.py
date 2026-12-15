@@ -11,13 +11,14 @@ from ..agent.runtime import wait_call
 from ..ai.llm_client import LlmClient
 from ..ai.llamacpp import LlamaCppVisionClient
 from ..vision.images import ImageFrame, ImageInputError, prepare_image
-from ..vision.prompts import PROMPT_VERSION, build_messages
+from ..vision.prompts import PROMPT_VERSION, STS2_CLOUD_PROMPT_VERSION, build_messages
 from ..vision.schema import ObservationError, observation_response_format, observation_warnings, parse_observation, summarize_observation, annotate_tooltip_sources
 from ..vision.profiles import apply_rules, apply_intent_tooltips, load_references
 from ..vision.sts2_icons import match_status_icons, apply_icon_matches, icon_hint, status_detail
-from ..vision.sts2_monsters import (match_monsters, apply_monster_names, monster_hint, intent_detail,
-                                    read_enemy_intents, supports_compact_rows, supports_inline_edges)
-from ..vision.status_counters import read_status_counters
+from ..vision.sts2_monsters import (match_monsters, apply_monster_names, monster_hint, intent_detail, intent_hint,
+                                    check_first_pass_intents, read_enemy_intents, supports_compact_rows,
+                                    supports_inline_edges)
+from ..vision.status_counters import block_warnings, read_status_counters
 from ..vision.card_upgrades import verify_card_upgrades
 from ..vision.hand_slots import verify_hand_slots
 from ..vision.enemy_rows import verify_enemy_rows
@@ -159,7 +160,10 @@ class VisionService:
             gallery = monsters = None
             if use_gallery:
                 before_icons = time.monotonic()
-                gallery = match_status_icons(frame, anchored=anchored, align_rows=local and guarded)
+                # One bar layout for both providers. Only legacy local replays opt out.
+                align_rows = not local or guarded
+                record["request_settings"]["align_rows"] = align_rows
+                gallery = match_status_icons(frame, anchored=anchored, align_rows=align_rows)
                 before_monsters = time.monotonic()
                 if gallery is not None:
                     monsters = match_monsters(frame, gallery)
@@ -205,9 +209,11 @@ class VisionService:
                 # if the list of visual identities has gaps. Keep the original grammar then.
                 options["response_format"]["json_schema"]["name"] = "compact_observation"
                 record["request_settings"]["compact_observation"] = True
-            if use_gallery and not local:
-                record["request_settings"]["same_frame_crops"] = sorted(crops)
-                record["prompt_version"] = PROMPT_VERSION + "-gallery"
+            if game == "sts2" and not local:
+                record["prompt_version"] = STS2_CLOUD_PROMPT_VERSION
+                if use_gallery:
+                    record["request_settings"]["same_frame_crops"] = sorted(crops)
+                    record["prompt_version"] += "-gallery"
             if local or use_gallery:
                 record["reference_layout"] = "local_power_templates" if gallery is not None else "screenshot_only"
                 if monsters is not None:
@@ -230,6 +236,13 @@ class VisionService:
                             record["attached_crops"].append("status")
                     if hint:
                         messages[1]["content"].append({"type":"text","text":hint})
+                if not local and monsters is not None:
+                    before_hints = time.monotonic()
+                    hint = intent_hint(frame, monsters)
+                    record["gallery_timings"]["intent_hints_ms"] = round((time.monotonic() - before_hints) * 1000, 1)
+                    record["request_settings"]["intent_hints"] = bool(hint)
+                    if hint:
+                        messages[1]["content"].append({"type": "text", "text": hint})
             if cancel is not None and cancel.is_set():return finish()
             llm = wait_call(lambda: client.chat(messages, temperature=config.TEMPERATURE,
                             thinking=config.THINKING, max_tokens=config.MAX_TOKENS, timeout=timeout_s, deadline=deadline,cancel=cancel, **options),
@@ -320,6 +333,8 @@ class VisionService:
                             return finish()
                         _add_review_usage(record, intents)
                     record["normalizations"].extend(apply_intent_tooltips(observation))
+                elif not local:
+                    record["normalizations"].extend(check_first_pass_intents(frame, observation, monsters))
             if review_combat and guarded:
                 slots = verify_hand_slots(frame, observation["hand"], client, deadline, cancel, folder)
                 if slots:
@@ -354,6 +369,10 @@ class VisionService:
                 record["summary"] += "\n" + warning
             count = sum(bool(hit.get("applied")) for row in gallery["rows"] for hit in row["matches"])
             record["summary"] += f"\n\n本地状态图库：{gallery['gallery_size']}种，已按当前画面匹配并采用{count}处图标名称。数值请对照图标旁文字核对。"
+            if not local:
+                for warning in block_warnings(observation, gallery):
+                    record["warnings"].append(warning)
+                    record["summary"] += "\n" + warning
             counters = record.get("counter_pass")
             if counters and counters["total"]:
                 record["summary"] += f"\n原图复核：{counters['read']}/{counters['total']} 个状态或格挡数值已读出。"
@@ -392,6 +411,16 @@ class VisionService:
         if monsters and monsters["rows"] and observation["scene"] == "combat":
             applied = sum(bool(r.get("applied")) for r in monsters["rows"])
             record["summary"] += f"\n本地敌人外形图库：{monsters['templates']}个可比对条目，已采用{applied}个外形候选，请对照原图。"
+            for row in monsters["rows"]:
+                if row.get("post_candidate") and row.get("applied"):
+                    name = row["post_candidate"]["name"]
+                    warning = f"敌人{row['index'] + 1}：模型未读出名称，本机按两处外形匹配补为“{name}”，请核对。"
+                    record["warnings"].append(warning)
+                    record["summary"] += "\n" + warning
+                if row.get("intent_warning"):
+                    warning = f"敌人{row['index'] + 1}：{row['intent_warning']}"
+                    record["warnings"].append(warning)
+                    record["summary"] += "\n" + warning
             if monsters.get("alignment") == "ambiguous" or any(r.get("conflict") for r in monsters["rows"]):
                 warning = "敌人位置或名称证据有冲突，建议悬停核对。"
                 record["warnings"].append(warning)

@@ -596,6 +596,96 @@ class VisionTests(unittest.TestCase):
         self.assertEqual(result["error"]["code"], "reference_error")
         self.assertEqual(self.client.messages, [])
 
+    def test_cloud_block_warning_does_not_guess_zero_or_borrow_another_bar(self):
+        from guanyi.vision.status_counters import block_warnings
+
+        value = valid_observation()
+        value["player"]["block"] = None
+        self.client.result.text = json.dumps(value)
+        gallery = {"gallery_size": 1, "rows": [dict(owner="player", index=0, matches=[], blue_rim=False)]}
+        with patch("guanyi.app.vision_service.match_status_icons", return_value=gallery):
+            result = self.service.recognize(self.image, game="sts2", backend="cloud", save=False)
+        self.assertTrue(result["ok"], result["error"])
+        self.assertEqual(len(self.client.messages), 1)
+        self.assertEqual(result["status"], "partial")
+        self.assertIsNone(result["observation"]["player"]["block"])
+        self.assertIn("玩家格挡未读清", result["summary"])
+        self.assertIn("玩家格挡未读清", result["warnings"][0])
+        value["player"]["block"] = 0
+        gallery["rows"].append(dict(owner="enemy", index=0, blue_rim=True))
+        self.assertIn("敌人1", next(block_warnings(value, gallery)))
+        gallery["rows"].append(dict(owner="enemy", index=1, blue_rim=True))
+        self.assertEqual(list(block_warnings(value, gallery)), [])
+
+    def test_cloud_intent_hint_only_adds_text_and_never_supplies_a_count(self):
+        from PIL import ImageDraw
+
+        image = Image.new("RGB", (400, 240), "#302818")
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((75, 43, 102, 80), fill=(139, 94, 205))
+        draw.text((62, 67), "7", fill="white", font_size=18)
+        image.save(self.image)
+        row = dict(index=0, candidate=None, intent_source_box=(0, 0, 200, 142))
+        value = valid_observation()
+        value["enemies"][0].update(intent="添加状态牌", intent_damage=None, intent_hits=None)
+        self.client.result = LlmResult(ok=True, text=json.dumps(value), finish_reason="stop")
+        with patch("guanyi.app.vision_service.match_monsters", return_value={"rows": [row], "templates": 1}):
+            result = self.service.recognize(self.image, game="sts2", backend="cloud", save=False)
+        self.assertTrue(result["ok"], result["error"])
+        self.assertEqual(len(self.client.messages), 1)
+        original = build_messages(prepare_image(self.image), game="sts2")
+        system, user = self.client.messages[0]
+        self.assertEqual(system, original[0])
+        self.assertEqual(user["content"][:-1], original[1]["content"])
+        hint = user["content"][-1]["text"]
+        self.assertIn("添加状态牌×N", hint)
+        self.assertNotIn("7", hint)
+        self.assertTrue(result["request_settings"]["intent_hints"])
+        self.assertIn("intent_hints_ms", result["gallery_timings"])
+        self.assertEqual(result["attached_crops"], [])
+        self.assertNotIn("intent_pass", result)
+        self.assertEqual(result["observation"]["enemies"][0]["intent"], "添加状态牌")
+        self.assertEqual(result["status"], "partial")
+        warning = "敌人1：" + result["monster_gallery"]["rows"][0]["intent_warning"]
+        self.assertIn("张数", warning)
+        self.assertIn(warning, result["warnings"])
+        self.assertIn(warning, result["summary"])
+
+        # A reported count does not justify copying it to attack damage.
+        row.pop("intent_warning")
+        value["enemies"][0].update(intent="添加状态牌×7", intent_damage=7, intent_hits=1)
+        self.client.result.text = json.dumps(value)
+        with patch("guanyi.app.vision_service.match_monsters", return_value={"rows": [row], "templates": 1}):
+            result = self.service.recognize(self.image, game="sts2", backend="cloud", save=False)
+        self.assertEqual(len(self.client.messages), 2)
+        self.assertIn("攻击数字", row["intent_warning"])
+        self.assertEqual(result["observation"]["enemies"][0]["intent_damage"], 7)
+
+    def test_cloud_shape_only_arrow_is_checked_locally_and_traceable(self):
+        from PIL import ImageDraw
+
+        image = Image.new("RGB", (400, 240), "#302818")
+        draw = ImageDraw.Draw(image)
+        draw.polygon([(90, 40), (108, 58), (98, 58), (98, 76), (82, 76), (82, 58), (72, 58)],
+                     fill=(65, 175, 215))
+        draw.rectangle((60, 113, 130, 141), fill="orange")  # Sprite below the icon row.
+        image.save(self.image)
+        row = dict(index=0, candidate={"name": "敌人"}, intent_source_box=(0, 0, 200, 142))
+        value = valid_observation()
+        value["enemies"][0].update(intent="蓝色向上箭头", intent_damage=None, intent_hits=None)
+        self.client.result = LlmResult(ok=True, text=json.dumps(value), finish_reason="stop")
+        with patch("guanyi.app.vision_service.match_monsters", return_value={"rows": [row], "templates": 1}):
+            result = self.service.recognize(self.image, game="sts2", backend="cloud")
+        self.assertTrue(result["ok"], result["error"])
+        self.assertEqual(len(self.client.messages), 1)
+        self.assertFalse(result["request_settings"]["intent_hints"])
+        self.assertNotIn("intent_pass", result)
+        self.assertEqual(result["observation"]["enemies"][0]["intent"], "增益")
+        saved = json.loads(Path(result["saved_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(json.loads(saved["raw_response"])["enemies"][0]["intent"], "蓝色向上箭头")
+        self.assertEqual([(x["field"], x["previous"]) for x in saved["normalizations"]],
+                         [("enemies[0].intent", "蓝色向上箭头")])
+
     def test_32_nonattack_intent_has_no_unknown_hit_summary(self):
         from guanyi.vision.schema import summarize_observation
         value = valid_observation()
@@ -649,7 +739,8 @@ class VisionTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(result["game_profile"], "sts2")
         self.assertEqual(result["cost"]["cost_total_yuan"], .003)
-        self.assertEqual(result["prompt_version"], "vision-v7-gallery")
+        self.assertEqual(result["prompt_version"], "vision-v8-gallery")
+        self.assertFalse(result["request_settings"]["intent_hints"])
         self.assertEqual(result["request_settings"]["same_frame_crops"], ["status"])
         self.assertEqual(result["attached_crops"], [])  # No matched icons on this solid frame.
         self.assertEqual(result["references"], [])

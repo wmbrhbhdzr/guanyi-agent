@@ -24,6 +24,7 @@ SLOT_PITCH = 24
 MAX_ERROR = 26
 MIN_MARGIN = 9
 MIN_BG_GAIN = 15
+_STRONG_GAIN = 40
 
 _COARSE_DY, _COARSE_DX = np.mgrid[-2:3:2, -4:5:2].reshape(2, -1)
 _FINE_DY, _FINE_DX = np.mgrid[-3:4, -4:5].reshape(2, -1)
@@ -173,50 +174,42 @@ def _coarse_index(templates):
             coarse_owner.append(ti)
     if not coarse_rows:
         return None
-    m = len(coarse_rows)
-    k_max = max(len(v[0]) for v in coarse_rows)
-    cy_arr = np.zeros((m, k_max), dtype=np.int32)
-    cx_arr = np.zeros((m, k_max), dtype=np.int32)
-    crgb_arr = np.zeros((m, k_max, 3), dtype=np.float32)
-    caf_arr = np.zeros((m, k_max, 1), dtype=np.float32)
-    cw_arr = np.zeros((m, k_max), dtype=np.float32)
-    for i, (ys, xs, fg_rgb, af, _, _) in enumerate(coarse_rows):
-        n = len(ys)
-        cy_arr[i, :n] = ys
-        cx_arr[i, :n] = xs
-        crgb_arr[i, :n] = fg_rgb
-        caf_arr[i, :n] = af
-        cw_arr[i, :n] = 1.0 / (n * 3.0)
-    owner_arr = np.array(coarse_owner, dtype=np.int32)
-    # The same offsets apply at every alignment, independently of frame width.
+    # Variants have different silhouettes. Gather only actual foreground pixels,
+    # not the padding of the largest variant (about half the full gallery).
+    lengths = np.array([len(v[0]) for v in coarse_rows], dtype=np.intp)
+    ys, xs, rgb, alpha = (np.concatenate([v[i] for v in coarse_rows]) for i in range(4))
     r = _COARSE_RADIUS
-    indices = ((cy_arr + r) * (2*r + 1) + cx_arr + r).astype(np.intp)
-    # The two foreground brightness levels are static. Keep RGB planes contiguous
-    # so every slot only needs to add its own background, without transposing.
-    colors = tuple(np.ascontiguousarray((caf_arr * np.minimum(255., crgb_arr + boost)).transpose(2, 0, 1))
-                   for boost in (0., 36.))
-    built = (items, indices, colors, 1. - caf_arr[:, :, 0], cw_arr, owner_arr)
+    indices = ((ys + r) * (2*r + 1) + xs + r).astype(np.intp)
+    colors = tuple(alpha * np.minimum(255., rgb + boost) for boost in (0., 36.))
+    weights = np.repeat((1. / (lengths * 3.)).astype(np.float32), lengths)
+    # Restore the original summation order, including trailing zeros, before ranking.
+    width = int(lengths.max())
+    slots = np.flatnonzero(np.arange(width) < lengths[:, None])
+    layout = (indices, weights, slots, (len(lengths), width))
+    built = (items, layout, colors, 1. - alpha, np.asarray(coarse_owner, dtype=np.int32))
     if len(_COARSE_CACHE) >= 2:
         _COARSE_CACHE.clear()
     _COARSE_CACHE[cache_key] = (templates, built)
     return built
 
 
-def _coarse_errors(px_f, cx, cy, indices, weights, expected):
-    """Keep only the best error per template variant, one alignment at a time."""
-    best = np.full(len(indices), np.inf, dtype=np.float32)
+def _coarse_errors(px_f, cx, cy, layout, expected):
+    """Score both brightness levels against the same compact RGB gather per shift."""
+    indices, weights, slots, shape = layout
+    best = np.full(shape[0], np.inf, dtype=np.float32)
+    padded = np.zeros(shape, dtype=np.float32)
+    rgb_sum = np.ones((1, 3), dtype=np.float32)
+    references = [color[None, :, :] for color in expected]
     r = _COARSE_RADIUS
     for dy, dx in zip(_COARSE_DY, _COARSE_DX):
         y, x = cy + dy, cx + dx
         tile = px_f[y-r:y+r+1, x-r:x+r+1].reshape(-1, 3)
-        red, green, blue = np.take(tile.T, indices, axis=1)
-        for red_ref, green_ref, blue_ref in expected:
-            # Preserve RGB addition order and zero weights for padded samples.
-            diff = np.abs(red - red_ref)
-            diff += np.abs(green - green_ref)
-            diff += np.abs(blue - blue_ref)
-            diff *= weights
-            np.minimum(best, diff.sum(axis=1), out=best)
+        samples = tile.take(indices, axis=0)[None, :, :]
+        for ref in references:
+            # OpenCV treats the last dimension as RGB, not three separate images.
+            errors = cv2.transform(cv2.absdiff(samples, ref), rgb_sum)
+            padded.ravel()[slots] = errors.ravel() * weights
+            np.minimum(best, padded.sum(axis=1), out=best)
     return best
 
 
@@ -363,7 +356,45 @@ def _compact_layout(pixels, bars):
     return len(heights) >= 2 and np.median(heights) <= 12
 
 
-def _match(pixels, cx, cy, templates, *, px_f=None, anchored=False):
+def _refine_alignment(source, size, cx, cy, scores):
+    """Recheck a borderline foreground match on the same frame before downsampling."""
+    err, gain, _, _, samples = scores[0]
+    if gain < _STRONG_GAIN or err > MAX_ERROR + MIN_MARGIN or scores[1][0] <= err:
+        return None
+    sx, sy = source.width / size[0], source.height / size[1]
+    if min(sx, sy) <= 1:
+        return None
+    # A thin stroke may fall between samples on the working grid.
+    # Try the eight neighbouring thirds of a pixel on the leading template only.
+    best, chosen = err, None
+    for dy in (-1/3, 0, 1/3):
+        for dx in (-1/3, 0, 1/3):
+            if not dx and not dy:
+                continue
+            x, y = cx - _FINE_RADIUS + dx, cy - _FINE_RADIUS + dy
+            if x < 0 or y < 0 or x + _FINE_WIDTH > size[0] or y + _FINE_WIDTH > size[1]:
+                continue
+            box = (x*sx, y*sy, (x+_FINE_WIDTH)*sx, (y+_FINE_WIDTH)*sy)
+            patch = source.resize((_FINE_WIDTH, _FINE_WIDTH), Image.Resampling.LANCZOS, box=box)
+            tile = np.asarray(patch, dtype=np.float32).reshape(-1, 3)
+            error, contrast = _score_template(tile, samples)
+            if error < best and contrast >= _STRONG_GAIN:
+                best, chosen = error, tile
+    # Require a substantial (>=25%) improvement, not just rounding noise.
+    # Compare with both the original runner-up and every shortlisted rival
+    # on the exact same new pixels. Never swap identities on a retry.
+    if (chosen is None or best > MAX_ERROR or best > .75 * err
+            or scores[1][0] - best < MIN_MARGIN):
+        return None
+    runner = scores[1][0]
+    for _, _, _, _, other in scores[1:]:
+        runner = min(runner, _score_template(chosen, other)[0])
+        if runner - best < MIN_MARGIN:
+            return None
+    return best, runner - best
+
+
+def _match(pixels, cx, cy, templates, *, px_f=None, anchored=False, source=None):
     # Search alignment and size independently for each candidate icon.
     r = _FINE_RADIUS
     if cx < r or cx + r >= pixels.shape[1] or cy < r or cy + r >= pixels.shape[0]:
@@ -374,11 +405,11 @@ def _match(pixels, cx, cy, templates, *, px_f=None, anchored=False):
     coarse = _coarse_index(templates) if len(templates) > 32 else None
     scores = []
     if coarse is not None:
-        items, indices, colors, transparency, cw_arr, owner_arr = coarse
+        items, layout, colors, transparency, owner_arr = coarse
         bg_est = np.median(px_f[cy + _OUTER_Y, cx + _OUTER_X], axis=0)
-        background = transparency * bg_est[:, None, None]
+        background = transparency * bg_est
         expected = tuple(color + background for color in colors)
-        row_errs = _coarse_errors(px_f, cx, cy, indices, cw_arr, expected)
+        row_errs = _coarse_errors(px_f, cx, cy, layout, expected)
         t_errs = np.full(len(items), 999.0, dtype=np.float32)
         np.minimum.at(t_errs, owner_arr, row_errs)
         top_k = min(24, len(items))
@@ -389,21 +420,28 @@ def _match(pixels, cx, cy, templates, *, px_f=None, anchored=False):
                       for key, (rule_id, variants) in templates.items())
     for label, rule_id, samples in candidates:
         best, gain = _score_template(tile, samples)
-        scores.append((best, gain, label, rule_id))
-    scores.sort()
+        scores.append((best, gain, label, rule_id, samples))
+    scores.sort(key=lambda score: score[:4])
     if len(scores) < 2:
         return None
-    err, gain, name, rule_id = scores[0]
+    err, gain, name, rule_id, _ = scores[0]
     margin = scores[1][0] - err
     accept = err <= MAX_ERROR and margin >= MIN_MARGIN and gain >= MIN_BG_GAIN
-    if anchored and gain >= 40 and margin >= 4 and margin >= .20 * err:
+    if anchored and gain >= _STRONG_GAIN and margin >= 4 and margin >= .20 * err:
         # A high contrast icon must beat its runner by both an absolute and
         # relative margin. Never accept a tie or a background-coloured patch.
         accept |= err <= MAX_ERROR or (err <= 28 and margin >= MIN_MARGIN and scores[1][1] < 0)
+    extra = {}
+    if not accept and source is not None:
+        refined = _refine_alignment(source, (pixels.shape[1], pixels.shape[0]), cx, cy, scores)
+        if refined:
+            extra = {"initial_error": round(err, 2), "initial_margin": round(margin, 2)}
+            err, margin = refined
+            accept = True
     if accept:
         if anchored and name == "Temporary Strength":
             name = "临时力量"
-        return {"name": name, "id": rule_id, "error": round(err, 2), "margin": round(margin, 2)}
+        return {"name": name, "id": rule_id, "error": round(err, 2), "margin": round(margin, 2), **extra}
     return None
 
 
@@ -457,6 +495,14 @@ def match_status_icons(frame, index_file=None, *, anchored=False, align_rows=Fal
                                 Image.Resampling.LANCZOS)).astype(np.int16)
             bars = [tuple(round(coord * factor) for coord in bar) for bar in bars]
             shields = {(round(x*factor), round(y*factor)) for x, y in shields}
+        _match_rows(result, im, pixels, scale, bars, shields, templates, anchored)
+    return result
+
+
+def _match_rows(result, image, pixels, scale, bars, shields, templates, anchored):
+    # Legacy unaligned replays keep the original single-grid search.
+    source = image if result.get("aligned_rows") else None
+    compact = "icon_scale" in result
     px_f = pixels.astype(np.float32)
     mid = pixels.shape[1] * .43
     for owner, anchors in (("player", [b for b in bars if b[0] < mid]),
@@ -476,7 +522,8 @@ def match_status_icons(frame, index_file=None, *, anchored=False, align_rows=Fal
                 if wide.size and np.ptp(wide, axis=(0, 1)).max() <= 32 and _looks_empty(pixels, cx, cy):
                     quiet_slots.append(slot)
                     continue
-                hit = _match(pixels, cx, cy, templates, px_f=px_f, anchored=anchored or shielded or compact)
+                hit = _match(pixels, cx, cy, templates, px_f=px_f, anchored=anchored or shielded or compact,
+                             source=source)
                 if hit:
                     matches.append({**hit, "slot":slot, "center":[round(cx*scale), round(cy*scale)]})
                 elif _looks_empty(pixels, cx, cy) or (anchored and wide.shape[:2] == (21, 21)
@@ -485,9 +532,8 @@ def match_status_icons(frame, index_file=None, *, anchored=False, align_rows=Fal
             result["rows"].append({"owner":owner, "index":index, "anchor":[round(x*scale), round(y*scale)],
                                    "span":[round(x*scale), round(bar_end*scale)],
                                    "matches":matches, "quiet_slots":quiet_slots})
-            if align_rows:
+            if result.get("aligned_rows"):
                 result["rows"][-1]["blue_rim"] = shielded
-    return result
 
 
 def apply_icon_matches(observation, gallery):

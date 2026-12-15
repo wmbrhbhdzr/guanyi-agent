@@ -113,6 +113,25 @@ class ReviewTests(unittest.TestCase):
         task = self.service.transition(task["task_id"], task["revision"], "review")
         with self.assertRaises(ValidationError): self.service.confirmed_input(task["task_id"])
 
+    def test_confirmed_energy_can_exceed_the_denominator_without_rewriting_the_source(self):
+        task = self.service.create(recognition())
+        key = task["task_id"]
+        first = self.service.save(key, task["revision"], confirm=True)
+        reopened = self.service.transition(key, first["revision"], "review")
+        player = first["payload"]["player"]
+        actual = player["max_energy"] + 2
+        changed = self.service.set_value(key, reopened["revision"], ["player", "energy"], actual)
+        final = self.service.save(key, changed["revision"], confirm=True)
+        fresh = ObservationService(self.root)
+        saved = fresh.load(key)
+        for field in ("source", "original", "raw_observation"):
+            self.assertEqual(saved[field], first[field])
+        confirmed = fresh.confirmed_input(key)
+        self.assertEqual(confirmed["revision"], final["revision"])
+        self.assertGreater(confirmed["revision"], first["revision"])
+        self.assertEqual(confirmed["payload"]["player"], dict(player, energy=actual))
+        self.assertEqual(confirmed["edits"][-1]["before"], player["energy"])
+
     def test_13_remove_enemy_detaches_hover_indices(self):
         result = recognition(); result["observation"]["tooltips"] = [{"owner": "enemy", "owner_index": 0, "title": "状态", "text": "9"}]
         task = self.service.create(result)

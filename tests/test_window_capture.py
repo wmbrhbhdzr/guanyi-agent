@@ -92,7 +92,7 @@ class WindowCaptureTests(unittest.TestCase):
         imported = vision.recognize(captured["capture_path"], game="sts2", backend="cloud", save=False)
         for result in (captured, imported):
             self.assertTrue(result["ok"], result["error"])
-            self.assertEqual(result["prompt_version"], "vision-v7-gallery")
+            self.assertEqual(result["prompt_version"], "vision-v8-gallery")
             self.assertEqual(result["request_settings"]["same_frame_crops"], ["status"])
             self.assertEqual(result["references"], [])
         self.assertEqual(len(client.messages), 2)

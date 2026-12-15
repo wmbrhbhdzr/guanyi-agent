@@ -31,6 +31,11 @@ class UpgradeTests(unittest.TestCase):
         for phrase in ('绿色名称并带','upgraded=false','外框','遮挡'):
             self.assertIn(phrase,adapted)
         self.assertEqual(PROMPT_VERSION,'vision-v7')
+        self.assertIn('不按牌名补值', adapted)
+        local = build_messages(Frame(), game='sts2', local=True, include_hand_crop=False)[0]['content']
+        for prompt in (local, adapted):
+            for rule in ('笨拙', '具有虚无', '不可打出的诅咒牌', '所有伤害和生命减少效果'):
+                self.assertNotIn(rule, prompt)
 
     def test_transcribed_plus_consistent_on_both_sts2_backends(self):
         from guanyi.vision.profiles import apply_rules

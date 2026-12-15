@@ -3,6 +3,7 @@
 import base64
 import io
 import json
+import re
 import struct
 from functools import lru_cache
 from pathlib import Path
@@ -23,6 +24,8 @@ MIN_WHITE_PIXELS = 8
 # Smaller patches may identify a sprite, but are not enough for a terse first pass.
 _NORMAL_COVERAGE = .025
 _STRONG_INLIERS = 12
+# A two-part fit has more freedom than a rigid one; demand more independent votes.
+_PART_SUPPORT = 20
 
 
 def _features(image, mask=None, limit=600):
@@ -32,8 +35,7 @@ def _features(image, mask=None, limit=600):
     return xy, descriptors
 
 
-@lru_cache(maxsize=1)
-def _load(index_file, stamp):
+def _catalog(index_file, stamp):
     if stamp:
         index = json.loads(index_file.read_text(encoding="utf-8"))
         entries = index["entries"]
@@ -43,6 +45,12 @@ def _load(index_file, stamp):
         entries = [r for r in json.loads((BUNDLED/"references.json").read_text(encoding="utf-8"))
                    if r.get("kind") != "power"]
         folder, revision = BUNDLED, "bundled"
+    return revision, folder, entries
+
+
+@lru_cache(maxsize=1)
+def _load(index_file, stamp):
+    revision, folder, entries = _catalog(index_file, stamp)
     cache = CACHE / "sift.bin" if stamp and index_file == CACHE / "manifest.json" else None
     # Only the numeric geometry is cached. Identity always comes from this manifest.
     rows = gallery_variants((e for e in entries if e.get("sha256")), folder, cache,
@@ -51,10 +59,21 @@ def _load(index_file, stamp):
     return revision, templates
 
 
-def _sprite_features(data):
+def _composite_features(thumb, shade):
+    composite = Image.new("RGBA", thumb.size, (shade, shade, shade, 255))
+    composite.alpha_composite(thumb)
+    mask = np.uint8(np.asarray(thumb)[:, :, 3] >= 64) * 255
+    return _features(np.asarray(composite.convert("L")), mask, limit=220)
+
+
+def _trim_sprite(data):
     with Image.open(io.BytesIO(data)) as image:
         rgba = image.convert("RGBA")
-        rgba = rgba.crop(rgba.getbbox())
+        return rgba.crop(rgba.getbbox())
+
+
+def _sprite_features(data):
+    rgba = _trim_sprite(data)
     variants = []
     for size in (160, 240):
         thumb = rgba.copy()
@@ -64,13 +83,19 @@ def _sprite_features(data):
         points, desc = _features(np.asarray(thumb.convert("L")), mask, limit=220)
         if len(points) < 6:
             # Some spirits and smoke effects are translucent throughout.
-            composite = Image.new("RGBA", thumb.size, (48,48,48,255))
-            composite.alpha_composite(thumb)
-            mask = np.uint8(alpha >= 64)*255
-            points, desc = _features(np.asarray(composite.convert("L")), mask, limit=220)
+            points, desc = _composite_features(thumb, 48)
         if desc is not None and len(points) >= 6:
             variants.append((thumb.size, points, desc))
     return variants
+
+
+@lru_cache(maxsize=16)
+def _outline_features(data):
+    """Include translucent edges only for shortlisted, verified gallery sprites."""
+    rgba = _trim_sprite(data)
+    rgba.thumbnail((360, 360), Image.Resampling.LANCZOS)
+    points, desc = _composite_features(rgba, 32)
+    return [(rgba.size, points, desc)] if len(points) >= 6 else []
 
 
 def _pack_features(stream, variants):
@@ -99,17 +124,32 @@ def _unpack_features(stream):
     return variants
 
 
-def _candidate(template, positions, descriptors, matcher, anchor, height, bar_right=None):
+def _neighbors(queries, descriptors):
+    """Find two nearest points in one enemy ROI for every gallery descriptor."""
+    distances, indices = cv2.batchDistance(queries, descriptors, cv2.CV_32F, normType=cv2.NORM_L2, K=2)
+    # Match the original Python-float comparison, even right at the ratio boundary.
+    keep = distances[:, 0] < .76 * distances[:, 1].astype(np.float64)
+    return distances[:, 0], indices[:, 0], keep
+
+
+def _candidate(template, positions, neighbors, anchor, height, bar_right=None,
+               *, offset=0, support=None, outline_width=None):
     mid, name, (w,h), points, desc = template
-    pairs = matcher.knnMatch(desc, descriptors, k=2)
-    good = sorted((a for a,b in pairs if a.distance < .76*b.distance), key=lambda m:m.distance)
-    # Each screenshot feature casts at most one vote.
+    distances, indices, keep = neighbors
+    # Split before voting: unrelated templates may use the same screenshot point.
+    good = np.flatnonzero(keep[offset:offset + len(desc)])
+    if len(good) < (3 if support is not None else 6):
+        return None
     distinct = {}
-    for m in good:
-        distinct.setdefault(m.trainIdx, m)
+    for i in good[np.argsort(distances[offset + good], kind="stable")]:
+        distinct.setdefault(indices[offset + i], i)
+    if support is not None and len(distinct) >= 3:
+        # The third closest distinct point only ranks proposals, never assigns a name.
+        distance = float(distances[offset + list(distinct.values())[2]])
+        support[mid] = min(distance, support.get(mid, distance))
     if len(distinct) < 6:
         return None
-    src = points[[m.queryIdx for m in distinct.values()]]
+    src = points[list(distinct.values())]
     dst = positions[list(distinct)]
     matrix, kept = cv2.estimateAffinePartial2D(src, dst, method=cv2.RANSAC,
                                                 ransacReprojThreshold=max(2.5, height*.004))
@@ -122,7 +162,12 @@ def _candidate(template, positions, descriptors, matcher, anchor, height, bar_ri
     scale = float(np.hypot(*matrix[:,0]))
     if scale <= 0 or matrix[0,0]/scale < .85 or not .035*height < h*scale < .7*height:
         return None
-    coverage = cv2.contourArea(cv2.convexHull(src)) / (w*h)
+    hull = cv2.convexHull(src)
+    if outline_width is not None:
+        # A shared fragment can fit a much larger sprite, or just one side of it.
+        if w * scale > outline_width or cv2.pointPolygonTest(hull, (w/2, h/2), False) < 0:
+            return None
+    coverage = cv2.contourArea(hull) / (w*h)
     if coverage < _NORMAL_COVERAGE and not (count >= _STRONG_INLIERS and count / len(distinct) >= .6 and coverage >= .006):
         return None
     centre = matrix @ [w/2,h/2,1]
@@ -138,6 +183,146 @@ def _candidate(template, positions, descriptors, matcher, anchor, height, bar_ri
             "center":[round(float(v)) for v in centre]}
 
 
+def _mutual_features(query, other, index, keep):
+    """Keep only unambiguous descriptor pairs which agree in both directions."""
+    _, back, clear = _neighbors(other, query)
+    return keep & clear[index] & (back[index] == np.arange(len(query)))
+
+
+@lru_cache(maxsize=16)
+def _distinct_sprite(index_file, stamp, identity):
+    """An animated fragment must not stand for a family of near-identical sprites."""
+    if not stamp:
+        return False  # Bundled examples are too few to rule out shared artwork.
+    try:
+        _, _, entries = _catalog(index_file, stamp)
+        _, gallery = _load(index_file, stamp)
+        if index_file.stat().st_mtime_ns != stamp:
+            return False
+    except (OSError, ValueError, KeyError):
+        return False
+    variants = {group[-1][0]: group[-1][4] for group in gallery if group}
+    # Never make a partial match more convincing because a rival failed to load.
+    expected = {e["id"] for e in entries if e.get("status", "ready") == "ready"}
+    if variants.keys() != expected:
+        return False
+    target = variants.pop(identity, None)
+    if target is None or not variants:
+        return False
+    for other in variants.values():
+        _, index, keep = _neighbors(target, other)
+        if keep.sum() < _STRONG_INLIERS:
+            continue
+        if _mutual_features(target, other, index, keep).sum() >= _STRONG_INLIERS:
+            return False
+    return True
+
+
+def _articulated_identity(template, positions, desc, row, height, neighbors):
+    """Two distinct moving parts may agree on identity but not a single rigid pose."""
+    mid, name, (w, h), points, features = template
+    distances, observed, forward = neighbors
+    if forward.sum() < _PART_SUPPORT:
+        return None
+    mutual = _mutual_features(features, desc, observed, forward)
+    src, dst = points[mutual], positions[observed[mutual]]
+    if len(src) < _PART_SUPPORT:
+        return None
+    distances = distances[mutual] / np.maximum(1., np.linalg.norm(features[mutual], axis=1))
+    left, top, right, bottom = row["roi"]
+    ax, ay = row["anchor"]
+    bar_end = row["span"][1]
+    parts = []
+    for _ in range(2):
+        if len(src) < 6:
+            return None
+        matrix, mask = cv2.estimateAffinePartial2D(
+            src, dst, method=cv2.RANSAC, ransacReprojThreshold=max(2.5, height*.004))
+        if matrix is None:
+            return None
+        keep = mask.ravel().astype(bool)
+        scale = float(np.hypot(*matrix[:, 0]))
+        cx, cy = matrix @ [w/2, h/2, 1]
+        if not (.035*height < h*scale < .7*height and matrix[0, 0] > .7*scale
+                and w*scale <= right-left and ax <= cx <= bar_end and top < cy < bottom
+                and 0 < ay-cy <= h*scale and len(np.unique(dst[keep].round(), axis=0)) >= 6):
+            return None
+        # Parts must belong to this bar, even where the broader search region
+        # overlaps its neighbours. A projected centre alone is not sufficient.
+        if not ((dst[keep, 0] >= ax) & (dst[keep, 0] <= bar_end)).all():
+            return None
+        # Require close matches in both parts, not just a favourable runner-up ratio.
+        close = distances[keep] <= .2
+        near = int(close.sum())
+        if near < 2:
+            return None
+        parts.append((scale, np.array([cx, cy]), src[keep], near))
+        distances = distances[~keep]
+        src, dst = src[~keep], dst[~keep]
+    (s1, c1, p1, near1), (s2, c2, p2, near2) = parts
+    support = np.concatenate([p1, p2])
+    coverage = cv2.contourArea(cv2.convexHull(support)) / (w*h)
+    # Do not combine two transforms of a tiny shared patch or adjacent creatures.
+    if (len(support) < max(_PART_SUPPORT, .6 * mutual.sum()) or coverage < .09 or near1 + near2 < .5 * len(support)
+            or min(s1, s2) < .85 * max(s1, s2)
+            or np.linalg.norm((c1-c2) / (w, h)) > .25 * min(s1, s2)
+            or np.linalg.norm((p1.mean(0)-p2.mean(0)) / (w, h)) < .25):
+        return None
+    return {"id": mid, "name": name, "inliers": len(support), "coverage": round(coverage, 3),
+            "identity_only": True, "part_inliers": [len(p1), len(p2)]}
+
+
+def _refine_identity(index_file, stamp, support, hits, points, desc, row, height):
+    """Recheck an unresolved identity, without using the extra fit to locate intent."""
+    ranked = sorted(support, key=support.get)
+    leader = ranked[0]
+    if hits and hits[0]["id"] != leader:
+        return None
+    if len(ranked) > 1 and support[leader] >= .8 * support[ranked[1]]:
+        return None
+    # Retain the original rival and its votes even if another descriptor is closer.
+    rival = hits[1] if len(hits) > 1 else None
+    try:
+        _, folder, entries = _catalog(index_file, stamp)
+        if stamp and index_file.stat().st_mtime_ns != stamp:
+            return None
+    except (OSError, ValueError, KeyError):
+        return None  # The optional second pass must survive a concurrent gallery refresh.
+    wanted = {leader, rival["id"]} if rival else set(ranked[:2])
+    shortlist = [e for e in entries if e.get("id") in wanted and e.get("sha256")]
+    rows = gallery_variants(shortlist, folder, None, "outline-v1", _outline_features, None, None)
+    if {entry["id"] for entry, _ in rows} != wanted:
+        return None  # Never remove a rival because its source failed verification.
+    anchor = row["anchor"]
+    bar_right = row["span"][1] if "span" in row else anchor[0]
+    width = row["roi"][2] - row["roi"][0]
+    winner = None
+    runner = rival["inliers"] if rival else 0
+    shortlist_votes = []
+    for entry, variants in rows:
+        template = (entry["id"], entry["name"], *variants[0])
+        neighbors = _neighbors(template[4], desc)
+        shortlist_votes.append((template, neighbors))
+        hit = _candidate(template, points, neighbors, anchor, height, bar_right,
+                         outline_width=width if entry["id"] == leader else None)
+        if hit and hit["id"] == leader:
+            winner = hit
+        elif hit:
+            runner = max(runner, hit["inliers"])
+    if not winner and not hits and not runner and len(shortlist_votes) == 2 and row.get("span") and stamp:
+        # Only a clear shortlist with no competing rigid pose can use this path.
+        fits = (_articulated_identity(t, points, desc, row, height, votes) for t, votes in shortlist_votes)
+        agreed = [hit for hit in fits if hit]
+        if (len(agreed) == 1 and agreed[0]["id"] == leader
+                and _distinct_sprite(index_file, stamp, leader)):
+            return agreed[0], runner
+    if (not winner or winner["coverage"] < _NORMAL_COVERAGE
+            or winner["inliers"] < max(10, runner + 3, runner * 1.4)):
+        return None
+    return {"id": leader, "name": winner["name"], "inliers": winner["inliers"],
+            "coverage": winner["coverage"], "identity_only": True}, runner
+
+
 def match_monsters(frame, gallery, index_file=None):
     rows = [r for r in gallery["rows"] if r["owner"] == "enemy"]
     result = {"method":"sift-affine-v1", "rows":[]}
@@ -148,12 +333,13 @@ def match_monsters(frame, gallery, index_file=None):
     if not rows:
         return result
     index_file = index_file or CACHE/"manifest.json"
-    revision, templates = _load(index_file, index_file.stat().st_mtime_ns if index_file.is_file() else 0)
+    stamp = index_file.stat().st_mtime_ns if index_file.is_file() else 0
+    revision, templates = _load(index_file, stamp)
     result.update(revision=revision, templates=len(templates))
     with frame.submitted_image() as image:
         gray = np.asarray(image.convert("L"))
     height,width = gray.shape
-    matcher = cv2.BFMatcher(cv2.NORM_L2)
+    queries = None
     for i,row in enumerate(rows):
         ax,ay = row["anchor"]
         span = row.get("span")
@@ -179,13 +365,23 @@ def match_monsters(frame, gallery, index_file=None):
         if right-left < 24 or ay-top < 24:
             continue
         points, desc = _features(gray[top:ay,left:right])
-        if desc is None or len(points)<6:
+        if not templates or desc is None or len(points)<6:
             continue
         points += np.float32([left,top])
+        if queries is None:
+            queries = np.concatenate([t[4] for variants in templates for t in variants])
+        neighbors = _neighbors(queries, desc)
+        offset = 0
         hits = []
+        support = {} if result.get("aligned_rows") else None
         for variants in templates:
-            poses = [p for template in variants
-                     if (p := _candidate(template, points, desc, matcher, (ax,ay), height, bar_right=bar_right)) is not None]
+            poses = []
+            for template in variants:
+                pose = _candidate(template, points, neighbors, (ax, ay), height, bar_right,
+                                  offset=offset, support=support)
+                offset += len(template[4])
+                if pose is not None:
+                    poses.append(pose)
             if poses:
                 hits.append(max(poses, key=lambda x:(x["inliers"], x["coverage"])))
         hits.sort(key=lambda x:(x["inliers"],x["coverage"]), reverse=True)
@@ -198,12 +394,23 @@ def match_monsters(frame, gallery, index_file=None):
                      and hits[0]["coverage"] >= max(.30, hits[1]["coverage"]*2.5))
             if broad or hits[0]["inliers"] >= max(6, runner+3, runner*1.4):
                 entry["candidate"] = hits[0]
+        if support and not entry["candidate"]:
+            refined = _refine_identity(index_file, stamp, support, hits, points, desc, entry, height)
+            if refined:
+                candidate, entry["runner_up_inliers"] = refined
+                # Do not let a partial pose prime the model, locate an intent, or
+                # switch a local output grammar. Only consult it on a missing name.
+                if candidate.get("part_inliers"):
+                    entry["post_candidate"] = candidate
+                else:
+                    entry["candidate"] = candidate
     return result
 
 
 def _strong_candidate(row):
     candidate = row.get("candidate") or {}
-    return (bool(candidate.get("name")) and candidate.get("coverage", 0) >= _NORMAL_COVERAGE
+    return (bool(candidate.get("name")) and not candidate.get("identity_only")
+            and candidate.get("coverage", 0) >= _NORMAL_COVERAGE
             and candidate.get("inliers", 0) >= _STRONG_INLIERS)
 
 
@@ -227,12 +434,21 @@ def apply_monster_names(obs, matches):
     if len(matches["rows"]) != len(enemies):
         matches["alignment"] = "ambiguous"
         return
-    for enemy,row in zip(enemies, matches["rows"]):
+    aligned = (matches.get("alignment") != "ambiguous" and not obs.get("tooltips")
+               and all(r.get("index") == i for i, r in enumerate(matches["rows"])))
+    for enemy, row in zip(enemies, matches["rows"]):
         hit = row["candidate"]
         cur = enemy["name"]
         if isinstance(cur, str) and cur.strip().lower() in ("null", "none"):
             cur = None
             enemy["name"] = None
+        if not hit and row.get("post_candidate"):
+            if aligned and cur is None and not row.get("conflict"):
+                enemy["name"] = row["post_candidate"]["name"]
+                row["applied"] = True
+            elif cur and cur != row["post_candidate"]["name"]:
+                row["conflict"] = True
+            continue
         suffix = hit["name"].removeprefix(cur) if hit and isinstance(cur, str) and cur else ""
         abbreviated = ((matches.get("anchored") or matches.get("aligned_rows"))
                        and suffix.startswith("（") and suffix.endswith("）")
@@ -420,6 +636,10 @@ def _analyze_intent_crop(contained_crop, *, anchored=False, check_arrows=False):
     return True, white_digits, is_blank, down
 
 
+def _intent_crop(image, row):
+    return ImageOps.contain(image.crop(row["intent_source_box"]), (310, 142), Image.Resampling.LANCZOS)
+
+
 def intent_detail(frame, matches):
     """Inspect native pixels immediately above each located enemy sprite or HP bar column."""
     rows = _ensure_intent_boxes(frame, matches)
@@ -429,8 +649,7 @@ def intent_detail(frame, matches):
         panel = Image.new("RGB", (360, 144*len(rows)), "white")
         draw = ImageDraw.Draw(panel)
         for i,row in enumerate(rows):
-            box = row["intent_source_box"]
-            crop = ImageOps.contain(image.crop(box), (310,142), Image.Resampling.LANCZOS)
+            crop = _intent_crop(image, row)
             panel.paste(crop,(45,144*i))
             draw.text((4,144*i+45), f'E{row["index"]+1}', fill="black", font_size=20)
     data = io.BytesIO()
@@ -446,39 +665,147 @@ def intent_detail(frame, matches):
 def _confirms_single_icon(crop, first_pass, stats):
     """Corroborate only a lone up arrow or loop, never infer an intent from colour."""
     red, white, blank = stats
-    if blank or white or first_pass != ["逃跑" if red else "增益", None, None]:
-        return False
+    return (not blank and not white and first_pass == ["逃跑" if red else "增益", None, None]
+            and _single_icon_shape(crop, "loop" if red else "up_arrow"))
+
+
+def _single_icon_shape(crop, shape, *, above_sprite=False):
+    """Check a lone icon's outline, never decide by colour alone."""
     rgb = np.asarray(crop.convert("RGB"), dtype=np.int16)
-    r, g, b = rgb.transpose(2, 0, 1)
-    # Even a second coloured symbol with no damage text needs the compound-icon prompt.
     bright = (rgb.max(2) > 145) & (np.ptp(rgb, axis=2) > 45)
-    if cv2.connectedComponents(bright.astype(np.uint8))[0] != 2:
+    if above_sprite:
+        # Keep the full width through the first symbol and a margin below it.
+        # Ignore the sprite lower down, not a neighbouring icon, edge or number.
+        boxes = cv2.connectedComponentsWithStats(bright.astype(np.uint8))[2][1:]
+        if not len(boxes):
+            return False
+        _, top, _, height, _ = boxes[boxes[:, 1].argmin()]
+        bottom = top + height + height//3
+        if bottom > crop.height or (boxes[:, 1] < bottom).sum() != 1:
+            return False
+        rgb, bright = rgb[:bottom], bright[:bottom]
+        if ((rgb.min(2) >= 180) & (np.ptp(rgb, axis=2) <= 45)).any():
+            return False
+    elif cv2.connectedComponents(bright.astype(np.uint8))[0] != 2:
         return False
-    colour = ((r-g > 65) & (r-b > 55) & (r > 145) if red else
-              (b-r > 65) & (g-r > 50) & (g > 155) & (b > 160))
+    r, g, b = rgb.transpose(2, 0, 1)
+    if shape in ("loop", "down_arrow"):
+        colour = (r-g > 65) & (r-b > 55) & (r > 145)
+    elif above_sprite:
+        # When an independent reading also says blue arrow, check relative
+        # colour rather than absolute channel levels. Reject green and deep blue.
+        colour = bright & (b-r > 65) & (g-r > 50) & (b > g) & (g*3 > b*2)
+    else:
+        colour = (b-r > 65) & (g-r > 50) & (g > 155) & (b > 160)
     x, y, w, h = cv2.boundingRect(colour.astype(np.uint8))
     if not (24 <= w <= 50 and 24 <= h <= 50 and x > 0 and y > 0
-            and x+w < crop.width and y+h < crop.height and colour.sum() >= 0.85 * bright.sum()):
+            and x+w < crop.width and y+h < len(rgb) and colour.sum() >= 0.85 * bright.sum()):
         return False
     icon = colour[y:y+h, x:x+w]
-    if red:
+    if shape == "down_arrow":
+        return cv2.connectedComponents(icon.astype(np.uint8))[0] == 2 and _down_arrow(icon)
+    if shape == "loop":
         # An enclosed loop on the left, with a rightward tail. A partial arc is uncertain.
         outside = np.pad(~icon, 1, constant_values=True).astype(np.uint8)
         n, _, boxes, _ = cv2.connectedComponentsWithStats(outside)
         return (n == 3 and boxes[2, cv2.CC_STAT_AREA] >= 8 and boxes[2, 0] < w/2
                 and icon[h//2:, 3*w//4:].mean() > 0.25)
     # The tip widens towards the middle, then narrows into a centred stem.
-    return (icon[:h//5].mean() < 0.35 and icon[2*h//5:h//2].mean() > 0.75
+    return (shape == "up_arrow" and icon[:h//5].mean() < 0.35 and icon[2*h//5:h//2].mean() > 0.75
             and icon[2*h//3:, w//3:2*w//3].mean() > 0.85 and icon[2*h//3:].mean() < 0.65)
 
 
-def _possible_card_count(crop):
-    """Gate the card question on a compact purple patch, not a damage value."""
+def _possible_card_count(crop, has_red, white_digits):
+    """A compact purple patch and white pixels warrant a question, not a count."""
+    if has_red or white_digits < MIN_WHITE_PIXELS:
+        return False
     r, g, b = np.asarray(crop.convert("RGB"), dtype=np.int16).transpose(2, 0, 1)
     purple = (b > 95) & (b - r > 15) & (r - g > 8)
     boxes = cv2.connectedComponentsWithStats(purple.astype(np.uint8))[2]
     return any(16 <= h <= 64 and .5*h <= w <= 1.25*h and area >= .35*w*h
                for x, y, w, h, area in boxes[1:])
+
+
+def intent_hint(frame, matches):
+    """Ask for a visual check in the existing request. Never supply a reading or overwrite one."""
+    if matches.get("alignment") == "ambiguous":
+        return ""
+    rows = _ensure_intent_boxes(frame, matches)
+    if not rows:
+        return ""
+    groups = {}
+    with frame.native_image() as image:
+        for row in rows:
+            crop = _intent_crop(image, row)
+            red, white, blank, down = _analyze_intent_crop(crop, check_arrows=True)
+            if blank:
+                continue
+            if _possible_card_count(crop, red, white):
+                shape = "card_count"
+            elif down and not white:
+                shape = "down_arrow"
+            elif red and not white and _single_icon_shape(crop, "loop"):
+                shape = "loop"
+            else:
+                continue
+            row["intent_hint"] = shape
+            groups.setdefault(shape, []).append(str(row["index"] + 1))
+    if not groups:
+        return ""
+    checks = {
+        "card_count": "若是紫色竖卡片，左下白字N是张数，intent写添加状态牌×N，张数不清只写添加状态牌。不是伤害或次数。",
+        "down_arrow": "若是红色直向下箭头，记减益，不是逃跑。",
+        "loop": "若是无白字的红色打圈弯箭头，记逃跑，不是卡牌。",
+    }
+    lines = ["头顶图标外形候选，按血条从左到右逐只核对，不符则忽略。只用红剑旁的白字填攻击数字，勿跨图标借数。"]
+    for shape, indices in groups.items():
+        lines.append(f"敌人{'、'.join(indices)}：{checks[shape]}")
+    return "\n".join(lines)
+
+
+def check_first_pass_intents(frame, observation, matches):
+    """Check a single-pass answer against its own pixels, never infer a number."""
+    rows, enemies = matches.get("rows") or [], observation.get("enemies") or []
+    if (observation.get("scene") != "combat" or observation.get("tooltips")
+            or matches.get("alignment") == "ambiguous" or len(rows) != len(enemies)
+            or any(row["index"] != i for i, row in enumerate(rows))):
+        return []
+    arrows = []
+    for row, enemy in zip(rows, enemies):
+        text = (enemy.get("intent") or "").strip()
+        if not text or not row.get("intent_source_box") or row.get("conflict"):
+            continue
+        hint = row.get("intent_hint")
+        numbered = enemy.get("intent_damage") is not None or enemy.get("intent_hits") is not None
+        # A locator or colour candidate alone warrants a question, not a correction.
+        if hint == "card_count":
+            count = re.search(r"状态牌\s*[×xX*]\s*[1-9][0-9]*|[1-9][0-9]*\s*张状态牌", text)
+            if not count or (numbered and "攻击" not in text):
+                row["intent_warning"] = "疑似紫色牌形旁有白字，请核对状态牌张数与攻击数字的归属。"
+        elif hint == "loop" and (numbered or ("逃跑" not in text and "懦弱" not in text)):
+            row["intent_warning"] = "疑似无白字的红色弯箭头，请核对是否为逃跑。"
+        elif hint == "down_arrow" and (numbered or any(word in text for word in ("逃跑", "攻击", "增益", "向上箭头"))):
+            row["intent_warning"] = "疑似红色向下直箭头，请核对减益和相邻意图。"
+        if (numbered or not row.get("applied") or row.get("post_candidate") or row.get("intent_locator")
+                or (row.get("candidate") or {}).get("identity_only")):
+            continue
+        # Only an entire shape-only answer qualifies. Keep existing labels and
+        # compound descriptions verbatim.
+        if hint == "down_arrow" and re.fullmatch(r"红色?向下箭头", text):
+            arrows.append((row, enemy, "down_arrow", "减益"))
+        elif hint is None and re.fullmatch(r"青?蓝色?向上箭头", text):
+            arrows.append((row, enemy, "up_arrow", "增益"))
+    if not arrows:
+        return []
+    changes = []
+    with frame.native_image() as image:
+        for row, enemy, shape, label in arrows:
+            if not _single_icon_shape(_intent_crop(image, row), shape, above_sprite=True):
+                continue
+            changes.append({"field": f"enemies[{row['index']}].intent", "previous": enemy["intent"],
+                            "reason": "初读仅描述箭头，原图同一血条上方确认单个同色同向箭头，无并排图标或数字"})
+            enemy["intent"] = label
+    return changes
 
 
 def read_enemy_intents(frame, observation, matches, client, deadline, cancel, folder=None, *,
@@ -516,7 +843,7 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
         for i, (row, enemy) in enumerate(targets):
             idx = row["index"]
             key = f"E{idx + 1}"
-            crop = ImageOps.contain(image.crop(row["intent_source_box"]), (310, 142), Image.Resampling.LANCZOS)
+            crop = _intent_crop(image, row)
             has_red, white_digits, is_blank, down = _analyze_intent_crop(
                 crop, anchored=matches.get("anchored"), check_arrows=check_escape)
             crop_stats[key] = (has_red, white_digits, is_blank)
@@ -536,7 +863,7 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
             if check_escape and not is_blank:
                 if has_red and white_digits < MIN_WHITE_PIXELS:
                     arrows.append(key)
-                elif not has_red and white_digits >= MIN_WHITE_PIXELS and _possible_card_count(crop):
+                elif _possible_card_count(crop, has_red, white_digits):
                     items[key]["card_count_candidate"] = True
                     card_rows.append(key)
             intent = enemy.get("intent") or ""
@@ -554,6 +881,7 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
             elif down and ("逃跑" in intent or "懦弱" in intent or "攻击" in intent):
                 disputed[key] = "unresolved_down_arrow"
             if (verify_icon and not down and len(rows) == 1 and row.get("applied") and not row.get("conflict")
+                    and not row.get("post_candidate")
                     and not row.get("intent_locator") and matches.get("alignment") != "ambiguous"
                     and _confirms_single_icon(crop, items[key]["first_pass"], crop_stats[key])):
                 confirmed_icon = True
@@ -692,8 +1020,6 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
     if cancel is not None and cancel.is_set():
         report["error"] = "cancelled"
         return report
-
-    import re
 
     intent_labels = {
         "attack": "攻击",

@@ -24,15 +24,33 @@ def _targets(observation, gallery):
             entity = observation["player"] if owner == "player" else observation["enemies"][row["index"]]
             status = entity["statuses"][hit["slot"]]
             yield row, hit, status
+    for row, entity in _located_bars(observation, gallery):
+        if row.get("blue_rim"):
+            yield row, {"field": "block", "name": "格挡", "slot": None, "center": row["anchor"]}, entity
+
+
+def _located_bars(observation, gallery):
     if observation.get("scene") != "combat":
         return
     enemies = observation.get("enemies") or []
     aligned = sum(r["owner"] == "enemy" for r in gallery["rows"]) == len(enemies)
     for row in gallery["rows"]:
-        if not row.get("blue_rim") or (row["owner"] == "enemy" and not aligned):
+        if "blue_rim" not in row:
             continue
-        entity = observation["player"] if row["owner"] == "player" else enemies[row["index"]]
-        yield row, {"field": "block", "name": "格挡", "slot": None, "center": row["anchor"]}, entity
+        if row["owner"] == "player":
+            yield row, observation["player"]
+        elif aligned and gallery.get("enemy_alignment") != "ambiguous":
+            yield row, enemies[row["index"]]
+
+
+def block_warnings(observation, gallery):
+    """A missing blue rim is not proof that an unobscured shield slot was empty."""
+    for row, entity in _located_bars(observation, gallery):
+        owner = "玩家" if row["owner"] == "player" else f"敌人{row['index'] + 1}"
+        if entity.get("block") is None:
+            yield f"{owner}格挡未读清，请核对血条左端；遮挡时保留未知。"
+        elif row["blue_rim"] and entity["block"] == 0:
+            yield f"{owner}血条疑似有蓝框，但格挡读为 0，请核对盾牌内的数字。"
 
 
 def _panel(source, frame_size, targets, icon_scale=1):
