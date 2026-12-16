@@ -164,8 +164,17 @@ class WindowsCapture:
                 raise CaptureError("capture_failed", "无法创建窗口采集缓冲区")
             previous = self.g.SelectObject(mem, bitmap)
             # PW_CLIENTONLY | PW_RENDERFULLCONTENT. No BitBlt of desktop is used.
+            # PrintWindow may fail without setting an error. Never reuse an earlier API's code.
+            C.set_last_error(0)
             if not self.u.PrintWindow(selected.hwnd, mem, 3):
-                raise CaptureError("capture_failed", "游戏未提供窗口画面，请尝试窗口化/无边框模式；不会回退采集桌面")
+                error = C.get_last_error()
+                if error == 5:  # ERROR_ACCESS_DENIED
+                    raise CaptureError(
+                        "capture_access_denied",
+                        "Windows 拒绝采集该窗口（PrintWindow，错误 5）。请确认游戏、启动器（如 Steam）"
+                        "和观弈均以普通权限运行，再重新连接并采集预览。")
+                detail = f"（PrintWindow，错误 {error}）" if error else ""
+                raise CaptureError("capture_failed", f"游戏未提供窗口画面{detail}，请尝试窗口化/无边框模式；不会回退采集桌面")
             self.g.SelectObject(mem, previous); previous = None
             class Header(C.Structure):
                 _fields_ = [("size", W.DWORD), ("width", W.LONG), ("height", W.LONG),

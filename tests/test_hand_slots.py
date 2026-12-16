@@ -14,8 +14,8 @@ from PIL import Image, ImageDraw
 
 from guanyi.ai.llm_client import LlmResult
 from guanyi.app.vision_service import VisionService
-from guanyi.vision.card_upgrades import verify_card_upgrades
-from guanyi.vision.hand_geometry import title_panel
+from guanyi.vision.card_upgrades import check_overlapping_upgrades, verify_card_upgrades
+from guanyi.vision.hand_geometry import aligned_badges, title_panel
 from guanyi.vision.hand_slots import verify_hand_slots
 from guanyi.vision.images import prepare_image
 from test_vision import FakeClient, valid_observation
@@ -225,3 +225,126 @@ class HandSlotTests(unittest.TestCase):
                 else:
                     self.assertEqual(result["status"], "partial")
                     self.assertIn("手牌顺序与数量", result["summary"])
+
+
+class OverlappingTitleTests(unittest.TestCase):
+    """Artificial title strokes: no real cards, card dictionary, or model calls."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "overlap.png"
+        self.value = valid_observation()
+        self.value["hand"] = [card("灰牌", None), card("灰牌", None), card("测试牌名"),
+                              card("相邻手牌", 0), card("其他", 2)]
+
+    def draw_title(self, shape="cross", *, offset=0, lift=0, title="#91ff18", scale=1, letters=4):
+        image = Image.new("RGB", (1920, 1080), "#383838")
+        draw = ImageDraw.Draw(image)
+        y, pitch = 905, 152 + (letters - 4)*9
+        first = round(image.width/2 - .09*image.height) + offset
+        neighbour = first + pitch
+        for i in range(3):
+            x = first + i*pitch
+            cy = y - (lift if i == 2 else 0)
+            draw.ellipse((x-22, cy-22, x+22, cy+22), fill="#e32c20")
+            draw.rectangle((x-2, cy-8, x+2, cy+8), fill="white")
+        # The first two cards have no red badge. Only the third has green text.
+        if shape == "cross":
+            start, mid = neighbour-29, y+11
+            draw.line((start, mid, start+8, mid), fill=title, width=2)
+            draw.line((start+4, mid-4, start+4, mid+4), fill=title, width=2)
+        else:
+            start, mid = neighbour-23, y+7
+            if shape in ("occluded", "bar", "detached"):
+                draw.rectangle((start, mid, start+2, mid+1), fill=title)
+            if shape in ("occluded", "stem", "detached"):
+                draw.rectangle((start+4, mid+3, start+5, mid+5), fill=title)
+            if shape == "detached":
+                draw.rectangle((start+4, mid-3, start+7, mid+1), fill="black")
+        for n in range(1, letters + 1):
+            x = start - n*18
+            draw.rectangle((x, mid-7, x+14, mid+7), outline=title, width=2)
+        if shape == "glow":
+            draw.line((first+30, mid-12, neighbour-14, mid-12), fill="#91ff18", width=3)
+        if scale != 1:
+            image = image.resize((1920*scale, 1080*scale), Image.Resampling.NEAREST)
+        image.save(self.path)
+        return prepare_image(self.path, keep_source=True)
+
+    def test_badge_gaps_preserve_index_and_original_cost_at_native_scale(self):
+        for shape, scale in [("cross", 1), ("occluded", 1), ("occluded", 2)]:
+            with self.subTest(shape=shape, scale=scale):
+                frame = self.draw_title(shape, scale=scale)
+                value = copy.deepcopy(self.value)
+                value["hand"][2]["upgraded"] = None
+                with frame.native_image() as im:
+                    self.assertEqual(list(aligned_badges(im, 5)), [2, 3, 4])
+                changes = check_overlapping_upgrades(frame, value)
+                self.assertEqual(len(changes), 1)
+                self.assertEqual(changes[0]["shape"], shape)
+                self.assertEqual(changes[0]["field"], "hand[2]")
+                self.assertIsNone(changes[0]["previous"]["upgraded"])
+                self.assertGreater(changes[0]["box"][0], 900*scale)
+                expected = copy.deepcopy(self.value["hand"])
+                expected[2] = card("测试牌名+")
+                self.assertEqual(value["hand"], expected)
+                self.assertFalse(check_overlapping_upgrades(frame, value))
+
+    def test_no_upgrade_from_colour_glow_single_stroke_or_uncovered_fragments(self):
+        for shape in ("plain", "glow", "bar", "stem", "detached"):
+            with self.subTest(shape=shape):
+                self.assertFalse(check_overlapping_upgrades(self.draw_title(shape), self.value))
+        self.assertFalse(check_overlapping_upgrades(self.draw_title(title="white"), self.value))
+        self.assertFalse(self.value["hand"][2]["upgraded"])
+
+    def test_different_title_lengths_and_repeated_names_stay_in_their_slots(self):
+        for name in ("甲乙丙", "甲乙丙丁戊"):
+            value = copy.deepcopy(self.value)
+            value["hand"][2:4] = [card(name), card(name)]
+            changes = check_overlapping_upgrades(self.draw_title(letters=len(name)), value)
+            self.assertEqual([c["hand_index"] for c in changes], [2])
+            self.assertEqual(value["hand"][2:4], [card(name + "+"), card(name)])
+
+    def test_badge_background_without_numeral_cannot_confirm_neighbour(self):
+        self.draw_title("occluded")
+        with Image.open(self.path) as source:
+            image = source.convert("RGB")
+        draw = ImageDraw.Draw(image)
+        neighbour, y = aligned_badges(image, 5)[3]
+        draw.rectangle((neighbour-5, y-9, neighbour+5, y+9), fill="#ed8021")
+        image.save(self.path)
+        self.assertFalse(check_overlapping_upgrades(prepare_image(self.path), self.value))
+
+    def test_skip_unreliable_fan_conflicts_and_other_scenes(self):
+        for frame in (self.draw_title(offset=65), self.draw_title(lift=68)):
+            self.assertFalse(check_overlapping_upgrades(frame, self.value))
+        frame = self.draw_title()
+        for change in [dict(cost=None), dict(cost="X"), dict(name="不符"), dict(name=None),
+                       dict(name="已有加号＋"), dict(upgraded=True)]:
+            value = copy.deepcopy(self.value)
+            value["hand"][2].update(change)
+            self.assertFalse(check_overlapping_upgrades(frame, value))
+        for change in [dict(scene="reward"), dict(tooltips=[{}]), dict(hand=self.value["hand"][1:])]:
+            self.assertFalse(check_overlapping_upgrades(frame, dict(self.value, **change)))
+
+    def test_shared_after_first_pass_without_new_messages_or_changes_to_raw(self):
+        frame = self.draw_title("occluded")
+        raw = json.dumps(self.value, ensure_ascii=False)
+        for backend, game in [("cloud", "sts2"), ("local", "sts2"), ("cloud", "generic")]:
+            with self.subTest(backend=backend, game=game):
+                client = FakeClient(LlmResult(ok=True, text=raw, finish_reason="stop"))
+                service = VisionService(client=client, local_client=client)
+                with patch("guanyi.app.vision_service.match_status_icons", return_value=None):
+                    result = service.recognize(frame, game=game, backend=backend, save=False)
+                self.assertTrue(result["ok"], result["error"])
+                self.assertEqual(len(client.messages), 1)
+                self.assertEqual(result["raw_response"], raw)
+                if game == "sts2":
+                    self.assertEqual(result["observation"]["hand"][2], card("测试牌名+"))
+                    self.assertIn("第3张 测试牌名+", result["summary"])
+                    self.assertIn("hand_check_ms", result["gallery_timings"])
+                    self.assertEqual(result["normalizations"][-1]["shape"], "occluded")
+                    self.assertEqual(result["attached_crops"], ["hand"] if backend == "local" else [])
+                else:
+                    self.assertEqual(result["observation"]["hand"], self.value["hand"])

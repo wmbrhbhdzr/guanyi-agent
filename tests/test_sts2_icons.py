@@ -54,6 +54,137 @@ class StatusGalleryTests(unittest.TestCase):
         bars = _health_bars(np.asarray(self.base, dtype=np.int16), anchored=True)
         self.assertEqual([(x, y) for x, y, _ in bars], [(455, 301), (547, 301), (690, 333)])
 
+    def test_tight_bars_need_two_independent_labels_before_splitting(self):
+        from guanyi.vision.sts2_icons import _health_bars
+        for gap in (3, 5, 8, 9):
+            with self.subTest(gap=gap):
+                self.base = Image.new("RGB", (960, 540), "#302818")
+                starts = [445 + i*(65+gap) for i in range(3)]
+                for x in starts:
+                    self.draw_row(x, 308, [])
+                self.draw_row(145, 319, [])
+                # An unlabelled crack in the player's own fill must not split it.
+                ImageDraw.Draw(self.base).rectangle((161, 318, 160+gap, 320), fill="#302818")
+                pix = np.asarray(self.base, dtype=np.int16)
+                self.assertEqual([r[0] for r in _health_bars(pix, anchored=True)], [145, *starts])
+                self.assertEqual([r[0] for r in _health_bars(pix)], [145, starts[0]])
+
+    def test_lower_neighbour_limits_icon_search_even_when_hp_labels_are_offset(self):
+        from guanyi.vision import sts2_icons as icons
+        self.draw_row(450, 297, ["power_strength.webp", None, None, None, "power_weak.webp"])
+        self.draw_row(545, 326, ["power_frail.webp"])
+        self.base.save(self.path)
+        frame = prepare_image(self.path)
+        with patch.object(icons, "CACHE", self.path.parent):
+            rows = match_status_icons(frame, align_rows=True)["rows"]
+        self.assertEqual([[h["id"] for h in r["matches"]] for r in rows], [["STRENGTH"], ["FRAIL"]])
+
+    def test_dense_strip_realigns_one_row_without_moving_its_bar_or_shield(self):
+        from guanyi.vision import sts2_icons as icons
+        folder = ROOT / "knowledge/visual/sts2"
+        powers = [r for r in json.loads((folder / "references.json").read_text(encoding="utf-8"))
+                  if r.get("kind") == "power"][:5]
+        image = Image.new("RGB", (1920, 1080), "#2f1e16")
+        d = ImageDraw.Draw(image)
+        d.rectangle((400, 638, 620, 642), fill=(241,55,62))
+        d.rectangle((481, 631, 543, 649), fill=(144,0,0))
+        d.text((484, 628), "55/80", font_size=21, fill=(255,246,226))
+        for slot, power in enumerate(powers):
+            with Image.open(folder / power["file"]) as source:
+                icon = source.convert("RGBA")
+            icon = icon.crop(icon.getbbox())
+            icon.thumbnail((30, 30))
+            image.paste(icon, (406 + 40*slot - icon.width//2, 666 - icon.height//2), icon)
+        image.save(self.path)
+        frame = prepare_image(self.path, keep_source=True)
+        with patch.object(icons, "CACHE", self.path.parent):
+            with patch.object(icons, "_realign_strip"):
+                initial = match_status_icons(frame, align_rows=True)["rows"][0]
+            current = match_status_icons(frame, align_rows=True)["rows"][0]
+        self.assertEqual(initial["anchor"], current["anchor"])
+        self.assertLess(len(initial["matches"]), len(powers))
+        self.assertEqual(current["icon_scale"], 1.2)
+        self.assertEqual(current["quiet_slots"], [])
+        self.assertEqual([(h["id"],h["slot"]) for h in current["matches"]],
+                         [(p["id"],i) for i,p in enumerate(powers)])
+
+    def test_edge_strip_recovers_one_or_two_icons_without_shifting_bars(self):
+        from guanyi.vision import sts2_icons as icons
+        # Synthetic rows, both with the first mark straddling the left cap.
+        # These are ordinary bundled icons; no private cache or game file.
+        for x in (470, 650):
+            self.draw_row(x, 300, [])
+        for x, filename in [(472, "power_strength.webp"), (652, "power_strength.webp"),
+                            (672, "power_frail.webp")]:
+            with Image.open(ROOT / "knowledge/visual/sts2" / filename) as f:
+                sprite = f.convert("RGBA")
+            sprite = sprite.crop(sprite.getbbox())
+            sprite.thumbnail((15, 15))
+            self.base.paste(sprite, (x - sprite.width//2, 312 - sprite.height//2), sprite)
+        self.base.save(self.path)
+        frame = prepare_image(self.path)
+        with patch.object(icons, "CACHE", self.path.parent):
+            with patch.object(icons, "_edge_strip"):
+                before = match_status_icons(frame, align_rows=True)["rows"]
+            rows = match_status_icons(frame, align_rows=True)["rows"]
+            legacy = match_status_icons(frame)["rows"]
+        self.assertEqual([r["anchor"] for r in rows], [r["anchor"] for r in before])
+        self.assertFalse(any(r["matches"] for r in before + legacy))
+        self.assertEqual([[(h["id"], h["slot"]) for h in r["matches"]] for r in rows],
+                         [[("STRENGTH", 0)], [("STRENGTH", 0), ("FRAIL", 1)]])
+        for row in rows:
+            self.assertEqual(row["icon_scale"], 1.2)
+            self.assertEqual(row["quiet_slots"], [])
+            self.assertTrue(row["realignment"]["edge"])
+            self.assertLess(abs(row["matches"][0]["center"][0] - row["anchor"][0]), 6)
+
+    def test_edge_strip_needs_ownership_and_an_unambiguous_whole_row(self):
+        from guanyi.vision import sts2_icons as icons
+        x, y = 600, 315
+        draw = ImageDraw.Draw(self.base)
+        for centre in (x + 2, x + 26):
+            draw.ellipse((centre-8, y+7, centre+8, y+23), fill="white")
+        pixels = np.asarray(self.base, np.int16)
+        grids = {1: (pixels, pixels.astype(np.float32))}
+        def attempt(results, *, previous=(), right=900, **changes):
+            row = dict(owner="enemy", anchor=[x,y], span=[x,x+95], matches=[], quiet_slots=[], blue_rim=False)
+            row.update(changes)
+            with patch.object(icons, "_match", side_effect=results):
+                icons._edge_strip(row, grids, self.base, {}, right, 1, previous)
+            self.assertNotIn("realignment", row)
+            self.assertEqual(row["matches"], [])
+        first = dict(id="A", error=6, margin=15)
+        for last in (None, first, dict(first, id="B", margin=4), dict(first, id="B", error=24)):
+            attempt([first, last])
+        attempt([first], right=x+32)
+        attempt([], previous=[{"matches": [{"center": [x-9, y+16]}]}])
+        attempt([], blue_rim=True)
+        attempt([], owner="player")
+        attempt([], quiet_slots=[0])
+
+    def test_strip_rejects_duplicates_gaps_reordering_and_a_different_physical_icon(self):
+        from guanyi.vision.sts2_icons import _consistent_strip
+        def hit(name, slot, x):
+            return dict(id=name, slot=slot, center=[x, 120], error=12, margin=15)
+        a, b, c = (hit(name, i, 40+24*i) for i,name in enumerate("ABC"))
+        self.assertTrue(_consistent_strip([a, c], [a, b, c], 1))
+        for before, after in [([], [a, b]), ([b, a], [a, b, c]), ([hit("B", 1, 22)], [a, b, c]),
+                              ([hit("D", 1, 64)], [a, b, c]), ([], [a, dict(b, slot=2), c]),
+                              ([], [a, dict(b, id="A"), c]), ([], [a, b, dict(c, margin=1)]),
+                              ([], [a, b, dict(c, error=32)])]:
+            self.assertFalse(_consistent_strip(before, after, 1))
+
+    def test_local_counter_crop_uses_per_row_pitch_but_shield_keeps_bar_scale(self):
+        from guanyi.vision.status_counters import _panel
+        row = dict(owner="player", index=0, anchor=[200,310], icon_scale=1.2)
+        hit = dict(center=[229,326], slot=1, name="测试")
+        shield = dict(center=[200,310], field="block", slot=None, name="格挡")
+        targets = [(row,hit,{}), (row,shield,{}), (dict(row,icon_scale=1),hit,{})]
+        _, _, regions = _panel(self.base, self.base.size, targets)
+        self.assertEqual(regions["A"]["counter_box"], (231,326,246,338))
+        self.assertEqual(regions["B"]["counter_box"], (185,300,207,320))
+        self.assertEqual(regions["C"]["counter_box"], (231,326,249,341))
+
     def test_cloud_and_local_share_level_bars_legacy_local_replay_opts_out(self):
         for x in (455, 547, 639):
             self.draw_row(x, 301, [])
@@ -239,6 +370,26 @@ class StatusGalleryTests(unittest.TestCase):
             with self.subTest(scores=scores, after=after, rival_after=rival_after, gain=gain), \
                     patch.object(icons, "_score_template", side_effect=score):
                 self.assertEqual(icons._refine_alignment(source, (64, 64), 32, 32, scores), expected)
+
+    def test_background_leader_requires_stronger_runner_up_and_all_rival_checks(self):
+        from guanyi.vision import sts2_icons as icons
+        source = Image.new("RGB", (128,128), "#302818")
+        for bg_gain, contrast, after, third, other, expected in [
+            (-6, 60, 10, 32, 25, (10, 11)),
+            (0, 60, 10, 32, 25, None),   # First choice also fits the foreground.
+            (-6, 20, 10, 32, 25, None),  # Runner lacks contrast.
+            (-6, 60, 13, 32, 25, None),  # Error must fall by at least half.
+            (-6, 60, 10, 24, 25, None),  # Two plausible identities tied.
+            (-6, 60, 10, 32, 15, None),  # Third template fits the shifted pixels too.
+        ]:
+            scores = [(21, bg_gain, "floor", "X", "bg"), (24, contrast, "fg", "Y", "fg"),
+                      (third, 50, "other", "Z", "other")]
+            def score(tile, item):
+                return {"fg": (after, 55), "bg": (23, -5), "other": (other, 60)}[item]
+            with self.subTest(scores=scores, after=after, other=other), \
+                    patch.object(icons, "_score_template", side_effect=score):
+                self.assertEqual(icons._refine_alignment(source, (64,64), 32, 32, scores, candidate=1), expected)
+                self.assertEqual(scores[0][2], "floor")
 
     def test_resampling_skips_ties_weak_contrast_and_native_scale(self):
         from guanyi.vision import sts2_icons as icons

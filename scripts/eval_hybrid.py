@@ -24,6 +24,7 @@ from guanyi.app.vision_service import VisionService
 from guanyi.vision import config, sts2_icons, sts2_monsters
 from guanyi.vision.prompts import STS2_CLOUD_PROMPT_VERSION
 from guanyi.vision.schema import load_unique_json, parse_observation
+from guanyi.vision.sts2_intents import intent_parts
 from scripts.eval_local_icons import fields
 
 
@@ -73,7 +74,6 @@ def score(observation, reference):
 
 def intent_groups(observation, reference):
     """Secondary diagnostic, never used to relax strict field or frame scores."""
-    aliases = {'蓝色向上箭头，增益': '增益', '红色向下箭头，减益': '减益'}
 
     def groups(value):
         for i, enemy in enumerate(value.get('enemies') or []):
@@ -83,12 +83,23 @@ def intent_groups(observation, reference):
 
     def meaning(group):
         text, damage, hits = group
-        return aliases.get(text, text), damage, hits
+        # Keep stray numbers on non-attacks visible, too.
+        return intent_parts(dict(intent=text, intent_damage=damage, intent_hits=hits)), damage, hits
 
     actual, target = dict(groups(observation)), dict(groups(reference))
     return dict(total=len(target), extra=len(actual.keys() - target.keys()),
                 strict=sum(actual.get(i) == group for i, group in target.items()),
                 equivalent=sum(i in actual and meaning(actual[i]) == meaning(group) for i, group in target.items()))
+
+
+def unmarked_cards(observation, reference):
+    """Old null costs are unlabelled, not evidence for or against a missing badge."""
+    actual = {i for i, c in enumerate(observation.get('hand') or []) if c.get('cost_marked') is False}
+    hand = reference.get('hand') or []
+    expected = {i for i, c in enumerate(hand) if c.get('cost_marked') is False}
+    marked = {i for i, c in enumerate(hand) if c.get('cost') is not None}
+    return dict(total=len(expected), matched=len(actual & expected), marked=len(marked),
+                false_positive=len(actual & marked), ungraded=len(actual - expected - marked))
 
 
 def totals(scores):
@@ -340,6 +351,8 @@ def summarize(rows, live):
                 raw=totals([r['raw_score'] for r in scored]), final=totals([r['score'] for r in scored]),
                 intent_groups={key: sum(r['intent_groups'][key] for r in scored)
                                for key in ('total', 'extra', 'strict', 'equivalent')},
+                unmarked_cards={key: sum(r['unmarked_cards'][key] for r in scored)
+                                for key in ('total', 'matched', 'marked', 'false_positive', 'ungraded')},
                 local_baseline_same_frames=totals([r['local_score'] for r in scored]),
                 estimated_yuan=round(sum(r.get('estimated_yuan') or 0 for r in rows), 8),
                 unknown_cost=[r['key'] for r in rows if r.get('forwarded') and r.get('estimated_yuan') is None],
@@ -429,6 +442,7 @@ def evaluate(plan, out, archived=None, cloud=None, max_requests=0, budget=0):
                 # A review or local failure must not erase a successful, billable vision result.
                 row.update(raw_score=score(parse_observation(rec['raw_response']), task['payload']),
                            intent_groups=intent_groups(rec['observation'], task['payload']),
+                           unmarked_cards=unmarked_cards(rec['observation'], task['payload']),
                            score=score(rec['observation'], task['payload']), local_score=case['local_baseline']['score'])
             require(result['state'] in ('succeeded', 'blocked', 'abstained') and result['saved_path'],
                     f"{case['key']} 本地分析异常：{result['state']} {(result['error'] or {}).get('code')}，已停止")

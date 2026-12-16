@@ -3,12 +3,11 @@
 import re
 
 from ..knowledge.sts2_cards import CARD_SECTION
+from ..vision.sts2_intents import intent_parts
 
 
 def attacking(enemy):
-    # Composite intentions can carry both an attack and a second icon.
-    return enemy.get("hp") != 0 and bool(re.search(
-        r"(?:^|[+＋])\s*攻击(?=$|[\s+＋\d×xX（(：:])", enemy.get("intent") or ""))
+    return enemy.get("hp") != 0 and any(p["kind"] == "attack" for p in intent_parts(enemy))
 
 
 _PRESSURE = re.compile(r"攻击(?:意图|压力|威胁)|伤害意图|意图(?:[为是]?攻击|伤害)|"

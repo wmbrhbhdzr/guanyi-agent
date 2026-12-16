@@ -161,7 +161,7 @@ class HybridTests(unittest.TestCase):
         actual['enemies'] = list(reversed(expected['enemies']))
         self.assertEqual(ev.intent_groups(actual, expected)['equivalent'], 0)
         actual['enemies'] = [dict(intent='增益'), {}, dict(intent='攻击+蓝色向上箭头，增益', intent_damage=4, intent_hits=2)]
-        self.assertEqual(ev.intent_groups(actual, expected)['equivalent'], 1)
+        self.assertEqual(ev.intent_groups(actual, expected)['equivalent'], 2)
 
     def test_differences_and_extras_are_not_mixed(self):
         expected = valid_observation()

@@ -6,7 +6,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PIL import Image
 
@@ -230,6 +230,34 @@ class WindowCaptureTests(unittest.TestCase):
         self.assertEqual(result["error"]["code"], "window_closed")
         self.assertIsNone(result["capture_path"])
         self.assertEqual(self.vision.calls, [])
+
+    def test_print_window_access_denied_is_not_a_rendering_failure(self):
+        from guanyi.capture import WindowsCapture
+        native = WindowsCapture.__new__(WindowsCapture)
+        native.info = lambda hwnd: self.backend.window
+        native.u, native.g = Mock(), Mock()
+        native.u.IsIconic.return_value = False
+        native.u.PrintWindow.return_value = False
+        with patch("guanyi.capture.windows.C") as api:
+            api.byref.side_effect = lambda rect: rect
+            def size(hwnd, rect):
+                rect.right, rect.bottom = 800, 600
+                return True
+            native.u.GetClientRect.side_effect = size
+            for error, expected in [(5, "capture_access_denied"), (0, "capture_failed"), (31, "capture_failed")]:
+                with self.subTest(error=error):
+                    api.set_last_error.reset_mock()
+                    api.get_last_error.return_value = error
+                    with self.assertRaises(CaptureError) as caught:
+                        native._capture(self.backend.window)
+                    api.set_last_error.assert_called_once_with(0)
+                    self.assertEqual(caught.exception.code, expected)
+                    message = str(caught.exception)
+                    self.assertEqual("普通权限" in message, error == 5)
+                    self.assertEqual("窗口化" in message, error != 5)
+                    self.assertEqual(f"错误 {error}" in message, bool(error))
+        native.g.GetDIBits.assert_not_called()
+        self.assertEqual(native.u.ReleaseDC.call_count, 3)
 
     def test_13_native_wait_timeout_keeps_worker_lock(self):
         from guanyi.capture import WindowsCapture

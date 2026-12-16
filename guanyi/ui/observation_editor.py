@@ -5,6 +5,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from ..core.errors import GuanyiError
+from ..vision.sts2_intents import intent_label, intent_parts
 
 LABELS = {"scene": "画面类型", "turn": "回合", "player": "玩家", "hp": "当前血量", "max_hp": "最大血量",
           "energy": "当前能量", "max_energy": "最大能量", "block": "格挡", "hand": "手牌", "enemies": "敌人",
@@ -109,15 +110,27 @@ class ObservationEditor(ttk.Frame):
         self.tree.delete(*self.tree.get_children()); self.paths = {}; self.values = {}
         def visit(parent, value, path, original):
             for key, item in (enumerate(value) if isinstance(value, list) else value.items()):
+                if key == "cost_marked":  # represented by the editable cost, not a second switch
+                    continue
                 field = path+[key]
                 try: old = original[key]
                 except (TypeError, KeyError, IndexError): old = object()
+                unmarked = key in ("cost", "upgraded") and value.get("cost_marked") is False
+                if key == "cost":
+                    if unmarked:
+                        item = "无"
+                    if isinstance(original, dict) and original.get("cost_marked") is False:
+                        old = "无"
                 edited = item != old
                 name = "%d. %s" % (key+1, item.get("name") or "名称未知") if isinstance(key, int) and isinstance(item, dict) and "name" in item else (
                     "第%d项" % (key+1) if isinstance(key, int) else LABELS.get(key, key))
                 text = SCENES.get(item, item) if key == "scene" else display(item)
+                if key == "intent" and task["game"] == "sts2":
+                    text = display(intent_label(intent_parts(value)))
+                elif unmarked:
+                    text = "无费用标记" if key == "cost" else "不适用"
                 iid = self.tree.insert(parent, "end", text=name, values=(text, "已修改" if edited else ""), open=len(field)<2,
-                                       tags=("edited",) if edited else ("unknown",) if item is None else ())
+                                       tags=("edited",) if edited else ("unknown",) if item is None and not unmarked else ())
                 self.paths[iid] = field; self.values[iid] = item
                 if isinstance(item, (dict, list)): visit(iid, item, field, old)
         visit("", task["payload"], [], task["original"])
@@ -151,10 +164,23 @@ class ObservationEditor(ttk.Frame):
         self.value_var.set("" if value is None else json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else display(value))
         original = self.task["original"]
         try:
-            for key in path: original = original[key]
-            self.hint_var.set("原始值：%s。整数直接填；是/否；留空为未知。列表整体编辑使用JSON。" % display(original))
+            for key in path[:-1]: original = original[key]
+            if path[-1] in ("cost", "upgraded") and original.get("cost_marked") is False:
+                original = "无费用标记" if path[-1] == "cost" else "不适用"
+            else:
+                original = original[path[-1]]
+            origin = "原始值：%s。" % display(original)
         except (TypeError, KeyError, IndexError):
-            self.hint_var.set("这是新增字段；尚无原始值。列表整体编辑使用JSON。")
+            origin = "这是新增字段；尚无原始值。"
+        hint = "整数直接填；是/否；留空为未知。列表整体编辑使用JSON。"
+        if self.task["game"] == "sts2":
+            if path[-1] == "intent":
+                hint = "复合意图用 + 或 、分开；状态牌写“添加状态牌×3”，攻击数字另填。"
+            elif path[-1] == "cost":
+                hint = "填数字或 X。确实没有费用标记填“无”（升级不适用），被挡或看不清留空。"
+            elif path[-1] == "upgraded" and self.task["payload"]["hand"][path[1]].get("cost_marked") is False:
+                hint = "无费用标记，升级不适用。如有误，请先修改费用。"
+        self.hint_var.set(origin + hint)
 
     def apply_field(self, unknown=False):
         if not self.editing or not self.tree.selection(): return False
@@ -164,6 +190,8 @@ class ObservationEditor(ttk.Frame):
             old = self.values[self.tree.selection()[0]]
             if unknown or raw in ("", "null", "未知"):
                 value = None
+            elif path[-1] == "cost" and self.task["game"] == "sts2" and raw == "无":
+                value = raw
             elif path[-1] in NUMBERS or path[-1] == "cost" and raw != "X":
                 value = int(raw)
             elif path[-1] in ("upgraded", "playable"):

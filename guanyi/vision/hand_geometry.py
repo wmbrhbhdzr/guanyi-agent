@@ -30,6 +30,42 @@ def red_badge_centers(image, *, allow_orange=False):
     return sorted(centers)
 
 
+def aligned_badges(image, count):
+    """Map only visible badges to a regular, centred fan of the reported size.
+
+    Unpriced or differently coloured cards may leave gaps. Never infer a
+    card from a gap, or number the hand just by counting red badges.
+    """
+    width, height = image.size
+    # An orange badge interior can survive even when the numeral is hidden.
+    # Require the stricter light-text locator for automatic corrections.
+    centers = red_badge_centers(image)
+    if not max(3, (count + 1) // 2) <= len(centers) <= count:
+        return {}
+    xs, ys = zip(*centers)
+    pitch = float(np.median(np.diff(xs)))
+    if not .11 * height <= pitch <= .19 * height or max(ys) - min(ys) > .11 * height:
+        return {}
+    # A cost badge is about half a card width left of its title centre.
+    middle = width / 2 - .09 * height
+    slots = {}
+    for x, y in centers:
+        position = (x - middle) / pitch + (count - 1) / 2
+        index = round(position)
+        if not 0 <= index < count or index in slots or abs(position - index) > .15:
+            return {}
+        slots[index] = (x, y)
+    # At least one end must be visible. A lifted title leaves the regular
+    # arc even if its horizontal coordinate happens to be near a slot.
+    if 0 not in slots and count - 1 not in slots:
+        return {}
+    for i, (_, y) in slots.items():
+        if (i - 1 in slots and i + 1 in slots
+                and abs(2 * y - slots[i-1][1] - slots[i+1][1]) > .04 * height):
+            return {}
+    return slots
+
+
 def title_panel(image, size, slots, *, include_suffix=False):
     """Label native crops by their original hand index, not their panel row."""
     # Long names on the right of the fan can slope past the normal slot crop.

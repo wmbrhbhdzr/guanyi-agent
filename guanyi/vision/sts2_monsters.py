@@ -14,6 +14,7 @@ from PIL import Image, ImageDraw, ImageOps
 
 from .profiles import ROOT
 from .schema import load_unique_json
+from .sts2_intents import ICON_LABELS, intent_parts
 from .template_cache import gallery_variants
 
 
@@ -323,6 +324,160 @@ def _refine_identity(index_file, stamp, support, hits, points, desc, row, height
             "coverage": winner["coverage"], "identity_only": True}, runner
 
 
+@lru_cache(maxsize=24)
+def _rim_template(data, shade):
+    """Preserve outline features against a background close to this crop's brightness."""
+    thumb = _trim_sprite(data)
+    thumb.thumbnail((240, 240), Image.Resampling.LANCZOS)
+    points, desc = _composite_features(thumb, shade)
+    return np.asarray(thumb), points, desc
+
+
+def _surface_match(sprite, matrix, image, row):
+    """Test the proposed pose on pixels beyond its keypoints, within this bar's column."""
+    h, w = sprite.shape[:2]
+    left, top, right, bottom = row["roi"]
+    # Sample only the body, excluding the HP label and adjacent columns.
+    bottom -= round(image.height * .01)
+    if bottom <= top:
+        return None
+    crop = np.asarray(image.crop((left, top, right, bottom)))
+    local = matrix.copy()
+    local[:, 2] -= (left, top)
+    # Do not insert black padding that looks like a dark sprite.
+    seen = cv2.warpAffine(crop, local, (w, h), flags=cv2.WARP_INVERSE_MAP | cv2.INTER_LINEAR,
+                          borderMode=cv2.BORDER_REPLICATE)
+    alpha = sprite[:, :, 3]
+    solid = cv2.erode(np.uint8(alpha > 232), np.ones((5, 5), np.uint8)) > 0
+    gray = cv2.cvtColor(sprite, cv2.COLOR_RGBA2GRAY)
+    if solid.sum() < 400 or gray[solid].std() < 20:
+        return None
+    # Every opaque body sample must come from this column, not the border.
+    ys, xs = np.nonzero(solid)
+    px, py = local[:, :2] @ np.stack((xs, ys)) + local[:, 2:]
+    if px.min() < 0 or py.min() < 0 or px.max() >= crop.shape[1]-1 or py.max() >= crop.shape[0]-1:
+        return None
+    close = cv2.absdiff(sprite[:, :, :3], seen).mean(axis=2) < 24
+    # A dark body on dark scenery can match by area alone. Require both its
+    # bright and dark regions, and edges in all four quarters of the sprite.
+    bright = gray > gray[solid].mean()
+    if any(close[solid & side].mean() < .65 for side in (bright, ~bright)):
+        return None
+    outline = cv2.Canny(alpha, 36, 90) > 0
+    if not outline.any():
+        return None
+    edges = outline | (solid & (cv2.Canny(gray, 36, 90) > 0))
+    observed = cv2.Canny(cv2.cvtColor(seen, cv2.COLOR_RGB2GRAY), 24, 55)
+    distance = cv2.distanceTransform(255 - observed, cv2.DIST_L2, 3)
+    # Allow a little more motion locally than for the whole sprite.
+    for quarter in (np.s_[:h//2, :w//2], np.s_[:h//2, w//2:],
+                    np.s_[h//2:, :w//2], np.s_[h//2:, w//2:]):
+        offsets = distance[quarter][edges[quarter]]
+        if len(offsets) < 32 or (offsets <= 4).mean() < .5:
+            return None
+    near = distance <= 3
+    return float(close[solid].mean()), float(near[edges].mean()), float(near[outline].mean())
+
+
+def _rim_fit(template, points, desc, row, image):
+    sprite, src, features = template
+    if len(src) < 4:
+        return None
+    h, w = sprite.shape[:2]
+    _, index, clear = _neighbors(features, desc)
+    if clear.sum() < 4:
+        return None
+    _, back, _ = _neighbors(desc, features)
+    use = clear & (back[index] == np.arange(len(features)))
+    src, dst = src[use], points[index[use]]
+    # Different gradient directions on the same corner are not extra votes.
+    unique = np.unique(dst.round(), axis=0, return_index=True)[1]
+    if len(unique) < 4:
+        return None
+    src, dst = src[unique], dst[unique]
+    height = image.height
+    ax, end = row["span"]
+    # An animated outline can move more than an inner texture. Scale the fit
+    # tolerance with the bar, but never let a wide bar swallow a second pose.
+    tolerance = max(2.5, min(.015 * height, .04 * (end - ax)))
+    matrix, kept = cv2.estimateAffinePartial2D(src, dst, method=cv2.RANSAC,
+                                               ransacReprojThreshold=tolerance)
+    if matrix is None:
+        return None
+    use = kept.ravel().astype(bool)
+    count = int(use.sum())
+    if count < max(4, .6 * len(src)):
+        return None
+    coverage = cv2.contourArea(cv2.convexHull(src[use])) / (w*h)
+    scale = np.linalg.norm(matrix[:, 0])
+    cx, cy = matrix @ [w/2, h/2, 1]
+    left, top, right, bottom = row["roi"]
+    if not (coverage >= 3 * _NORMAL_COVERAGE and .05*height < h*scale < .6*height
+            and matrix[0, 0] > .90*scale and ax <= cx <= end and top < cy < bottom
+            and 0 < bottom-cy < h*scale and (dst[use, 1] < bottom - .01*height).all()
+            and left <= cx - w*scale/2 and cx + w*scale/2 <= right
+            and ((dst[use, 0] >= ax) & (dst[use, 0] <= end)).all()):
+        return None
+    scores = _surface_match(sprite, matrix, image, row)
+    if not scores:
+        return None
+    color, edges, outline = scores
+    # A sparse fit is only a location proposal. Demand near-complete agreement
+    # on silhouette and surface; a well-supported pose tolerates moving limbs.
+    if count < _STRONG_INLIERS:
+        if color < .90 or edges < .80 or outline < .80:
+            return None
+    elif color < .75 or edges < .75 or outline < .50:
+        return None
+    return {"inliers": count, "coverage": round(coverage, 3), "identity_only": True,
+            "surface": {"color": round(color, 3), "edges": round(edges, 3), "outline": round(outline, 3)}}
+
+
+def _rim_identity(index_file, stamp, templates, support, points, desc, row, image, gray):
+    """Recover sparse sprites and animated poses only after ordinary matching abstains."""
+    if not stamp or not row.get("span"):
+        return None
+    # Reuse a clear shortlist. Without one, consider only sprites whose
+    # eroded interiors contain too few keypoints to rank reliably.
+    ranked = sorted(support, key=support.get)
+    clear = len(ranked) >= 2 and support[ranked[0]] < .8 * support[ranked[1]]
+    if clear:
+        wanted = set(ranked[:2])
+    else:
+        wanted = {g[-1][0] for g in templates if g and max(len(t[4]) for t in g) < 32}
+    # Bound cold-start cost; never remove a rival to fit the limit.
+    if not wanted or len(wanted) > 6:
+        return None
+    try:
+        _, folder, entries = _catalog(index_file, stamp)
+        if index_file.stat().st_mtime_ns != stamp:
+            return None
+    except (OSError, ValueError, KeyError):
+        return None
+    x, y, right, bottom = row["roi"]
+    # Quantize the background for reuse; cache sprite data, never frame pixels.
+    median = np.median(gray[y:bottom:4, x:right:4])
+    shade = max(32, min(224, 32 * round(median / 32)))
+    candidates = [e for e in entries if e.get("id") in wanted and e.get("sha256")]
+    rows = gallery_variants(candidates, folder, None, "rim-v1",
+                            lambda data: _rim_template(data, shade), None, None)
+    if len(rows) != len(wanted) or {e["id"] for e, _ in rows} != wanted:
+        return None
+    found = []
+    for entry, template in rows:
+        fit = _rim_fit(template, points, desc, row, image)
+        if fit:
+            found.append({"id": entry["id"], "name": entry["name"], **fit})
+    if len(found) != 1:
+        return None
+    winner = found[0]
+    if clear and winner["id"] != ranked[0]:
+        return None
+    if not _distinct_sprite(index_file, stamp, winner["id"]):
+        return None
+    return winner
+
+
 def match_monsters(frame, gallery, index_file=None):
     rows = [r for r in gallery["rows"] if r["owner"] == "enemy"]
     result = {"method":"sift-affine-v1", "rows":[]}
@@ -337,7 +492,12 @@ def match_monsters(frame, gallery, index_file=None):
     revision, templates = _load(index_file, stamp)
     result.update(revision=revision, templates=len(templates))
     with frame.submitted_image() as image:
-        gray = np.asarray(image.convert("L"))
+        _match_bodies(image, rows, result, templates, index_file, stamp)
+    return result
+
+
+def _match_bodies(image, rows, result, templates, index_file, stamp):
+    gray = np.asarray(image.convert("L"))
     height,width = gray.shape
     queries = None
     for i,row in enumerate(rows):
@@ -404,7 +564,11 @@ def match_monsters(frame, gallery, index_file=None):
                     entry["post_candidate"] = candidate
                 else:
                     entry["candidate"] = candidate
-    return result
+        # A contested ordinary pose is not a miss. Never break its tie here.
+        if support is not None and not hits and not entry["candidate"] and not entry.get("post_candidate"):
+            fit = _rim_identity(index_file, stamp, templates, support, points, desc, entry, image, gray)
+            if fit:
+                entry["post_candidate"] = fit
 
 
 def _strong_candidate(row):
@@ -715,15 +879,28 @@ def _single_icon_shape(crop, shape, *, above_sprite=False):
             and icon[2*h//3:, w//3:2*w//3].mean() > 0.85 and icon[2*h//3:].mean() < 0.65)
 
 
-def _possible_card_count(crop, has_red, white_digits):
-    """A compact purple patch and white pixels warrant a question, not a count."""
-    if has_red or white_digits < MIN_WHITE_PIXELS:
+def _possible_card_count(crop, has_red, white_digits, *, allow_mixed=False):
+    """Suggest checking a count, never infer its value. Local reviews still reject mixed rows."""
+    if (has_red and not allow_mixed) or (not has_red and white_digits < MIN_WHITE_PIXELS):
         return False
-    r, g, b = np.asarray(crop.convert("RGB"), dtype=np.int16).transpose(2, 0, 1)
+    rgb = np.asarray(crop.convert("RGB"), dtype=np.int16)
+    r, g, b = rgb.transpose(2, 0, 1)
     purple = (b > 95) & (b - r > 15) & (r - g > 8)
     boxes = cv2.connectedComponentsWithStats(purple.astype(np.uint8))[2]
-    return any(16 <= h <= 64 and .5*h <= w <= 1.25*h and area >= .35*w*h
-               for x, y, w, h, area in boxes[1:])
+    for x, y, w, h, area in boxes[1:]:
+        if not (16 <= h <= 64 and .5*h <= w <= 1.25*h and area >= .35*w*h):
+            continue
+        if not has_red:
+            return True
+        # Red can be a sword or part of the sprite. White near a sword is not
+        # evidence for a card count: require its own compact glyph at lower left.
+        white = (rgb.min(2) >= 180) & (np.ptp(rgb, axis=2) <= 45)
+        glyphs = cv2.connectedComponentsWithStats(white.astype(np.uint8))[2]
+        for gx, gy, gw, gh, size in glyphs[1:]:
+            if (size >= MIN_WHITE_PIXELS and .2*h <= gh <= .55*h and .18*gh <= gw <= gh
+                    and x - .4*w <= gx + gw/2 <= x + .05*w and y + .8*h <= gy + gh/2 <= y + 1.22*h):
+                return True
+    return False
 
 
 def intent_hint(frame, matches):
@@ -740,7 +917,7 @@ def intent_hint(frame, matches):
             red, white, blank, down = _analyze_intent_crop(crop, check_arrows=True)
             if blank:
                 continue
-            if _possible_card_count(crop, red, white):
+            if _possible_card_count(crop, red, white, allow_mixed=True):
                 shape = "card_count"
             elif down and not white:
                 shape = "down_arrow"
@@ -779,8 +956,8 @@ def check_first_pass_intents(frame, observation, matches):
         numbered = enemy.get("intent_damage") is not None or enemy.get("intent_hits") is not None
         # A locator or colour candidate alone warrants a question, not a correction.
         if hint == "card_count":
-            count = re.search(r"状态牌\s*[×xX*]\s*[1-9][0-9]*|[1-9][0-9]*\s*张状态牌", text)
-            if not count or (numbered and "攻击" not in text):
+            parts = intent_parts(enemy)
+            if not any(p.get("count") for p in parts) or (numbered and not any(p["kind"] == "attack" for p in parts)):
                 row["intent_warning"] = "疑似紫色牌形旁有白字，请核对状态牌张数与攻击数字的归属。"
         elif hint == "loop" and (numbered or ("逃跑" not in text and "懦弱" not in text)):
             row["intent_warning"] = "疑似无白字的红色弯箭头，请核对是否为逃跑。"
@@ -867,6 +1044,7 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
                     items[key]["card_count_candidate"] = True
                     card_rows.append(key)
             intent = enemy.get("intent") or ""
+            has_attack = any(p["kind"] == "attack" for p in intent_parts(enemy))
             if row.get("recovered") and has_red and not down and white_digits >= MIN_WHITE_PIXELS:
                 # This row has no initial intent reading to cross-check against.
                 conflicts.append(key)
@@ -876,9 +1054,9 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
                 items[key]["escape_conflict"] = True
                 conflicts.append(key)
                 disputed[key] = "unresolved_escape_with_digits"
-            elif key in card_rows and ("攻击" in intent or enemy.get("intent_damage") is not None):
+            elif key in card_rows and (has_attack or enemy.get("intent_damage") is not None):
                 disputed[key] = "unresolved_card_or_attack"
-            elif down and ("逃跑" in intent or "懦弱" in intent or "攻击" in intent):
+            elif down and ("逃跑" in intent or "懦弱" in intent or has_attack):
                 disputed[key] = "unresolved_down_arrow"
             if (verify_icon and not down and len(rows) == 1 and row.get("applied") and not row.get("conflict")
                     and not row.get("post_candidate")
@@ -960,7 +1138,7 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
     if compound:
         content[-1]["text"] += (f"核对{'、'.join(compound)}：红剑和红色向下箭头是两个图标，"
                                 '若两者并排，写 ["attack","debuff"]，只抄剑旁白字。')
-    known = {"enum": ["attack", "buff", "defend", "card_debuff", "debuff", "escape", "stun", "sleep"]}
+    known = {"enum": list(ICON_LABELS)}
     if card_rows:
         known["enum"].append("status_card")
     any_icon = {"enum": [*known["enum"], "other"]}
@@ -1021,27 +1199,15 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
         report["error"] = "cancelled"
         return report
 
-    intent_labels = {
-        "attack": "攻击",
-        "buff": "增益",
-        "defend": "防守",
-        "card_debuff": "卡牌减益",
-        "debuff": "减益",
-        "escape": "逃跑",
-        "stun": "眩晕",
-        "sleep": "睡眠",
-    }
-
     for row, enemy in targets:
         key = f"E{row['index'] + 1}"
         verdict = result.get(key) or {}
         if isinstance(verdict.get("icons"), list):
-            raw_icons = [x for x in verdict["icons"] if isinstance(x, str) and x != "unknown"]
+            icons = [x for x in verdict["icons"] if isinstance(x, str) and x != "unknown"]
         elif isinstance(verdict.get("kind"), str) and verdict["kind"] != "unknown":
-            raw_icons = [verdict["kind"]]
+            icons = [verdict["kind"]]
         else:
-            raw_icons = []
-        icons = list(dict.fromkeys(raw_icons))
+            icons = []
         raw_text = verdict.get("raw_text")
         raw_text = raw_text.strip() if isinstance(raw_text, str) else ""
         dmg = verdict.get("damage") if type(verdict.get("damage")) is int else None
@@ -1084,7 +1250,7 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
                         prev_hits = enemy.get("intent_hits")
                         hits = prev_hits if type(prev_hits) is int and prev_hits >= 1 else 1
             elif icon == "status_card":
-                count = int(raw_text) if m_single else 0
+                count = int(raw_text) if m_single and icons.count("status_card") == 1 else 0
                 if not 1 <= count <= 1_000_000:
                     items[key]["pixel_guard"] = "unreadable_card_count"
                     parts.append("添加状态牌")
@@ -1093,8 +1259,8 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
             elif icon == "other":
                 if label:
                     parts.append(label)
-            elif icon in intent_labels:
-                parts.append(intent_labels[icon])
+            elif icon in ICON_LABELS:
+                parts.append(ICON_LABELS[icon])
 
         # White pixels flag a conflict; they do not identify the icon or read its value.
         disputed_escape = check_escape and has_red and white_digits >= MIN_WHITE_PIXELS and "escape" in icons
@@ -1108,7 +1274,7 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
             enemy.update(intent=None, intent_damage=None, intent_hits=None)
             items[key]["pixel_guard"] = disputed.get(key, "unresolved_escape_with_digits")
         elif parts:
-            enemy["intent"] = "+".join(dict.fromkeys(parts))
+            enemy["intent"] = "+".join(parts)
             if has_valid_attack:
                 enemy["intent_damage"] = dmg
                 enemy["intent_hits"] = hits
@@ -1116,7 +1282,7 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
                 enemy["intent_damage"] = None
                 enemy["intent_hits"] = None
         elif white_digits < MIN_WHITE_PIXELS and (
-            enemy.get("intent_damage") is not None or "攻击" in (enemy.get("intent") or "")
+            enemy.get("intent_damage") is not None or any(p["kind"] == "attack" for p in intent_parts(enemy))
         ):
             if has_red and not check_escape and not matches.get("anchored"):
                 enemy["intent"] = "逃跑"

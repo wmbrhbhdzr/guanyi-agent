@@ -56,9 +56,9 @@ def block_warnings(observation, gallery):
 def _panel(source, frame_size, targets, icon_scale=1):
     sx = source.width / frame_size[0]
     sy = source.height / frame_size[1]
-    unit = frame_size[1] / HEIGHT / icon_scale
+    bar_unit = frame_size[1] / HEIGHT / icon_scale
 
-    def native_box(x, y, bounds):
+    def native_box(x, y, bounds, unit=bar_unit):
         left, top, right, bottom = bounds
         return (max(0, round((x + left*unit)*sx)), max(0, round((y + top*unit)*sy)),
                 min(source.width, round((x + right*unit)*sx)), min(source.height, round((y + bottom*unit)*sy)))
@@ -75,10 +75,12 @@ def _panel(source, frame_size, targets, icon_scale=1):
         key = chr(ord("A") + index)
         anchor_x, anchor_y = row["anchor"]
         x, y = hit["center"]
-        right = max(128, (x-anchor_x)/unit + 20)
+        # A dense row can have a different pitch from the bar and its shield.
+        icon_unit = frame_size[1] / HEIGHT / row.get("icon_scale", icon_scale)
+        right = max(128, (x-anchor_x + 20*icon_unit) / bar_unit)
         bar = native_box(anchor_x, anchor_y, (-5, -12, right, 32))
-        icon = native_box(x, y, (-12, -11, SLOT_PITCH-2, 15))
-        digit = native_box(x, y, (2, 0, SLOT_PITCH-4, 15))
+        icon = native_box(x, y, (-12, -11, SLOT_PITCH-2, 15), icon_unit)
+        digit = native_box(x, y, (2, 0, SLOT_PITCH-4, 15), icon_unit)
         field = hit.get("field", "amount")
         if field == "block":
             # Blue shield obscures the cap. Its number is centred slightly

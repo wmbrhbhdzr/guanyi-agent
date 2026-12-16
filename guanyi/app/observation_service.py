@@ -155,9 +155,14 @@ class ObservationService:
                     raise KeyError(key)
                 if isinstance(parent, dict) and key not in parent: raise KeyError(key)
                 before = copy.deepcopy(parent[key]); parent[key] = copy.deepcopy(value)
+                if task["game"] == "sts2" and path[0] == "hand" and key == "cost":
+                    if parent.pop("cost_marked", None) is False:
+                        before = "无"
+                    if value == "无":
+                        parent.update(cost=None, cost_marked=False, upgraded=None)
                 if path[0] == "hand" and key == "name" and before != value:
                     # A changed identity invalidates cached card semantics; no silent default fee.
-                    for derived in ("card_type", "playable", "keywords"):
+                    for derived in ("card_type", "playable", "keywords", "cost_marked"):
                         parent.pop(derived, None)
                     parent["cost"] = None; parent["upgraded"] = None
                 if "statuses" in path and key in ("name", "amount") and before != value:

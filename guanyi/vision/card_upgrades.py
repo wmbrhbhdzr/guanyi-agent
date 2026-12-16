@@ -1,14 +1,119 @@
-"""Verify contradictory hand card upgrade flags against native hand pixels."""
+"""Review STS2 upgrade marks using only same-frame hand pixels."""
 
 import base64
 import io
+import re
 import time
 
+import cv2
+import numpy as np
+
 from ..agent.runtime import wait_call
-from .hand_geometry import red_badge_centers, title_panel
+from .hand_geometry import aligned_badges, red_badge_centers, title_panel
 from .schema import load_unique_json
 
 PLUS_SUFFIXES = ("+", "＋")
+
+
+def _suffix(ink, red, height):
+    """Return a separate cross or its two visible arms against an occluding badge."""
+    boxes = cv2.connectedComponentsWithStats(ink.astype(np.uint8))[2]
+    marks = sorted((int(x), int(y), int(w), int(h)) for x, y, w, h, area in boxes[1:] if area >= 4)
+    if len(marks) < 3:
+        return None
+    x, y, w, h = marks[-1]
+    if .005 * height <= w <= .012 * height and .7 * w <= h <= 1.4 * w:
+        glyph = ink[y:y+h, x:x+w]
+        cols, rows = glyph.sum(0), glyph.sum(1)
+        if (max(i + width for i, _, width, _ in marks[:-1]) < x
+                and .2*w <= cols.argmax() <= .75*w and .2*h <= rows.argmax() <= .75*h
+                and cols.max() >= .7*h and rows.max() >= .7*w and glyph.mean() < .55):
+            return "cross", x, y + h/2, x + w
+        return None
+    # A short horizontal to the left and a stem below are insufficient on
+    # their own. The red badge must actually cover their intersection.
+    left, top, width, thick = marks[-2]
+    if (max(i + size for i, _, size, _ in marks[:-2]) <= left
+            and 2 <= thick < width <= .005 * height and 2 <= w <= h <= .005 * height
+            and 0 <= x - left - width <= .002 * height and 0 <= y - top - thick <= .002 * height
+            and top >= thick and red[top-thick:top+thick, x:].mean() >= .7
+            and red[top:top+thick, x:x+w].any()):
+        return "occluded", left, top + thick/2, x + w
+    return None
+
+
+def _overlap_mark(image, current, neighbour, length):
+    """Check a Chinese title and its trailing mark between adjacent cost badges."""
+    x, y = current
+    nx, ny = neighbour
+    height = image.height
+    if not .10 * height <= nx - x <= .19 * height or abs(ny - y) > .05 * height:
+        return None
+    mid = round((y + ny) / 2 + .012 * height)
+    left, right = x + round(.04 * height), nx - round(.008 * height)
+    top, bottom = mid - round(.02 * height), mid + round(.02 * height)
+    box = [left, top, right, bottom]
+    rgb = np.asarray(image.crop(box), dtype=np.int16)
+    r, g, b = rgb.transpose(2, 0, 1)
+    # Allow cyan glow to wash over part of the suffix, not the title itself.
+    ink = (g > 190) & (g - r > 45) & (g - b > 45) & (r > 55)
+    red = (r > 160) & (r - g > 65) & (r - b > 70)
+    mark = _suffix(ink, red, height)
+    if not mark:
+        return None
+    shape, start, cy, end = mark
+    if not .014 * height <= np.hypot(nx - (left + end), ny - (top + cy)) <= .024 * height:
+        return None
+    # The preceding text must be a continuous band of character-sized green
+    # strokes, not a glowing frame, digit, or the tail of the last character.
+    ys, xs = np.where((ink & (g - b > 105))[:, :start])
+    if not len(xs):
+        return None
+    step = (start - xs.min()) / length
+    centre = left + (start + xs.min()) / 2
+    if (not .07 * height <= centre - x <= .105 * height
+            or not .014 * height <= step <= .020 * height or start - xs.max() > .3 * step):
+        return None
+    groups = (start - 1 - xs) * length // (start - xs.min())
+    for index in range(length):
+        strokes = ys[groups == index]
+        if (not .1 * step**2 <= len(strokes) <= .7 * step**2
+                or not .55 * step <= np.ptp(strokes) <= 1.4 * step):
+            return None
+        if index == 0 and abs(strokes.mean() - cy) > .22 * step:
+            return None
+    return {"box": box, "shape": shape}
+
+
+def check_overlapping_upgrades(frame, observation):
+    """Check missing suffixes against the same frame, without another model request."""
+    hand = observation.get("hand") or []
+    if observation.get("scene") != "combat" or observation.get("tooltips") or len(hand) < 3:
+        return []
+    candidates = {}
+    for index, card in enumerate(hand[:-1]):
+        name = (card.get("name") or "").strip()
+        if (card.get("upgraded") is not True and re.fullmatch(r"[\u4e00-\u9fff]{2,}", name)
+                and type(card.get("cost")) is int and type(hand[index+1].get("cost")) is int):
+            candidates[index] = name
+    if not candidates:
+        return []
+    changes = []
+    with frame.native_image() as image:
+        slots = aligned_badges(image, len(hand))
+        if any(hand[i].get("cost") is None for i in slots):
+            return []
+        for index, name in candidates.items():
+            if index not in slots or index+1 not in slots:
+                continue
+            evidence = _overlap_mark(image, slots[index], slots[index+1], len(name))
+            if not evidence:
+                continue
+            card = hand[index]
+            changes.append({"field": f"hand[{index}]", "hand_index": index, "previous": dict(card), **evidence,
+                            "reason": "同帧原图核对相邻费用标与绿色牌名，末字外可辨升级加号"})
+            card.update(name=name + "+", upgraded=True)
+    return changes
 
 
 def _contradictory_cards(observation):

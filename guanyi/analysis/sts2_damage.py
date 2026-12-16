@@ -56,7 +56,7 @@ def estimate_hit(payload, card_index, target_index, rule, sources):
         source = by_title.get("【力量】STRENGTH", {})
         if type(strength) is not int or strength < 0:
             return None
-        if "- 效果：增加攻击牌造成的伤害值点。" not in source.get("text", "").splitlines():
+        if "- 效果：按当前数值调整攻击牌造成的伤害值，正数增加，负数减少。" not in source.get("text", "").splitlines():
             return None
         required.add(source["id"])
 

@@ -78,6 +78,19 @@ class WindowUITests(unittest.TestCase):
         self.panel.window_var.set(another.label); self.panel.select_window()
         self.assertEqual(self.panel.selected_window.hwnd, 11)
 
+    def test_denied_preview_reports_capture_time_not_model_attempts(self):
+        from guanyi.capture import CaptureError
+        self.backend.error = CaptureError("capture_access_denied", "Windows 拒绝采集该窗口")
+        self.panel.capture_window(False); self.pump()
+        text = self.panel.summary_text.get("1.0", "end")
+        self.assertIn("capture_access_denied", text)
+        self.assertIn("采集耗时：%.1f ms" % self.panel.result["capture_elapsed_ms"], text)
+        self.assertIn("未请求模型", text)
+        self.assertNotIn("尝试：", text)
+        self.assertNotIn("结束原因：", text)
+        self.assertIn("采集未完成", self.panel.status_var.get())
+        self.assertEqual(self.vision.calls, [])
+
     def test_05_capture_error_stops_continuous(self):
         from guanyi.capture import CaptureError
         self.backend.error = CaptureError("window_closed", "窗口已关闭")

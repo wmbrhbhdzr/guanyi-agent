@@ -48,6 +48,25 @@ class ReviewUITests(unittest.TestCase):
         self.assertEqual(self.editor.task["original"]["player"]["hp"], 68)
         self.assertEqual(str(self.panel.choose_button.cget("state")), "normal")
 
+    def test_review_displays_effective_intent_but_edits_source_and_distinguishes_no_marker(self):
+        self.panel.result = recognition()
+        self.panel.result["observation"]["enemies"][0]["intent"] = "攻击+盾牌，防守"
+        self.panel.begin_review()
+        self.select_path(["enemies", 0, "intent"])
+        tree = self.editor.tree
+        self.assertEqual(tree.set(tree.selection()[0], "value"), "攻击、防御")
+        self.assertEqual(self.editor.value_var.get(), "攻击+盾牌，防守")
+        self.select_path(["hand", 0, "cost"])
+        self.editor.value_var.set("无")
+        self.assertTrue(self.editor.apply_field())
+        self.select_path(["hand", 0, "upgraded"])
+        self.assertEqual(tree.set(tree.selection()[0], "value"), "不适用")
+        self.select_path(["hand", 0, "cost"])
+        self.assertEqual(self.editor.value_var.get(), "无")
+        self.editor.value_var.set("0")
+        self.editor.save(True)
+        self.assertEqual(self.editor.task["payload"]["hand"][0], dict(name="打击", cost=0, upgraded=None))
+
     def test_03_invalid_edit_stays_on_page_and_not_confirmed(self):
         self.panel.result = recognition(); self.panel.begin_review()
         self.select_path(["player", "hp"]); self.editor.value_var.set("-5")

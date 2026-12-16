@@ -19,8 +19,10 @@ from ..vision.sts2_monsters import (match_monsters, apply_monster_names, monster
                                     check_first_pass_intents, read_enemy_intents, supports_compact_rows,
                                     supports_inline_edges)
 from ..vision.status_counters import block_warnings, read_status_counters
-from ..vision.card_upgrades import verify_card_upgrades
+from ..vision.card_upgrades import check_overlapping_upgrades, verify_card_upgrades
 from ..vision.hand_slots import verify_hand_slots
+from ..vision.cost_markers import check_cost_markers
+from ..vision.sts2_intents import intent_parts
 from ..vision.enemy_rows import verify_enemy_rows
 from ..vision.diagnostics import model_error
 from ..vision.game_detection import detect_game
@@ -352,12 +354,29 @@ class VisionService:
                             "field": f"hand[{slots['inserted_index']}]", "previous": None,
                             "reason": "同帧分槽复读确认相邻同名手牌漏读一张",
                         })
+            # Do not override a conflicting local reread or renumber its slots.
+            hand_changes = []
+            if (use_gallery and observation["scene"] == "combat" and len(observation.get("hand") or []) >= 3
+                    and "upgrade_pass" not in record and "hand_pass" not in record):
+                before_hand = time.monotonic()
+                record["normalizations"].extend(check_cost_markers(frame, observation))
+                hand_changes = check_overlapping_upgrades(frame, observation)
+                record["gallery_timings"]["hand_check_ms"] = round((time.monotonic() - before_hand) * 1000, 1)
+                record["normalizations"].extend(hand_changes)
         except (OSError, ValueError, KeyError):
             record["error"] = {"code": "reference_error", "message": "本地卡牌规则资料无法读取，本次未采用识别结果。",
                                "action": "检查knowledge/visual/sts2/card_rules.json，或切换通用识别。"}
             return finish()
-        record.update(ok=True, observation=observation, summary=summarize_observation(observation),
-                      warnings=observation_warnings(observation))
+        if game == "sts2":
+            enemies = observation["enemies"]
+            record["intent_details"] = None if enemies is None else [intent_parts(e) or None for e in enemies]
+        record.update(ok=True, observation=observation, summary=summarize_observation(observation, game=game),
+                      warnings=observation_warnings(observation, game=game))
+        if hand_changes:
+            warning = "重叠手牌：本机依据原图补了升级标记，请核对：" + "、".join(
+                f"第{item['hand_index'] + 1}张 {item['previous']['name'].strip()}+" for item in hand_changes) + "。"
+            record["warnings"].append(warning)
+            record["summary"] += "\n" + warning
         if references:
             record["summary"] += "\n\n已提供%d张敌人/增减益参考图：名称可按外形比对，并非都在画面上直接显示；当前数值仍取自当前截图。" % len(references)
             record["identity_evidence"] = "visual_reference_candidates_not_verified"
@@ -414,7 +433,8 @@ class VisionService:
             for row in monsters["rows"]:
                 if row.get("post_candidate") and row.get("applied"):
                     name = row["post_candidate"]["name"]
-                    warning = f"敌人{row['index'] + 1}：模型未读出名称，本机按两处外形匹配补为“{name}”，请核对。"
+                    evidence = "轮廓和配色" if row["post_candidate"].get("surface") else "两处外形匹配"
+                    warning = f"敌人{row['index'] + 1}：模型未读出名称，本机按{evidence}补为“{name}”，请核对。"
                     record["warnings"].append(warning)
                     record["summary"] += "\n" + warning
                 if row.get("intent_warning"):

@@ -48,7 +48,8 @@ POWERS_KEEP = ["VULNERABLE", "WEAK", "STRENGTH", "DEXTERITY", "FRAIL", "THORNS",
                "DEMON_FORM", "JUGGERNAUT", "REGEN", "BLOCK_NEXT_TURN", "FLAME_BARRIER", "PYRE",
                "ESCAPE_ARTIST", "HARD_TO_KILL", "SWIPE", "FLUTTER", "IMBALANCED", "PLATING",
                "SLUMBER", "ARTIFACT", "AGGRESSION", "MAYHEM", "MINION", "SETUP_STRIKE",
-               "SHRINK", "ILLUSION", "TERRITORIAL", "BURROWED"]
+               "SHRINK", "ILLUSION", "TERRITORIAL", "BURROWED", "REATTACH", "DARK_EMBRACE",
+               "SLIPPERY", "SANDPIT"]
 RELICS_KEEP = ["BURNING_BLOOD", "RED_SKULL", "PAPER_PHROG", "SELF_FORMING_CLAY", "BAG_OF_MARBLES"]
 
 ACT_CN = {
@@ -360,9 +361,19 @@ def power_block(power):
         # Rendered point gains / damage can contain example amounts. Leave
         # percentages, durations and fixed per-turn decrements untouched.
         text = re.sub(r"(获得|造成)\[blue\]\d+\[/blue\]点", r"\1相应", text)
-        if "{Amount:energyIcons()}" in (power.get("description_raw") or ""):
+        text = re.sub(r"抽\[blue\]\d+\[/blue\]张牌", "抽相应数量的牌", text)
+        # The rendered description may contain an empty amount and only the
+        # positive branch. Preserve both directions, not a made-up counter.
+        raw = power.get("description_raw") or ""
+        if "{Amount:cond:<0?减少|增加}" in raw and "{Amount:abs()}" in raw:
+            text = re.sub(r"^增加(.+?)值\[blue\]\[/blue\]点。$",
+                          r"按当前数值调整\1值，正数增加，负数减少。", text)
+        if "{Amount:energyIcons()}" in raw:
             text = re.sub(r"\[energy:\d+\]", "相应能量", text)
     effect = clean_text(text)
+    if power.get("stack_type") == "Counter" and re.fullmatch(r"[^。]+的能力。", effect):
+        # An attribution alone does not define what this counter measures.
+        effect += "该条目未说明计数的具体作用，不据此推算伤害或剩余回合。"
     if power.get("id") == "ESCAPE_ARTIST":
         effect = "试图在当前计数所示的回合后逃离战斗。"
     elif power.get("id") == "HARD_TO_KILL":

@@ -3,6 +3,8 @@
 import json
 import re
 
+from .sts2_intents import intent_label, intent_parts
+
 
 OBSERVATION_EXAMPLE = {
     "scene": "combat",
@@ -176,7 +178,7 @@ def parse_observation(text):
     return value
 
 
-def observation_warnings(value):
+def observation_warnings(value, *, game="generic"):
     warnings = list(value["uncertainties"])
     if value["scene"] == "unknown":
         warnings.append("无法确认这是哪类游戏画面")
@@ -188,11 +190,19 @@ def observation_warnings(value):
             if value[key] is None:
                 warnings.append("%s区域未识别" % label)
         for i, card in enumerate(value["hand"] or [], 1):
-            if card["name"] is None or (card["cost"] is None and card.get("playable") is not False):
+            unknown_cost = card["cost"] is None and card.get("cost_marked") is not False
+            if card["name"] is None or (unknown_cost and card.get("playable") is not False):
                 warnings.append("第%d张手牌的名称或费用未识别" % i)
         for i, enemy in enumerate(value["enemies"] or [], 1):
             if enemy["hp"] is None or enemy["intent"] is None:
                 warnings.append("第%d个敌人的血量或意图未识别" % i)
+            if game == "sts2":
+                parts = intent_parts(enemy)
+                strikes = [p for p in parts if p["kind"] == "attack"]
+                if len(strikes) > 1 or any("text" in p for p in strikes):
+                    warnings.append("敌人%d的攻击描述与单次伤害、次数不能一一对应，请核对" % i)
+                elif not strikes and (enemy["intent_damage"] is not None or enemy["intent_hits"] is not None):
+                    warnings.append("敌人%d有攻击数字但没有明确的攻击意图，请核对数字归属" % i)
         for label, owner in [("玩家", value["player"])] + [
                 ("敌人%d" % i, enemy) for i, enemy in enumerate(value["enemies"] or [], 1)]:
             for status in owner.get("statuses") or []:
@@ -216,7 +226,7 @@ def annotate_tooltip_sources(value):
                 status["description"] = tip["text"]
 
 
-def summarize_observation(value):
+def summarize_observation(value, *, game="generic"):
     def show(item):
         return "未识别" if item is None else str(item)
     scenes = {"combat": "战斗", "map": "地图", "reward": "奖励", "menu": "菜单", "unknown": "未识别"}
@@ -237,22 +247,30 @@ def summarize_observation(value):
     if value["hand"] is None:
         lines.append("手牌：区域未识别")
     else:
-        cards = ["%s（%s%s）" % (show(c["name"]),
-                 "诅咒，不能被打出，虚无；规则资料" if c.get("playable") is False
-                 else "费用" + show(c["cost"]), "，已升级" if c["upgraded"] is True else
-                 "，未升级" if c["upgraded"] is False else "，升级状态未识别")
-                 for c in value["hand"]]
+        cards = []
+        for c in value["hand"]:
+            if c.get("cost_marked") is False:
+                detail = "无费用标记，升级不适用"
+            else:
+                upgrade = {True: "已升级", False: "未升级", None: "升级状态未识别"}[c["upgraded"]]
+                detail = upgrade if c.get("playable") is False else "费用%s，%s" % (show(c["cost"]), upgrade)
+            if c.get("playable") is False:
+                detail = "诅咒，不能被打出，虚无；规则资料，" + detail
+            cards.append("%s（%s）" % (show(c["name"]), detail))
         lines.append("手牌：" + ("、".join(cards) or "画面显示为空"))
     if value["enemies"] is None:
         lines.append("敌人：区域未识别")
     else:
         for i, enemy in enumerate(value["enemies"], 1):
-            attack = ("；单次伤害%s，次数%s" % (show(enemy["intent_damage"]), show(enemy["intent_hits"]))) if enemy["intent_damage"] is not None else ""
+            label = intent_label(intent_parts(enemy)) if game == "sts2" else enemy["intent"]
+            attack = ""
+            if enemy["intent_damage"] is not None or enemy["intent_hits"] is not None:
+                attack = "；单次伤害%s，次数%s" % (show(enemy["intent_damage"]), show(enemy["intent_hits"]))
             lines.append("敌人%d：%s　血量%s/%s　格挡%s\n    意图：%s%s" % (
                 i, show(enemy["name"]), show(enemy["hp"]), show(enemy["max_hp"]), show(enemy["block"]),
-                show(enemy["intent"]), attack))
+                show(label), attack))
             lines.append("    " + status_text(enemy))
-    notes = observation_warnings(value)
+    notes = observation_warnings(value, game=game)
     if value.get("tooltips"):
         lines.append("\n悬停详情（当前截图文字）：")
         for tip in value["tooltips"]:

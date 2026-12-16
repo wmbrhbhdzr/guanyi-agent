@@ -5,8 +5,9 @@ import re
 from pathlib import Path
 
 from ..knowledge.sts2_cards import CARD_SECTION, card_rule, lookup
+from ..vision.sts2_intents import intent_label, intent_parts
 from .sts2_damage import calculation, check_hit_reason, check_untargeted_reason, estimate_hit
-from .sts2_tactics import (attacking, card_effects, check_loss, check_payment, check_pressure,
+from .sts2_tactics import (card_effects, check_loss, check_payment, check_pressure,
                            loss_context, loss_notes, payment_context)
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -22,8 +23,11 @@ def _card_source_id(rule, sources):
                  and s.get("title") in titles and s.get("text", "").strip()), None)
 
 
-def _cost_error(cost, energy):
+def _cost_error(card, energy):
     """Both the candidate list and the final check use the reviewed cost, not the base cost."""
+    if card.get("cost_marked") is False:
+        return "该牌无费用标记，不能按零费出牌"
+    cost = card.get("cost")
     if type(energy) is not int or (type(cost) is int and cost > energy):
         return "费用超过当前能量或能量未知"
     if type(cost) is not int and cost != "X":
@@ -82,15 +86,15 @@ class Sts2AnalysisAdapter:
                           and statuses and all(s.get("name") for s in statuses))
         hand = payload.get("hand") or []
         reviewed_cards = {hand[p[1]]["name"] for p in paths
-                          if len(p) == 3 and p[0] == "hand" and p[2] == "upgraded"
-                          and type(p[1]) is int and 0 <= p[1] < len(hand)}
+                          if len(p) == 3 and p[0] == "hand" and type(p[1]) is int and 0 <= p[1] < len(hand)
+                          and (p[2] == "upgraded" or (p[2] == "cost" and hand[p[1]].get("cost_marked") is False))}
         resolved = set()
         for note in notes:
             if names_reviewed and re.fullmatch(r"玩家[^，。；]*状态图标名称未知[。]?", note):
                 resolved.add(note)
             match = re.fullmatch(r"手牌[“「](.+?)[”」]的升级状态无法确定[。]?", note)
             if match and match[1] in reviewed_cards and all(
-                c.get("upgraded") is not None for c in hand if c.get("name") == match[1]
+                c.get("upgraded") is not None or c.get("cost_marked") is False for c in hand if c.get("name") == match[1]
             ):
                 resolved.add(note)
         return {**payload, "uncertainties": [n for n in notes if n not in resolved]}
@@ -131,7 +135,7 @@ class Sts2AnalysisAdapter:
             required = self.requires_enemy_target(rule)
             blocked = self.unplayable(card, rule)
             options = []
-            if not blocked and required is not None and not _cost_error(card.get("cost"), payload["player"].get("energy")):
+            if not blocked and required is not None and not _cost_error(card, payload["player"].get("energy")):
                 options = enemies if required else [None]
             entry = {**(rule or {}), "card_index": index, "name": card["name"],
                      "unplayable": blocked, "requires_enemy_target": required,
@@ -157,16 +161,19 @@ class Sts2AnalysisAdapter:
         attacks = {}
         attack_paths = []
         incomplete = False
+        labels = [None] * len(enemies)
         for i, enemy in enumerate(enemies):
             if enemy.get("hp") == 0:
                 continue
-            intent = enemy.get("intent")
-            if not intent:
+            parts = intent_parts(enemy)
+            labels[i] = intent_label(parts)
+            if not parts or any(p["kind"] == "other" or ("count" in p and p["count"] is None) for p in parts):
                 incomplete = True
-            elif attacking(enemy):
+            strikes = [p for p in parts if p["kind"] == "attack"]
+            if strikes:
                 attack_paths.append(f"payload.enemies[{i}].intent")
-                damage, hits = enemy.get("intent_damage"), enemy.get("intent_hits")
-                if type(damage) is int and type(hits) is int:
+                damage, hits = strikes[0]["damage"], strikes[0]["hits"]
+                if len(strikes) == 1 and "text" not in strikes[0] and type(damage) is int and type(hits) is int:
                     attacks[i] = damage * hits
                 else:
                     incomplete = True
@@ -187,13 +194,14 @@ class Sts2AnalysisAdapter:
         focus.update(loss_context(player, effects, total))
         if attack_paths:
             focus["攻击意图依据"] = attack_paths
+        focus["当前意图"] = labels
+        if incomplete:
+            focus["部分意图或攻击数字未知"] = True
         if not attacks:
-            return {**focus, "当前意图": [e.get("intent") if e.get("hp") != 0 else None for e in enemies]}
+            return focus
         focus.update({"已知攻击意图合计": total, "当前格挡": player.get("block")})
         if len(enemies) > 1:
             focus["按敌人索引的攻击小计"] = [attacks.get(i) for i in range(len(enemies))]
-        if incomplete:
-            focus["部分意图或攻击数字未知"] = True
         if player.get("block") is None or player["block"] >= total:
             return focus
         options = []
@@ -229,7 +237,7 @@ class Sts2AnalysisAdapter:
                 card=hand[index]; rule=self.rule_for(card["name"])
                 if card["name"] is None: errors.append("该手牌名称未知")
                 if self.unplayable(card, rule): errors.append("该牌标记为不能被打出")
-                error = _cost_error(card["cost"], payload["player"]["energy"])
+                error = _cost_error(card, payload["player"]["energy"])
                 if error: errors.append(error)
                 elif card["cost"] == "X": warnings.append("X费用按当前能量变化，效果需玩家核对。")
                 requires_target = self.requires_enemy_target(rule)
@@ -241,8 +249,8 @@ class Sts2AnalysisAdapter:
                 elif requires_target is False:
                     if proposal["target_index"] is not None: errors.append("该牌不应指定单体敌人")
                 else: errors.append("当前未支持该牌的特殊目标类型")
-        if any(card.get("upgraded") is None and card.get("playable") is not False and
-               not (self.rule_for(card["name"]) or {}).get("unplayable", False) for card in payload["hand"] or []):
+        if any(card.get("upgraded") is None and card.get("cost_marked") is not False
+               and not self.unplayable(card, self.rule_for(card["name"])) for card in payload["hand"] or []):
             warnings.append("有卡牌升级状态未知，不采用理由中的确定伤害、斩杀或剩余血量作为已验证结论。")
         return errors, warnings
 

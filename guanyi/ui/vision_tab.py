@@ -506,13 +506,19 @@ class VisionPanel(ttk.Frame):
             error = result.get("error") or {}
             text = error.get("message", "未能识别，请稍后重试")
             info = text + ("\n\n建议：" + error["action"] if error.get("action") else "")
-            info += "\n\n错误类型：%s\n耗时：%.0f ms；尝试：%s；结束原因：%s" % (
-                error.get("code", "unknown"), result.get("elapsed_ms", 0), result.get("attempts", "未知"),
-                result.get("finish_reason", "未知"))
+            code = error.get("code", "unknown")
+            info += f"\n\n错误类型：{code}"
+            capture_failed = "capture_elapsed_ms" in result and not result.get("capture_path")
+            if capture_failed:
+                info += "\n采集耗时：%.1f ms；未请求模型" % result["capture_elapsed_ms"]
+            else:
+                info += "\n耗时：%.0f ms；尝试：%s；结束原因：%s" % (
+                    result.get("elapsed_ms", 0), result.get("attempts", "未知"), result.get("finish_reason", "未知"))
             self._set_text(self.summary_text, info)
             self._set_text(self.json_text, json.dumps({"error": error, "usage": result.get("usage"),
                 "raw_response": result.get("raw_response"), "request_settings": result.get("request_settings")}, ensure_ascii=False, indent=2))
-            self.status_var.set("识别未完成：%s（%s）" % (text, error.get("code", "unknown")))
+            stage = "采集" if capture_failed else "识别"
+            self.status_var.set(f"{stage}未完成：{text}（{code}）")
         self.saved_var.set("运行记录：%s" % result["saved_path"] if result.get("saved_path")
                            else "本次结果未保存到文件")
         self._controls()

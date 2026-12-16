@@ -101,7 +101,7 @@ class DecisionRecordService:
                        "observation":confirmed, "analysis":job, "player_reported":True,
                        "comparison_applicable":suggestion is not None,"image_evidence":self._image_evidence(confirmed,run_id,record_id)}
         point = DecisionPoint(dp_id=record_id,
-            run_id=run_id,turn=turn,seq=1,state_summary=summarize_observation(confirmed["payload"]),
+            run_id=run_id,turn=turn,seq=1,state_summary=summarize_observation(confirmed["payload"], game=confirmed["game"]),
             suggestion_action=suggestion, suggestion_reason=(job or {}).get("proposal",{}).get("reason","") if suggestion else "本次无可比较建议",
             player_action=actual,confidence=0.0,guardrail={"verdict":"checked_basic" if suggestion else "not_applicable",
                 "reason":"仅复用建议的基础检查；实际操作由玩家填写，不代表已执行或完整合法"},

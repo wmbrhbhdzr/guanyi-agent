@@ -21,6 +21,10 @@ BUNDLED = ROOT / "knowledge/visual/sts2"
 # Work in 540-pixel-high screen coordinates. Bar locations come from this frame.
 HEIGHT = 540
 SLOT_PITCH = 24
+_COMPACT_SCALE = 1.2
+_STATUS_Y = 16
+_ENEMY_OFFSET = 13
+_MAX_SLOTS = 12
 MAX_ERROR = 26
 MIN_MARGIN = 9
 MIN_BG_GAIN = 15
@@ -277,6 +281,31 @@ def _shield_bars(pixels, top, bottom):
     return bars
 
 
+def _hp_label_columns(strip, *, anchored):
+    """Cream HP digits with a deep red outline, in coordinates of this strip."""
+    cream = np.max(np.abs(strip - (255, 246, 226)), axis=2) <= (58 if anchored else 33)
+    outline = np.max(np.abs(strip - (144, 0, 0)), axis=2) <= 24
+    if cream.sum() < 4 or outline.sum() < 5:
+        return None
+    near = cv2.dilate(outline.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    columns = np.flatnonzero((cream & near).any(axis=0))
+    if anchored and len(columns) < 2:
+        return None
+    return columns if len(columns) else np.flatnonzero(cream.any(axis=0))
+
+
+def _separate_fills(strip, left, end, x):
+    """Join fill across the label, not across the gap between two labelled bars."""
+    if (strip[:, end:x].min(2) >= 165).sum() >= 3:
+        return False
+    if x - end > 9:
+        return True
+    # A tiny interruption can just be a crack in one fill. Require a distinct
+    # HP label on each side before splitting. Use the same search as below.
+    return (_hp_label_columns(strip[:, left:end], anchored=True) is not None
+            and _hp_label_columns(strip[:, x:x+165], anchored=True) is not None)
+
+
 def _health_bars(pixels, *, anchored=False, shields=None):
     height, width = pixels.shape[:2]
     # The flat red fill is broken by the hp text. Merge collinear runs on either side.
@@ -290,20 +319,17 @@ def _health_bars(pixels, *, anchored=False, shields=None):
                 segments.append((int(x), y, int(end)))
     bars = []
     for x, y, end in sorted(segments):
-        for bar in bars:
-            if abs(y - bar[1]) <= 4 and x - bar[2] <= 56:
-                if anchored and x - bar[2] > 9:
-                    # Adjacent creatures can be level. Join broken fill only
-                    # across the bright digits of one HP label, not dark floor.
-                    between = pixels[y-5:y+6, bar[2]:x]
-                    if (between.min(2) >= 165).sum() < 3:
-                        continue
-                bar[1] = min(bar[1], y)
-                bar[2] = max(bar[2], end)
-                bar[3] = max(bar[3], y)
-                break
-        else:
+        # Work from the nearest run. Once a boundary is proven, never bridge
+        # back over that bar using its label as evidence to join an older one.
+        nearby = reversed(bars) if anchored else bars
+        bar = next((b for b in nearby if abs(y - b[1]) <= 4 and x - b[2] <= 56), None)
+        if bar is None or (anchored and x - bar[2] >= 3
+                           and _separate_fills(pixels[y-5:y+6], bar[0], bar[2], x)):
             bars.append([x, y, end, y])
+            continue
+        bar[1] = min(bar[1], y)
+        bar[2] = max(bar[2], end)
+        bar[3] = max(bar[3], y)
     candidates = [
         (x, top, end, bottom)
         for x, top, end, bottom in bars
@@ -323,49 +349,45 @@ def _health_bars(pixels, *, anchored=False, shields=None):
         search_r = min(width, max(end, min(next_x, x + 165)))
         if search_r <= x:
             continue
-        # HP text sits centered on the full bar, drawn in cream with a deep-red outline.
         label = pixels[max(0, top-5):bottom+6, x:search_r]
-        cream = np.max(np.abs(label-(255, 246, 226)), axis=2) <= (58 if anchored else 33)
-        outline = np.max(np.abs(label-(144, 0, 0)), axis=2) <= 24
-        if cream.sum() >= 4 and outline.sum() >= 5:
-            near_outline = cv2.dilate(outline.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
-            c_xs = np.where((cream & near_outline).any(axis=0))[0]
-            if anchored and len(c_xs) < 2:
-                continue
-            if not len(c_xs):
-                c_xs = np.where(cream.any(axis=0))[0]
-            bar_end = end
-            if len(c_xs):
-                gaps = np.where(np.diff(c_xs) > 14)[0]
-                cluster = c_xs[:gaps[0] + 1] if len(gaps) else c_xs
-                txt_cx = x + float(cluster[0] + cluster[-1]) / 2.0
-                bar_end = min(next_x, max(end, round(2 * txt_cx - x)))
+        columns = _hp_label_columns(label, anchored=anchored)
+        if columns is not None:
+            gaps = np.flatnonzero(np.diff(columns) > 14)
+            cluster = columns[:gaps[0] + 1] if len(gaps) else columns
+            # HP text is centered on the full bar, including the empty part.
+            bar_end = min(next_x, max(end, round(x + float(cluster[0] + cluster[-1]))))
             anchors.append((x, y, bar_end))
     return sorted(anchors)
 
 
+def _label_height(pixels, bar):
+    x, y, right = bar
+    r, g, b = pixels[y-10:y+11, x:right].transpose(2, 0, 1)
+    outline = (r >= 104) & (r < 195) & (g <= 36) & (b < 45)
+    rows = np.flatnonzero(outline.sum(axis=1) > 2)
+    return int(rows[-1] - rows[0] + 1) if len(rows) >= 8 else 0
+
+
 def _compact_layout(pixels, bars):
     """HP text scales with the combat sprites; HUD and screen height do not."""
-    heights = []
-    for x, y, right in bars:
-        r, g, b = pixels[y-10:y+11, x:right].transpose(2, 0, 1)
-        outline = (r >= 104) & (r < 195) & (g <= 36) & (b < 45)
-        rows = np.flatnonzero(outline.sum(axis=1) > 2)
-        if len(rows) >= 8:
-            heights.append(rows[-1] - rows[0] + 1)
+    heights = [h for bar in bars if (h := _label_height(pixels, bar))]
     return len(heights) >= 2 and np.median(heights) <= 12
 
 
-def _refine_alignment(source, size, cx, cy, scores):
+def _refine_alignment(source, size, cx, cy, scores, *, candidate=0):
     """Recheck a borderline foreground match on the same frame before downsampling."""
-    err, gain, _, _, samples = scores[0]
-    if gain < _STRONG_GAIN or err > MAX_ERROR + MIN_MARGIN or scores[1][0] <= err:
+    err, gain, _, _, samples = scores[candidate]
+    if gain < _STRONG_GAIN or err > MAX_ERROR + MIN_MARGIN or scores[0][0] >= scores[1][0]:
+        return None
+    # Only a background-like leader permits reconsidering the second result.
+    # A tie among plausible foreground identities must still remain unknown.
+    if candidate and (scores[0][1] >= 0 or (len(scores) > 2 and scores[2][0] <= err)):
         return None
     sx, sy = source.width / size[0], source.height / size[1]
     if min(sx, sy) <= 1:
         return None
     # A thin stroke may fall between samples on the working grid.
-    # Try the eight neighbouring thirds of a pixel on the leading template only.
+    # Try the eight neighbouring thirds of a pixel on one template only.
     best, chosen = err, None
     for dy in (-1/3, 0, 1/3):
         for dx in (-1/3, 0, 1/3):
@@ -380,14 +402,16 @@ def _refine_alignment(source, size, cx, cy, scores):
             error, contrast = _score_template(tile, samples)
             if error < best and contrast >= _STRONG_GAIN:
                 best, chosen = error, tile
-    # Require a substantial (>=25%) improvement, not just rounding noise.
-    # Compare with both the original runner-up and every shortlisted rival
-    # on the exact same new pixels. Never swap identities on a retry.
-    if (chosen is None or best > MAX_ERROR or best > .75 * err
-            or scores[1][0] - best < MIN_MARGIN):
+    # Retrying the runner-up requires twice the ordinary precision and
+    # at least a 50% error drop. All rivals, including the original winner,
+    # still have to lose on both the old grid and the exact same new pixels.
+    runner = scores[1 - candidate][0]
+    limit = min(MAX_ERROR / 2, err / 2) if candidate else min(MAX_ERROR, .75 * err)
+    if chosen is None or best > limit or runner - best < MIN_MARGIN:
         return None
-    runner = scores[1][0]
-    for _, _, _, _, other in scores[1:]:
+    for index, (_, _, _, _, other) in enumerate(scores):
+        if index == candidate:
+            continue
         runner = min(runner, _score_template(chosen, other)[0])
         if runner - best < MIN_MARGIN:
             return None
@@ -433,9 +457,15 @@ def _match(pixels, cx, cy, templates, *, px_f=None, anchored=False, source=None)
         accept |= err <= MAX_ERROR or (err <= 28 and margin >= MIN_MARGIN and scores[1][1] < 0)
     extra = {}
     if not accept and source is not None:
-        refined = _refine_alignment(source, (pixels.shape[1], pixels.shape[0]), cx, cy, scores)
+        candidate = 1 if gain < 0 else 0
+        refined = _refine_alignment(source, (pixels.shape[1], pixels.shape[0]), cx, cy, scores,
+                                    candidate=candidate)
         if refined:
-            extra = {"initial_error": round(err, 2), "initial_margin": round(margin, 2)}
+            if candidate:
+                err, _, name, rule_id, _ = scores[candidate]
+                extra["background_rejected"] = True
+                margin = -margin
+            extra.update(initial_error=round(err, 2), initial_margin=round(margin, 2))
             err, margin = refined
             accept = True
     if accept:
@@ -488,7 +518,7 @@ def match_status_icons(frame, index_file=None, *, anchored=False, align_rows=Fal
         compact = align_rows and (anchored or crowded) and _compact_layout(pixels, bars)
         if compact:
             # Sample the original frame once at the icon template scale.
-            factor = 1.2
+            factor = _COMPACT_SCALE
             result["icon_scale"] = factor
             scale /= factor
             pixels = np.asarray(im.resize((round(width/scale), round(height/scale)),
@@ -499,11 +529,174 @@ def match_status_icons(frame, index_file=None, *, anchored=False, align_rows=Fal
     return result
 
 
+def _foreground(tile):
+    bg = np.median(tile, axis=(0, 1))
+    return (tile.max(2) > 118) & ((tile - bg).max(2) > 50)
+
+
+def _row_offset(pixels, cx, cy, slots):
+    """Estimate the common horizontal displacement of a continuous foreground strip."""
+    offsets = []
+    half = SLOT_PITCH // 2
+    for slot in range(slots):
+        mid = cx + SLOT_PITCH * slot
+        tile = pixels[cy-10:cy+9, mid-half:mid+half]
+        if tile.shape[:2] != (19, SLOT_PITCH):
+            break
+        columns = np.nonzero(_foreground(tile))[1]
+        if len(columns) < 2 * SLOT_PITCH:  # At least two rows worth of foreground.
+            break
+        offsets.append(float(columns.mean()) - half)
+    # A single bright patch or a pair of counters is not evidence for a new pitch.
+    if len(offsets) >= 3:
+        return len(offsets), round(np.clip(np.median(offsets), -4, 4))
+    return 0, 0
+
+
+def _consistent_strip(before, after, unit):
+    """Require independent, consecutive names and keep all previously matched identities."""
+    if len(after) < max(3, len(before) + 1) or len({h["id"] for h in after}) != len(after):
+        return False
+    if any(h["slot"] != i for i, h in enumerate(after)):
+        return False
+    if any(h["error"] > MAX_ERROR or h["margin"] < MIN_MARGIN for h in after):
+        return False
+    # A spacing change may move a known identity by one slot, but never across
+    # a different identity or away from its physical icon on the screenshot.
+    position = {h["id"]: i for i, h in enumerate(after)}
+    last_slot = -1
+    for hit in before:
+        slot = position.get(hit["id"], -1)
+        if slot <= last_slot or abs(slot - hit["slot"]) > 1:
+            return False
+        if abs(hit["center"][0] - after[slot]["center"][0]) > unit * SLOT_PITCH / 2:
+            return False
+        last_slot = slot
+    return True
+
+
+def _row_grid(grids, image, factor):
+    if factor not in grids:
+        if image.height < HEIGHT * factor:
+            return None
+        scale = image.height / HEIGHT / factor
+        pixels = np.asarray(image.resize((round(image.width / scale), round(image.height / scale)),
+                                         Image.Resampling.LANCZOS)).astype(np.int16)
+        grids[factor] = (pixels, pixels.astype(np.float32))
+    return grids[factor]
+
+
+def _edge_strip(row, grids, image, templates, right, default, previous):
+    """An unmatched strip can start across the left cap instead of inside it."""
+    if row["owner"] != "enemy" or row["blue_rim"] or 0 in row["quiet_slots"]:
+        return
+    ax, ay = row["anchor"]
+    scale = image.height / HEIGHT / default
+    x, y = round(ax / scale), round(ay / scale)
+    pixels = grids[default][0]
+    # Avoid a second grid for bare bars or a mark wholly inside a normal slot.
+    half = SLOT_PITCH // 2
+    if x < half:
+        return
+    left = pixels[y+5:y+23, x-half:x]
+    if left.shape[:2] != (18, half) or _foreground(left).sum() < half:
+        return
+    # A neighbour may have already claimed the same physical icon. Do not
+    # transfer it to this row or count it twice, even across different scales.
+    if any(abs(hit["center"][0] - ax) < half * scale
+           and abs(hit["center"][1] - ay - _STATUS_Y * scale) < half * scale
+           for other in previous for hit in other["matches"]):
+        return
+    factor = default
+    if default == 1 and 0 < _label_height(pixels, (x, y, round(row["span"][1] / scale))) <= 12:
+        factor = _COMPACT_SCALE
+    grid = _row_grid(grids, image, factor)
+    if grid is None:
+        return
+    pixels, px_f = grid
+    scale = image.height / HEIGHT / factor
+    x, y = round(ax / scale), round(ay / scale)
+    # Centre each box on its own visible foreground. Validate the *whole*
+    # sequence at a single pitch; don't combine guesses across grids.
+    found = []
+    first = None
+    for slot in range(_MAX_SLOTS):
+        # One 20 px sprite centred near the cap, plus its gap to the next.
+        start = x + slot * SLOT_PITCH - 10
+        if start < 0 or start + SLOT_PITCH > right / scale:
+            return
+        tile = pixels[y+5:y+25, start:start+SLOT_PITCH]
+        if tile.shape[:2] != (20, SLOT_PITCH):
+            return
+        by, bx = np.where(_foreground(tile))
+        # A few bright pixels confined to the top rim can be the HP label,
+        # not the start of another status. Never skip a gap to add a later icon.
+        if not len(bx) or by.max() < 3:
+            break
+        if len(bx) < 2 * SLOT_PITCH or np.ptp(bx) < half or np.ptp(by) < half:
+            return
+        cx, cy = round(start + float(bx.mean())), round(y + 5 + float(by.mean()))
+        if first is None:
+            if bx.min() == 0 or not start + bx.min() < x < start + bx.max() or abs(cx - x) > half // 2:
+                return
+            first = cx
+        elif abs(cx - first - slot * SLOT_PITCH) > 3:
+            return
+        if cx + half > right / scale:
+            return
+        hit = _match(pixels, cx, cy, templates, px_f=px_f, source=image)
+        if not hit or hit["error"] > MAX_ERROR * .75 or hit["margin"] < MIN_MARGIN:
+            return
+        found.append({**hit, "slot": slot, "center": [round(cx*scale), round(cy*scale)]})
+    if found and len({h["id"] for h in found}) == len(found):
+        row.update(matches=found, quiet_slots=[], icon_scale=factor,
+                   realignment={"offset": first - x - _ENEMY_OFFSET, "prior_slots": [], "edge": True})
+
+
+def _realign_strip(row, grids, image, templates, right, default):
+    """Retry only dense rows. Each pitch is sampled once; do not merge individual guesses."""
+    hits = row["matches"]
+    if 0 in row["quiet_slots"] or 1 in row["quiet_slots"]:
+        return
+    ax, ay = row["anchor"]
+    for factor in (default, _COMPACT_SCALE if default == 1 else 1):
+        scale = image.height / HEIGHT / factor
+        cx = round(ax / scale) + (7 if row["owner"] == "player" else _ENEMY_OFFSET)
+        cy = round(ay / scale) + _STATUS_Y
+        limit = min(_MAX_SLOTS, int((right / scale - cx - SLOT_PITCH // 2) // SLOT_PITCH) + 1)
+        if limit < 3:
+            return
+        grid = _row_grid(grids, image, factor)
+        if grid is None:
+            return
+        pixels, px_f = grid
+        slots, dx = _row_offset(pixels, cx, cy, limit)
+        if factor == default and (slots < 3 or len(hits) >= slots):
+            return
+        if slots <= len(hits) or (factor == default and not dx):
+            continue
+        found = []
+        for slot in range(slots):
+            mid = cx + dx + SLOT_PITCH * slot
+            hit = _match(pixels, mid, cy, templates, px_f=px_f, source=image)
+            if not hit or mid + SLOT_PITCH // 2 > right / scale:
+                break
+            found.append({**hit, "slot": slot, "center": [round(mid*scale), round(cy*scale)]})
+        if len(found) != slots or not _consistent_strip(hits, found, scale):
+            continue
+        # Do not reuse empty-slot evidence from the abandoned grid.
+        row.update(matches=found, quiet_slots=[], icon_scale=factor,
+                   realignment={"offset": dx, "prior_slots": [h["slot"] for h in hits]})
+        return
+
+
 def _match_rows(result, image, pixels, scale, bars, shields, templates, anchored):
     # Legacy unaligned replays keep the original single-grid search.
     source = image if result.get("aligned_rows") else None
     compact = "icon_scale" in result
     px_f = pixels.astype(np.float32)
+    default = result.get("icon_scale", 1)
+    grids = {default: (pixels, px_f)}
     mid = pixels.shape[1] * .43
     for owner, anchors in (("player", [b for b in bars if b[0] < mid]),
                            ("enemy", [b for b in bars if b[0] >= mid])):
@@ -513,10 +706,14 @@ def _match_rows(result, image, pixels, scale, bars, shields, templates, anchored
             shielded = (x, y) in shields
             matches = []
             quiet_slots = []
-            for slot in range(12):
-                cx = x + (7 if owner == "player" else 13) + SLOT_PITCH*slot
-                cy = y + 16
-                if any(abs(other_y-y) < 22 and x < other_x <= cx+8 for other_x, other_y, *_ in bars):
+            # A lower neighbour's body can overlap the current status strip
+            # even if the HP labels themselves are on different baselines.
+            below = _STATUS_Y + SLOT_PITCH if source is not None else 22
+            right = min((ox for ox, oy, _ in bars if x < ox and -22 < oy-y < below), default=pixels.shape[1])
+            for slot in range(_MAX_SLOTS):
+                cx = x + (7 if owner == "player" else _ENEMY_OFFSET) + SLOT_PITCH*slot
+                cy = y + _STATUS_Y
+                if right <= cx + 8:
                     break
                 wide = pixels[max(0, cy-10):cy+11, max(0, cx-10):cx+11]
                 if wide.size and np.ptp(wide, axis=(0, 1)).max() <= 32 and _looks_empty(pixels, cx, cy):
@@ -533,7 +730,11 @@ def _match_rows(result, image, pixels, scale, bars, shields, templates, anchored
                                    "span":[round(x*scale), round(bar_end*scale)],
                                    "matches":matches, "quiet_slots":quiet_slots})
             if result.get("aligned_rows"):
-                result["rows"][-1]["blue_rim"] = shielded
+                row = result["rows"][-1]
+                row["blue_rim"] = shielded
+                _realign_strip(row, grids, image, templates, right * scale, default)
+                if not row["matches"]:
+                    _edge_strip(row, grids, image, templates, right * scale, default, result["rows"][:-1])
 
 
 def apply_icon_matches(observation, gallery):

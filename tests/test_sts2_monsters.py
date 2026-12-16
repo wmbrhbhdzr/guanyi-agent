@@ -179,6 +179,94 @@ class MonsterGalleryTests(unittest.TestCase):
                 self.assertFalse(monsters._distinct_sprite(index, 0, "A"))
         monsters._distinct_sprite.cache_clear()
 
+    def test_outline_pose_needs_independent_points_and_both_color_and_edges(self):
+        # Synthetic geometry, not an enemy-specific template. Even a perfect
+        # point fit is not enough if a patch is occluded or belongs to a neighbour.
+        sprite = Image.new("RGBA", (120, 120))
+        draw = ImageDraw.Draw(sprite)
+        draw.ellipse((5, 5, 114, 114), fill=(4, 6, 12, 255))
+        draw.rectangle((35, 26, 84, 53), fill=(240, 225, 130, 255))
+        draw.polygon([(24, 68), (78, 72), (66, 99)], fill=(233, 43, 19, 255))
+        points = np.float32([(21, 43), (94, 31), (33, 85), (93, 82)])
+        desc = np.eye(4, 128, dtype=np.float32)
+        row = {"roi": [500, 42, 765, 340], "span": [540, 700]}
+        seen = points + np.float32([555, 200])
+        template = (np.asarray(sprite), points, desc)
+        self.image.paste(sprite, (555, 200), sprite)
+
+        def fit(pixels, observed=seen, region=row):
+            return monsters._rim_fit(template, observed, desc, region, pixels)
+
+        hit = fit(self.image)
+        self.assertTrue(hit["identity_only"])
+        self.assertGreater(hit["surface"]["color"], .99)
+        self.assertNotIn("top_center", hit)
+        self.assertIsNone(fit(self.image, region=dict(row, span=[580, 700])))
+        self.assertIsNone(fit(self.image, region=dict(row, roi=[500, 42, 765, 291])))
+        double = seen.copy()
+        double[-1] = double[0]
+        self.assertIsNone(fit(self.image, double))
+        for box, fill in [((555, 200, 674, 260), "#302818"), ((590, 226, 639, 253), "#090909"),
+                          ((555, 200, 674, 319), "#090909")]:
+            altered = self.image.copy()
+            ImageDraw.Draw(altered).rectangle(box, fill=fill)
+            self.assertIsNone(fit(altered))
+        with patch.object(monsters, "_surface_match", return_value=(.99, .95, .45)):
+            self.assertIsNone(fit(self.image))
+
+    def test_rim_shortlist_rejects_ambiguous_missing_and_reversed_evidence(self):
+        refs = json.loads((BUNDLED / "references.json").read_text(encoding="utf-8"))
+        a, b = [e for e in refs if e.get("kind") != "power"][:2]
+        folder = self.root / "assets"
+        folder.mkdir()
+        for entry in (a, b):
+            (folder / entry["file"]).write_bytes((BUNDLED / entry["file"]).read_bytes())
+        file = self.root / "manifest.json"
+        file.write_text(json.dumps({"revision": "sample", "entries": [a, b]}))
+        stamp = file.stat().st_mtime_ns
+        ids = {a["id"]: 60, b["id"]: 150}
+        row = {"roi": [480, 40, 780, 320], "span": [550, 700]}
+        gray = np.asarray(self.image.convert("L"))
+        sparse = [[(i, i, (40, 80), None, np.eye(10))] for i in ids]
+        hit = {"identity_only": True, "surface": {"color": .95, "edges": .95, "outline": .9}}
+
+        def attempt(fits, support=ids, distinct=True, version=stamp):
+            with patch.object(monsters, "_rim_fit", side_effect=fits), \
+                    patch.object(monsters, "_distinct_sprite", return_value=distinct):
+                return monsters._rim_identity(file, version, sparse, support, None, None, row, self.image, gray)
+
+        self.assertEqual(attempt([hit, None])["id"], a["id"])
+        self.assertEqual(attempt([None, hit], support={})["id"], b["id"])
+        self.assertIsNone(attempt([hit, hit]))
+        self.assertIsNone(attempt([None, hit]))
+        self.assertIsNone(attempt([hit, None], distinct=False))
+        self.assertIsNone(attempt([], version=0))
+        self.assertIsNone(attempt([], version=stamp + 1))
+        (folder / b["file"]).write_bytes(b"bad checksum")
+        self.assertIsNone(attempt([]))
+
+    def test_rim_identity_is_post_only_and_warns_about_its_actual_source(self):
+        from guanyi.app.vision_service import VisionService
+        from test_vision import valid_observation
+
+        path = self.root / "frame.png"
+        self.image.save(path)
+        reply = valid_observation()
+        reply["enemies"][0]["name"] = None
+        model = FakeClient(LlmResult(ok=True, text=json.dumps(reply), finish_reason="stop"))
+        hit = {"name": "合成外形甲", "identity_only": True, "surface": {"color": .96, "edges": .9, "outline": .91}}
+        row = {"index": 0, "candidate": None, "post_candidate": hit}
+        with patch("guanyi.app.vision_service.match_monsters", return_value={"rows": [row], "templates": 2}):
+            result = VisionService(client=model).recognize(path, game="sts2", backend="cloud", save=False)
+        self.assertTrue(result["ok"], result["error"])
+        self.assertEqual(len(model.messages), 1)
+        self.assertNotIn(hit["name"], json.dumps(model.messages, ensure_ascii=False))
+        self.assertEqual(json.loads(result["raw_response"]), reply)
+        self.assertEqual(result["observation"]["enemies"][0]["name"], hit["name"])
+        self.assertIn("轮廓和配色", result["summary"])
+        self.assertNotIn("两处外形匹配", result["summary"])
+        self.assertEqual(result["status"], "partial")
+
     def test_post_candidate_never_primes_a_model_or_overwrites_visible_text(self):
         hit = {"name": "仅局部匹配", "identity_only": True, "part_inliers": [12, 13]}
         first = {"index": 0, "candidate": {"name": "甲"}}
@@ -335,6 +423,19 @@ class MonsterGalleryTests(unittest.TestCase):
         self.assertEqual(hint.count("添加状态牌×N"), 1)
         self.assertNotIn("17", hint)
         self.assertEqual([r.get("intent_hint") for r in rows], [None, "card_count", None, "card_count", None])
+
+    def test_mixed_card_hint_needs_its_own_lower_left_glyph_not_the_attack_number(self):
+        for x, y, expected in [(93, 74, True), (35, 74, False), (93, 23, False), (132, 74, False)]:
+            with self.subTest(x=x, y=y):
+                crop = Image.new("RGB", (210, 142), "#221c14")
+                draw = ImageDraw.Draw(crop)
+                draw.line((48, 46, 71, 70), fill="red", width=6)
+                draw.rounded_rectangle((100, 46, 129, 84), radius=4, fill=(139, 94, 205))
+                draw.text((x, y), "2", fill="white", font_size=16)
+                red, white, _, _ = monsters._analyze_intent_crop(crop, check_arrows=True)
+                self.assertTrue(red)
+                self.assertFalse(monsters._possible_card_count(crop, red, white))
+                self.assertEqual(monsters._possible_card_count(crop, red, white, allow_mixed=True), expected)
 
     def test_intent_hint_needs_a_loop_not_just_red_or_a_partial_arc(self):
         draw = ImageDraw.Draw(self.image)

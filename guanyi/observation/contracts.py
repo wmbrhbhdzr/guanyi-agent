@@ -42,10 +42,17 @@ def extract_payload(observation):
 
 class CardBattleAdapter:
     """Current card-battle payload. PVZ can register a different schema later."""
+    def __init__(self, *, supports_unmarked=False):
+        self.supports_unmarked = supports_unmarked
+
     def validate(self, payload):
         value = copy.deepcopy(payload)
         try:
             for card in value.get("hand") or []:
+                if self.supports_unmarked and "cost_marked" in card:
+                    if (card.pop("cost_marked") is not False or card.get("cost") is not None
+                            or card.get("upgraded") is not None or str(card.get("name")).rstrip().endswith(("+", "＋"))):
+                        raise ObservationError("无费用标记的牌不适用升级；请先核对费用和牌名末尾的加号")
                 for key in ("card_type", "playable", "keywords"):
                     if key not in card:
                         continue
@@ -68,7 +75,10 @@ class CardBattleAdapter:
             if value is None:
                 unknown.append(".".join(map(str, path)))
             elif isinstance(value, dict):
-                for key, item in value.items(): visit(item, path+[key])
+                for key, item in value.items():
+                    if value.get("cost_marked") is False and key in ("cost", "upgraded"):
+                        continue
+                    visit(item, path+[key])
             elif isinstance(value, list):
                 for index, item in enumerate(value): visit(item, path+[index])
         visit(payload, [])
@@ -77,7 +87,7 @@ class CardBattleAdapter:
                 "enemy_count": None if payload["enemies"] is None else len(payload["enemies"])}
 
 
-ADAPTERS = {"generic": CardBattleAdapter(), "sts2": CardBattleAdapter()}
+ADAPTERS = {"generic": CardBattleAdapter(), "sts2": CardBattleAdapter(supports_unmarked=True)}
 
 
 def adapter_for(game):

@@ -92,7 +92,12 @@ class DecisionRecordPanel(ttk.Frame):
         runs=self.sessions.list_runs();self.run_box["values"]=[r["run_id"] for r in runs]
         if not self.task:return
         payload=self.task["payload"]
-        self.cards=["第%d张【%s】· 费用%s"%(i+1,c["name"] or "未知",c["cost"] if c["cost"] is not None else "未知") for i,c in enumerate(payload["hand"] or [])]
+        self.cards = []
+        for i, card in enumerate(payload["hand"] or [], 1):
+            cost = "费用%s" % (card["cost"] if card["cost"] is not None else "未知")
+            if card.get("cost_marked") is False:
+                cost = "无费用标记"
+            self.cards.append("第%d张【%s】· %s" % (i, card["name"] or "未知", cost))
         self.targets=["无单体目标 / 自己 / 全体"]+["敌人%d【%s】"%(i+1,e["name"] or "未知") for i,e in enumerate(payload["enemies"] or [])]
         self.card_box["values"]=self.cards;self.target_box["values"]=self.targets
         if not self.target_var.get():self.target_var.set(self.targets[0])

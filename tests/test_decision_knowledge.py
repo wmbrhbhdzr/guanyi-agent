@@ -94,6 +94,45 @@ class DecisionKnowledgeTests(unittest.TestCase):
         self.assertEqual(focus["按敌人索引的攻击小计"], [None, 8])
         self.assertEqual(focus["已知攻击意图合计"], 8)
 
+    def test_status_sources_distinguish_static_rules_from_current_counters(self):
+        self.payload["player"]["statuses"] = [{"name":"黑暗之拥", "amount":2}]
+        self.payload["enemies"][0]["statuses"] = [{"name":"接续", "amount":None},
+                                                 {"name":"力量", "amount":2}]
+        before = copy.deepcopy(self.payload)
+        texts = {s["title"]: s["text"] for s in self.service._sources(self.payload)}
+        self.assertIn("其他部分", texts["【接续】REATTACH"])
+        self.assertIn("消耗", texts["【黑暗之拥】DARK_EMBRACE"])
+        self.assertNotIn("抽1张", texts["【黑暗之拥】DARK_EMBRACE"])
+        self.assertIn("负数减少", texts["【力量】STRENGTH"])
+        self.assertEqual(self.payload, before)
+        self.assertTrue({"REATTACH", "DARK_EMBRACE"}.issubset(build_kb.POWERS_KEEP))
+        value = dict(id="TEST", name="测试", stack_type="Counter", description="抽[blue]3[/blue]张牌。")
+        self.assertIn("抽相应数量的牌", build_kb.power_block(value))
+        self.assertIn("抽3张牌", build_kb.power_block(dict(value, stack_type="Single")))
+
+    def test_counter_rules_do_not_infer_a_duration_or_copy_a_monster_default(self):
+        self.payload["enemies"][0].update(name="墨宝", statuses=[{"name": "滑溜", "amount": 3}])
+        self.payload["enemies"].append({"name": "无厌沙虫", "statuses": [{"name": "沙坑", "amount": 4}]})
+        before = copy.deepcopy(self.payload)
+        texts = {s["title"]: s["text"] for s in self.service._sources(self.payload)}
+        self.assertNotIn("初始状态", texts["【墨宝】INKLET"])
+        self.assertIn("只会失去1点生命", texts["【滑溜】SLIPPERY"])
+        self.assertNotIn("下1次", texts["【滑溜】SLIPPERY"])
+        self.assertIn("未说明计数", texts["【沙坑】SANDPIT"])
+        self.assertEqual(self.payload, before)
+        self.assertTrue({"SLIPPERY", "SANDPIT"}.issubset(build_kb.POWERS_KEEP))
+        sample = dict(id="TEST", name="测试", stack_type="Counter", description="某生物的能力。")
+        self.assertIn("未说明计数", build_kb.power_block(sample))
+        self.assertNotIn("未说明计数", build_kb.power_block(dict(sample, description="某生物的能力。抽牌。")))
+
+    def test_signed_counter_requires_direction_and_magnitude_in_source(self):
+        raw = dict(id="TEST", name="测试", stack_type="Counter",
+                   description="增加属性值[blue][/blue]点。",
+                   description_raw="{Amount:cond:<0?减少|增加}属性值[blue]{Amount:abs()}[/blue]点。")
+        self.assertIn("按当前数值调整属性值，正数增加，负数减少。", build_kb.power_block(raw))
+        for partial in ("{Amount:abs()}", "{Amount:cond:<0?减少|增加}", None):
+            self.assertNotIn("负数减少", build_kb.power_block(dict(raw, description_raw=partial)))
+
     def test_counter_rules_keep_trigger_but_not_example_amounts(self):
         raw = dict(id="SAMPLE", name="测试状态", stack_type="Counter",
                    description="获得[blue]4[/blue]点[gold]格挡[/gold]，造成[blue]6[/blue]点伤害。"
