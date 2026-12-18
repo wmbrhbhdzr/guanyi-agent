@@ -6,6 +6,7 @@ import os
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Dict, List, Optional
@@ -97,6 +98,11 @@ class LlmResult:
         }
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class LlmClient:
     """文本与多模态模型客户端（OpenAI 兼容的 chat/completions）。"""
 
@@ -104,10 +110,12 @@ class LlmClient:
                  api_key: Optional[str] = None, timeout: int = 60, retries: int = 2,
                  temperature: float = 0.3, max_tokens: int = 800):
         env = load_dotenv()
-        self.api_key = api_key or os.environ.get("DEEPSEEK_API_KEY") or env.get("DEEPSEEK_API_KEY", "")
+        self.api_key = api_key if api_key is not None else (
+            os.environ.get("DEEPSEEK_API_KEY") or env.get("DEEPSEEK_API_KEY", ""))
         self.base_url = (base_url or os.environ.get("DEEPSEEK_BASE_URL")
                          or env.get("DEEPSEEK_BASE_URL") or DEFAULT_BASE_URL).rstrip("/")
         self.model = model or DEFAULT_MODEL
+        self.deepseek = urlsplit(self.base_url).hostname == "api.deepseek.com"
         self.timeout = timeout
         self.retries = retries
         self.temperature = temperature
@@ -128,7 +136,7 @@ class LlmClient:
             "max_tokens": overrides.get("max_tokens", self.max_tokens),
             "stream": False,
         }
-        if "thinking" in overrides:
+        if self.deepseek and "thinking" in overrides:
             payload["thinking"] = overrides["thinking"]
         if "response_format" in overrides:
             payload["response_format"] = overrides["response_format"]
@@ -208,7 +216,7 @@ class LlmClient:
                      "Accept": "application/json"},
             method="POST")
         started = time.perf_counter()
-        with urllib.request.urlopen(request, timeout=timeout) as resp:
+        with urllib.request.build_opener(NoRedirect()).open(request, timeout=timeout) as resp:
             body = json.loads(resp.read().decode("utf-8", "replace"))
         return body, (time.perf_counter() - started) * 1000.0
 
@@ -220,7 +228,7 @@ class LlmClient:
         usage = body.get("usage") or {}
         result = LlmResult(
             ok=True, text=text, tool_calls=tool_calls, usage=usage,
-            cost=compute_cost(usage, is_offpeak()),
+            cost=compute_cost(usage, is_offpeak()) if self.deepseek else {},
             latency_ms=round(elapsed_ms, 1), model=body.get("model", self.model),
             finish_reason=finish, attempts=attempts)
         if not result.text and not result.tool_calls:

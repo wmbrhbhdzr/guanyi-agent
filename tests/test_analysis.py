@@ -380,6 +380,23 @@ class AnalysisTests(unittest.TestCase):
         for value in ("payload.hand[-1].cost","__import__('os')","payload.hand[999].cost"):
             self.assertFalse(known_path(self.task["payload"],value))
 
+    def test_text_only_cloud_does_not_read_or_send_the_confirmed_screenshot(self):
+        result = recognition()
+        result["image_path"] = str(self.root / "not-read.png")
+        task = self.obs.create(result)
+        task = self.obs.save(task["task_id"], 0, True)
+        self.service.attach_image = False
+        job = self.service.start(task["task_id"])
+        self.service.attach_image = True  # the queued job must keep its own choice
+        reply = self.service.run(job["analysis_id"])
+        self.assertEqual(reply["state"], "succeeded")
+        self.assertEqual(reply["image_status"], "confirmed_text_only")
+        content = self.client.messages[0][1]["content"]
+        self.assertIsInstance(content, str)
+        self.assertNotIn("image_url", content)
+        self.assertNotIn("not-read.png", content)
+        self.assertEqual(json.loads(content)["visual_observation"]["player"]["energy"], 3)
+
     def test_22_image_hash_mismatch_prevents_upload(self):
         from PIL import Image
         image=self.root/"image.png";Image.new("RGB",(200,200),"#456789").save(image)

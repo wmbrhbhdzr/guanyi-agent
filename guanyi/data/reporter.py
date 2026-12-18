@@ -19,7 +19,7 @@ def _action_text(action) -> str:
     return "%s【%s】" % (kind, card) if card else str(kind)
 
 
-def _result_text(result) -> str:
+def result_text(result) -> str:
     if not result:
         return "—"
     parts = []
@@ -73,7 +73,7 @@ def build_report(run: Run, points: List[DecisionPoint]) -> str:
             _action_text(p.suggestion_action),
             _action_text(p.player_action),
             "—（无建议）" if not p.is_comparable() else "✓" if p.is_consistent else "✗",
-            _result_text(p.result),
+            result_text(p.result),
         )
         lines.append("| " + " | ".join(str(cell).replace("\n","；").replace("|","／") for cell in cells) + " |")
     lines.append("")
@@ -91,7 +91,7 @@ def build_report(run: Run, points: List[DecisionPoint]) -> str:
             lines.append("- 系统建议：%s" % _action_text(p.suggestion_action))
             lines.append("- 建议依据：%s" % (p.suggestion_reason or "—"))
             lines.append("- 你的操作：%s" % _action_text(p.player_action))
-            lines.append("- 本回合结果：%s" % _result_text(p.result))
+            lines.append("- 本回合结果：%s" % result_text(p.result))
             lines.append("")
     lines.append("---")
     integrated = [p for p in points if p.integration]
@@ -108,7 +108,7 @@ def build_report(run: Run, points: List[DecisionPoint]) -> str:
                 "- 建议：%s" % _action_text(p.suggestion_action),
                 "- 依据：%s" % p.suggestion_reason,
                 "- 玩家填写的操作：%s" % _action_text(p.player_action),
-                "- 玩家填写的结果：%s" % _result_text(p.result),
+                "- 玩家填写的结果：%s" % result_text(p.result),
                 "- 说明：记录不触发游戏操作，不以一致率表示策略正确率。", ""])
     lines.append("")
     lines.append("> 建议来自手工记录的规则基线或画面分析。实际操作和结果由玩家填写，一致率仅反映选择是否相同。")

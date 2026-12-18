@@ -10,7 +10,9 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, ttk
 
-from PIL import Image, ImageTk
+from PIL import Image, ImageOps, ImageTk
+
+from .theme import COLORS, artwork, icon_button, picture
 
 from ..app.vision_service import VisionService
 from ..vision.images import ImageInputError
@@ -28,8 +30,8 @@ from ..core.errors import GuanyiError
 
 class VisionPanel(ttk.Frame):
     def __init__(self, parent, service=None, window_service=None, observation_service=None, context_provider=None, analysis_service=None,
-                 sessions=None,on_record_saved=None,on_report=None):
-        super().__init__(parent, padding=10)
+                 sessions=None,on_record_saved=None,on_report=None, settings_store=None):
+        super().__init__(parent)
         self.service = service if service is not None else VisionService()
         self.window_service = window_service if window_service is not None else WindowVisionService(vision=self.service)
         self.observation_service = observation_service if observation_service is not None else ObservationService()
@@ -39,6 +41,7 @@ class VisionPanel(ttk.Frame):
         self.analysis_service = analysis_service if analysis_service is not None else AnalysisService(self.observation_service)
         self.advice = WindowAdvice(self.observation_service, self.analysis_service)
         self.overlay = None
+        self.settings_store = settings_store
         self.auto_var = tk.BooleanVar(value=False)
         self._auto_request = self._auto_loop = False
         self._decision_backend = None
@@ -64,116 +67,211 @@ class VisionPanel(ttk.Frame):
         self._queue = queue.Queue()
         self._poll_id = None
         self.busy = False
-        self.path_var = tk.StringVar(value="尚未选择截图")
-        self.status_var = tk.StringVar(value="先自动连接游戏或手动选择窗口；导入图片用于复测固定局面")
+        self.path_var = tk.StringVar()
+        self.status_var = tk.StringVar(value="游戏窗口最小化会停止采集。")
         self.game_var = tk.StringVar(value="自动（按标题）")
-        source_card = ttk.LabelFrame(self, text="01  画面来源", padding=(14, 10))
-        self.source_card = source_card
-        source_card.pack(fill="x", pady=(0, 12))
-        connection = ttk.Frame(source_card)
-        connection.pack(fill="x", pady=(0, 8))
-        self.connect_button = ttk.Button(connection, text="自动连接游戏", command=lambda: self.refresh_windows(True), style="Primary.TButton")
-        self.connect_button.pack(side="left")
-        self.refresh_button = ttk.Button(connection, text="刷新窗口", command=self.refresh_windows)
-        self.refresh_button.pack(side="left", padx=6)
-        self.window_var = tk.StringVar()
-        self.window_box = ttk.Combobox(connection, textvariable=self.window_var, state="readonly", width=70)
-        self.window_box.pack(side="left", fill="x", expand=True)
-        self.window_box.bind("<<ComboboxSelected>>", self.select_window)
-        self.overlay_button = ttk.Button(connection, text="悬浮窗", command=self.show_overlay)
-        self.overlay_button.pack(side="left", padx=(6, 0))
-        actions = ttk.Frame(source_card)
-        actions.pack(fill="x", pady=(0, 8))
-        self.capture_button = ttk.Button(actions, text="采集预览", command=lambda: self.capture_window(False))
-        self.capture_button.pack(side="left")
-        self.capture_run_button = ttk.Button(actions, text="采集并识别", command=lambda: self.capture_window(True), style="Primary.TButton")
-        self.capture_run_button.pack(side="left", padx=6)
-        ttk.Label(actions, text="间隔（秒）：").pack(side="left", padx=(8, 0))
-        self.interval_var = tk.StringVar(value="5")
-        self.interval_entry = ttk.Entry(actions, textvariable=self.interval_var, width=5)
-        self.interval_entry.pack(side="left")
-        self.start_button = ttk.Button(actions, text="开始连续识别", command=self.start_continuous)
-        self.start_button.pack(side="left", padx=6)
-        self.stop_button = ttk.Button(actions, text="暂停 / 停止", command=self.stop_continuous, style="Stop.TButton")
-        self.stop_button.pack(side="left")
-        top = ttk.Frame(source_card)
-        top.pack(fill="x")
-        self.choose_button = ttk.Button(top, text="导入测试图片", command=self.choose_image)
-        self.choose_button.pack(side="left")
-        self.run_button = ttk.Button(top, text="识别导入图片", command=self.recognize, state="disabled")
-        self.run_button.pack(side="left", padx=8)
-        self.game_box = ttk.Combobox(top, textvariable=self.game_var, state="readonly", width=14,
-                                   values=["自动（按标题）", "通用识别", "杀戮尖塔2"])
-        self.game_box.pack(side="left", padx=(0, 8))
-        self.game_box.bind("<<ComboboxSelected>>", lambda _event: self.reset_memory())
-        self.vision_backend = tk.StringVar(value="本地识图" if service is None else "云端识图")
-        self.vision_backend_box = ttk.Combobox(top, textvariable=self.vision_backend, width=9,
-                                               state="readonly", values=("本地识图", "本地精读", "云端识图"))
-        self.vision_backend_box.pack(side="left", padx=(0, 8))
-        self.auto_switch = ttk.Checkbutton(top, text="识图后自动建议", variable=self.auto_var,
-                                           command=self._auto_changed)
-        self.auto_switch.pack(side="left", padx=(0, 8))
-        ttk.Label(top, textvariable=self.path_var, wraplength=650).pack(side="left", fill="x", expand=True)
         self.memory_enabled = tk.BooleanVar(value=self.memory.enabled)
-        self.memory_switch = ttk.Checkbutton(actions, text="同场记忆（试用）", variable=self.memory_enabled,
-                                             command=self.reset_memory)
-        self.memory_switch.pack(side="left", padx=(12, 0))
-        self.reset_button = ttk.Button(actions, text="新战斗 / 重置", command=self.new_battle)
-        self.reset_button.pack(side="left", padx=(6, 0))
-        self.memory_status = tk.StringVar(value="只采集所选窗口 · 预览免费 · 最小化会停止采集")
-        self.status_label = ttk.Label(self, textvariable=self.status_var, style="Badge.TLabel", wraplength=1040)
-        self.status_label.pack(anchor="w", fill="x", pady=(0, 8))
-        body = ttk.Panedwindow(self, orient="horizontal")
-        self.body = body
-        body.pack(fill="both", expand=True, pady=6)
-        preview = ttk.LabelFrame(body, text="02  当前画面", padding=12, width=350)
-        preview.pack_propagate(False)
-        self.preview_label = ttk.Label(preview, text="尚未获取画面\n\n连接游戏窗口并采集预览\n或导入一张测试图片", anchor="center", justify="center", style="Muted.TLabel")
-        self.preview_label.pack(fill="both", expand=True)
-        self._preview_image = None
-        self._source_preview = None
-        self.preview_label.bind("<Configure>", self._fit_preview)
-        body.add(preview, weight=1)
-        results = ttk.Frame(body, width=675)
-        results.pack_propagate(False)
-        body.add(results, weight=2)
-        self.tabs = ttk.Notebook(results)
+        self.memory_status = tk.StringVar()
+        self.saved_var = tk.StringVar()
+        self.window_var = tk.StringVar(value="选择游戏窗口")
+        self.interval_var = tk.StringVar(value="5")
+        self.vision_backend = tk.StringVar(value="本地识图" if service is None else "云端识图")
+        self._preview_image = self._source_preview = None
+        self._compact = False
+        self._capture_width = None
+        self._build_source()
+        self.status_label = ttk.Label(self, textvariable=self.status_var, style="Muted.TLabel", wraplength=970)
+        self.status_label.pack(side="bottom", fill="x", pady=(10, 0))
+        self.body = ttk.Panedwindow(self, orient="horizontal")
+        self.body.pack(fill="both", expand=True)
+        left = ttk.Frame(self.body, width=540, padding=(0, 0, 9, 0))
+        results = ttk.Frame(self.body, width=462, padding=(9, 0, 0, 0))
+        for pane, weight in ((left, 3), (results, 2)):
+            pane.pack_propagate(False)
+            self.body.add(pane, weight=weight)
+        self.body.bind("<Configure>", self._fit_panes)
+        self.body.bind("<ButtonRelease-1>", self._fit_panes)
+        self.tab_bar = tk.Frame(results, height=50, bg=COLORS["surface"])
+        self.tab_bar.pack(fill="x")
+        self.tab_bar.pack_propagate(False)
+        self.tabs = ttk.Notebook(results, style="Shell.TNotebook")
         self.tabs.pack(fill="both", expand=True)
-        self.summary_text = self._text_tab("局面摘要")
-        self.json_text = self._text_tab("完整结果")
+        self.summary_text = self._text_tab("局面概览")
         self.editor = ObservationEditor(self.tabs, self.observation_service, on_state=self._review_changed,
                                         can_open=lambda: not self.busy and not self.analysis_busy)
-        self.tabs.add(self.editor, text="核对 / 编辑")
-        self.analysis_panel=AnalysisPanel(self.tabs,self.analysis_service,on_busy=self._analysis_changed,
-                                         can_start=lambda:not self.busy and not self.editor.editing)
+        self.tabs.add(self.editor, text="核对编辑")
+        self.analysis_panel = AnalysisPanel(self.tabs, self.analysis_service, on_busy=self._analysis_changed,
+                                            can_start=lambda: not self.busy and not self.editor.editing)
         if analysis_service is None:
             self.analysis_panel.backend_var.set("本地")
-        self.tabs.add(self.analysis_panel,text="操作分析")
+        self.tabs.add(self.analysis_panel, text="操作分析")
         from ..app.service import SessionService
-        self.record_panel=DecisionRecordPanel(self.tabs,self.observation_service,self.analysis_service,
-            sessions if sessions is not None else SessionService(),on_record_saved,on_report,
-            can_save=lambda:not self.busy and not self.analysis_busy and not self.editor.editing)
-        self.tabs.add(self.record_panel,text="实际操作 / 保存")
-        self.tabs.bind("<<NotebookTabChanged>>",lambda _event:self._tab_changed())
-        review_bar = ttk.Frame(self)
-        self.review_bar = review_bar
-        review_bar.pack(fill="x", pady=(4, 8), before=body)
-        self.review_button = ttk.Button(review_bar, text="核对当前结果", style="Primary.TButton", command=self.begin_review)
-        self.review_button.pack(side="left")
-        self.manual_button = ttk.Button(review_bar, text="转手工录入", command=self.begin_manual)
-        self.manual_button.pack(side="left", padx=6)
-        self.analysis_backend = self.analysis_panel.backend_selector(review_bar)
-        self.analyze_button=ttk.Button(review_bar,text="分析已确认局面",command=self.open_analysis)
-        self.analyze_button.pack(side="left",padx=(0,6))
-        self.return_button = ttk.Button(review_bar, text="返回采集", command=lambda: self.tabs.select(0))
-        ttk.Label(review_bar, textvariable=self.memory_status, style="Muted.TLabel").pack(side="left")
-        self.saved_var = tk.StringVar(value="识别记录会保存在 data/vision 中")
-        ttk.Label(self, textvariable=self.saved_var, wraplength=980,
-                  foreground="#607D8B").pack(anchor="w")
+        self.record_panel = DecisionRecordPanel(
+            self.tabs, self.observation_service, self.analysis_service, sessions or SessionService(),
+            on_record_saved, on_report, can_save=lambda: not self.busy and not self.analysis_busy and not self.editor.editing)
+        self.tabs.add(self.record_panel, text="记录操作")
+        self.json_text = self._text_tab("完整结果")
+        self.json_text.configure(font=("Consolas", -13))
+        ttk.Label(self.json_text.master, textvariable=self.saved_var, wraplength=410,
+                  style="Hint.TLabel").pack(side="bottom", fill="x", before=self.json_text, pady=6)
+        self._build_preview(left)
+        self._build_overview()
+        self.tab_buttons = {}
+        for page in self.tabs.tabs():
+            slot = tk.Frame(self.tab_bar, bg=COLORS["surface"])
+            slot.pack(side="left", fill="both", expand=True)
+            line = tk.Frame(slot, height=3)
+            line.pack(side="bottom", fill="x")
+            button = tk.Button(slot, text=self.tabs.tab(page, "text"), font=("Microsoft YaHei UI", -14, "bold"),
+                               bd=0, relief="flat", highlightthickness=0, cursor="hand2",
+                               bg=COLORS["surface"], activebackground=COLORS["soft"],
+                               command=lambda target=page: self._select_result(target))
+            button.pack(fill="both", expand=True)
+            self.tab_buttons[page] = button, line
+        self.tabs.bind("<<NotebookTabChanged>>", lambda _: self._tab_changed())
         self.vision_backend.trace_add("write", self._backend_changed)
         self.game_var.trace_add("write", self._backend_changed)
         self.analysis_panel.backend_var.trace_add("write", self._backend_changed)
         self._controls()
+
+    def _select_result(self, target):
+        # 从概览直接进入本帧核对，避免把上一帧的编辑表当作这次识别。
+        if target == str(self.editor) and self._in_capture() and self.review_button.instate(["!disabled"]):
+            result = self._review_result()
+            task = self.editor.task
+            if (not task or not result.get("request_id") or task["state"] == "discarded"
+                    or task["source"]["request_id"] != result["request_id"]):
+                self.begin_review()
+                return
+        self.tabs.select(target)
+
+    def _build_source(self):
+        bar = self.source_card = ttk.Frame(self)
+        bar.pack(fill="x", pady=(0, 16))
+        self.connect_button = ttk.Button(bar, text="自动连接游戏", command=lambda: self.refresh_windows(True),
+                                         style="Primary.TButton")
+        self.connect_button.pack(side="left")
+        self.window_box = ttk.Combobox(bar, textvariable=self.window_var, state="readonly", width=25)
+        self.window_box.pack(side="left", fill="x", expand=True, padx=(8, 0))
+        self.window_box.configure(postcommand=lambda: self.refresh_windows() if not self.windows else None)
+        self.window_box.bind("<<ComboboxSelected>>", self.select_window)
+        self.refresh_button = icon_button(bar, "refresh", "刷新窗口", self.refresh_windows)
+        self.refresh_button.pack(side="left", padx=(6, 16))
+        self.game_box = ttk.Combobox(bar, textvariable=self.game_var, state="readonly", width=14,
+                                     values=["自动（按标题）", "通用识别", "杀戮尖塔2"])
+        self.game_box.pack(side="left")
+        self.game_box.bind("<<ComboboxSelected>>", lambda _: self.reset_memory())
+        self.choose_button = icon_button(bar, "image", "导入图片", self.choose_image)
+        self.choose_button.pack(side="left", padx=(16, 8))
+        self.overlay_button = icon_button(bar, "overlay", "悬浮窗", self.show_overlay, "Pine.TButton", "#FFFFFF")
+        self.overlay_button.pack(side="right")
+
+    def _build_preview(self, left):
+        self.controls_bar = ttk.Frame(left, padding=14, style="Surface.TFrame")
+        self.controls_bar.pack(side="bottom", fill="x")
+        actions = self.window_actions = ttk.Frame(self.controls_bar, style="Surface.TFrame")
+        actions.pack(fill="x")
+        self.capture_run_button = ttk.Button(actions, text="采集并识别", command=self.capture_window,
+                                              style="Primary.TButton")
+        self.capture_run_button.pack(side="left")
+        self.capture_button = ttk.Button(actions, text="采集预览", command=lambda: self.capture_window(False))
+        self.capture_button.pack(side="left", padx=6)
+        self.start_button = ttk.Button(actions, text="连续识别", command=self.start_continuous)
+        self.start_button.pack(side="left")
+        ttk.Label(actions, text="间隔", style="Hint.TLabel").pack(side="left", padx=(10, 5))
+        self.interval_entry = ttk.Entry(actions, textvariable=self.interval_var, width=4, justify="center")
+        self.interval_entry.pack(side="left")
+        ttk.Label(actions, text="秒", style="Hint.TLabel").pack(side="left", padx=4)
+        self.stop_button = ttk.Button(actions, text="停止", command=self.stop_continuous, style="Stop.TButton")
+        self.stop_button.pack(side="right")
+        self.action_divider = ttk.Separator(self.controls_bar)
+        self.action_divider.pack(fill="x", pady=12)
+        modes = self.model_bar = ttk.Frame(self.controls_bar, style="Surface.TFrame")
+        modes.pack(fill="x")
+        ttk.Label(modes, text="识图", style="Surface.TLabel").pack(side="left", padx=(0, 8))
+        self.vision_backend_box = ttk.Combobox(modes, textvariable=self.vision_backend, width=9,
+                                               state="readonly", values=("本地识图", "本地精读", "云端识图"))
+        self.vision_backend_box.pack(side="left", padx=(0, 16))
+        ttk.Label(modes, text="分析", style="Surface.TLabel").pack(side="left", padx=(0, 8))
+        self.analysis_backend = self.analysis_panel.backend_selector(modes)
+        self.auto_switch = ttk.Checkbutton(modes, text="识图后自动建议", variable=self.auto_var,
+                                           style="Surface.TCheckbutton", command=self._auto_changed)
+        self.auto_switch.pack(side="right")
+        self.cloud_notice = ttk.Label(self.controls_bar, style="Hint.TLabel", foreground=COLORS["clay"],
+                                      wraplength=450)
+        self.battle_bar = ttk.Frame(left, padding=(12, 6), style="Surface.TFrame")
+        self.battle_bar.pack(fill="x")
+        self.source_title = tk.StringVar(value="游戏画面")
+        ttk.Label(self.battle_bar, textvariable=self.source_title, style="Section.TLabel").pack(side="left")
+        self.reset_button = ttk.Button(self.battle_bar, text="新战斗", command=self.new_battle, style="Link.TButton")
+        self.reset_button.pack(side="right")
+        self.memory_switch = ttk.Checkbutton(self.battle_bar, text="同场记忆", variable=self.memory_enabled,
+                                             command=self.reset_memory, style="Surface.TCheckbutton")
+        self.memory_switch.pack(side="right", padx=8)
+        self.memory_note = ttk.Label(left, textvariable=self.memory_status, style="Badge.TLabel", wraplength=400)
+        self.run_button = ttk.Button(self.battle_bar, text="识别导入图片", command=self.recognize,
+                                     style="Primary.TButton", state="disabled")
+        self.leave_image_button = ttk.Button(self.battle_bar, text="返回窗口", command=self._leave_image)
+        self.image_stop = ttk.Button(self.battle_bar, text="停止", command=self.stop_continuous,
+                                     style="Stop.TButton")
+        self.review_bar = ttk.Frame(left, padding=12, style="Surface.TFrame")
+        self.return_button = ttk.Button(self.review_bar, text="返回采集", command=lambda: self.tabs.select(0))
+        self.return_button.pack(side="left")
+        self.analyze_button = ttk.Button(self.review_bar, text="分析已确认局面", command=self.open_analysis,
+                                         style="Primary.TButton")
+        self.analyze_button.pack(side="right")
+        self.review_stop = ttk.Button(self.review_bar, text="停止采集", command=self.stop_continuous,
+                                      style="Stop.TButton")
+        self.analysis_notice = ttk.Label(left, text="云端分析会发送局面，可能附图并产生费用。",
+                                         style="Hint.TLabel", foreground=COLORS["clay"], padding=8)
+        self.stage = tk.Frame(left, bg=COLORS["nav"])
+        self.stage.pack(fill="both", expand=True)
+        self.preview_label = tk.Label(self.stage, bd=0, bg=COLORS["nav"], fg="#FFEDD1",
+                                      anchor="center", justify="center")
+        self.preview_label.place(relwidth=1, relheight=1)
+        self.preview_label.bind("<Configure>", self._fit_preview)
+
+    def _build_overview(self):
+        page = self.summary_text.master
+        self.overview_actions = ttk.Frame(page, style="Surface.TFrame", padding=12)
+        self.overview_actions.pack(side="bottom", fill="x", before=self.summary_text)
+        self.review_button = ttk.Button(self.overview_actions, text="核对当前结果", style="Primary.TButton",
+                                        command=self.begin_review)
+        self.review_button.pack(side="left")
+        self.manual_button = ttk.Button(self.overview_actions, text="手工录入", command=self.begin_manual)
+        self.manual_button.pack(side="right")
+        for tag, size, color in (("title", 18, "ink"), ("player", 16, "pine"), ("warning", 15, "accent")):
+            self.summary_text.tag_configure(tag, font=("Microsoft YaHei UI", -size, "bold"),
+                                            foreground=COLORS[color], spacing1=9, spacing3=8)
+        self.summary_text.tag_configure("sub", foreground=COLORS["muted"])
+        self.summary_text.tag_configure("label", foreground=COLORS["accent"],
+                                       font=("Microsoft YaHei UI", -14, "bold"))
+        self.empty = ttk.Frame(page, style="Surface.TFrame")
+        self.empty.place(relwidth=1, relheight=1)
+        inner = ttk.Frame(self.empty, style="Surface.TFrame")
+        inner.place(relx=.5, rely=.48, anchor="center")
+        self.cards = picture(self, "cards.png", (165, 110))
+        ttk.Label(inner, image=self.cards, style="Surface.TLabel").pack(pady=(0, 16))
+        self.empty_heading = tk.StringVar(value="等待识别局面")
+        self.empty_detail = tk.StringVar(value="连接游戏后点「采集并识别」，或导入一张截图。")
+        ttk.Label(inner, textvariable=self.empty_heading, style="Section.TLabel").pack()
+        ttk.Label(inner, textvariable=self.empty_detail, style="Hint.TLabel", justify="center",
+                  wraplength=330).pack(pady=(8, 18))
+        self.empty_manual = ttk.Button(inner, text="手工录入", style="Pine.TButton", command=self.begin_manual)
+        self.empty_manual.pack()
+
+    def models_changed(self):
+        self._auto_changed()
+        self.analysis_panel.analysis_id = None
+        self.analysis_panel.automatic = False
+        self.analysis_panel.set_text("")
+        self.analysis_panel.status_var.set("模型设置已更新，请重新分析。")
+        self._sync_record()
+        self._controls()
+
+    def _in_capture(self):
+        return self.tabs.select() in (str(self.summary_text.master), str(self.json_text.master))
+
 
     def show_overlay(self):
         if not self.selected_window:
@@ -217,14 +315,93 @@ class VisionPanel(ttk.Frame):
         self._set_tip(Tip("等待新画面", "点“看本回合”或“连续建议”，无需人工确认。"))
 
     def _backend_changed(self, *_):
+        self._cloud_warning()
         if not self.busy and not self.analysis_busy:
             self._auto_changed()
 
+    def _cloud_warning(self):
+        use_image = self.vision_backend.get() == "云端识图"
+        use_text = self.analysis_panel.backend_var.get() == "云端"
+        analysis_data = "局面文字及可用截图" if self.analysis_service.attach_image else "局面文字"
+        if self._compact and use_text and not self.editor.editing:
+            self.analysis_notice.configure(text=f"云端分析将发送{analysis_data}，可能产生费用。")
+            self.analysis_notice.pack(side="bottom", fill="x", before=self.stage)
+        else:
+            self.analysis_notice.pack_forget()
+        if not (use_image or use_text):
+            self.cloud_notice.pack_forget()
+            return
+        sent = []
+        if use_image:
+            sent.append("识图发送游戏画面")
+        if use_text:
+            sent.append("分析发送局面文字" + ("，确认后可附图" if self.analysis_service.attach_image else ""))
+        self.cloud_notice.configure(text="，".join(sent) + "。云端调用可能产生费用。")
+        self.cloud_notice.pack(anchor="w", pady=(8, 0))
+
+    def _source_controls(self):
+        if self.path:
+            self.source_title.set("导入图片")
+            for control in (self.window_actions, self.action_divider, self.auto_switch,
+                            self.memory_switch, self.reset_button):
+                control.pack_forget()
+            self.leave_image_button.pack(side="right")
+            self.leave_image_button.configure(state="disabled" if self.busy or self.analysis_busy else "normal")
+            if self.busy:
+                self.run_button.pack_forget()
+                self.image_stop.pack(side="right", padx=6)
+            else:
+                self.image_stop.pack_forget()
+                self.run_button.pack(side="right", padx=6)
+        else:
+            self.source_title.set("游戏画面")
+            if not self.window_actions.winfo_manager():
+                for control in (self.leave_image_button, self.image_stop, self.run_button):
+                    control.pack_forget()
+                self.window_actions.pack(fill="x", before=self.model_bar)
+                self.action_divider.pack(fill="x", before=self.model_bar, pady=12)
+                self.auto_switch.pack(side="right")
+                self.reset_button.pack(side="right")
+                self.memory_switch.pack(side="right", padx=8)
+
+    def _leave_image(self):
+        if self.busy or self.analysis_busy or self.editor.editing or not self.path:
+            return
+        self.path = self.result = self._draft_id = None
+        self._source_preview = self._preview_image = self._preview = None
+        self._reset_capture_hash()
+        self._set_text(self.summary_text, "")
+        self._set_text(self.json_text, "")
+        self.saved_var.set("")
+        self.path_var.set("")
+        self._restore_source_preview()
+        self.status_var.set("游戏窗口最小化会停止采集。")
+        self._controls()
+
     def _controls(self):
-        reviewing = hasattr(self, "editor") and self.editor.editing
+        reviewing = self.editor.editing
+        self._cloud_warning()
+        if self._compact and (self.continuous or self.busy):
+            self.review_stop.pack(side="left", padx=6)
+        else:
+            self.review_stop.pack_forget()
+        if self.memory_enabled.get() and self.memory_status.get() and not self._compact and not self.path:
+            self.memory_note.pack(fill="x", before=self.stage)
+        else:
+            self.memory_note.pack_forget()
+        self._source_controls()
+        if self.busy or self.analysis_busy:
+            self.empty_heading.set("正在分析" if self.analysis_busy else "正在读取画面")
+            self.empty_detail.set("可以随时停止本次任务。")
+        else:
+            self.empty_heading.set("等待识别局面")
+            self.empty_detail.set("点「识别导入图片」读取这张截图。" if self.path else
+                                  "点「采集并识别」读取手牌、能量和敌人意图。" if self.selected_window else
+                                  "连接游戏后点「采集并识别」，或导入一张截图。")
         idle = not self.busy and not self.continuous and not reviewing and not self.analysis_busy
         for button in (self.connect_button, self.refresh_button, self.choose_button):
             button.configure(state="normal" if idle else "disabled")
+        self.empty_manual.configure(state="normal" if idle else "disabled")
         self.window_box.configure(state="readonly" if idle else "disabled")
         self.game_box.configure(state="readonly" if idle else "disabled")
         self.vision_backend_box.configure(state="readonly" if idle else "disabled")
@@ -233,7 +410,7 @@ class VisionPanel(ttk.Frame):
             button.configure(state="normal" if idle and self.selected_window else "disabled")
         self.run_button.configure(state="normal" if idle and self.path else "disabled")
         self.stop_button.configure(state="normal" if self.continuous or self.busy or self.analysis_busy else "disabled")
-        self.auto_switch.configure(state="normal" if idle else "disabled")
+        self.auto_switch.configure(state="normal" if idle and not self.path else "disabled")
         self.memory_switch.configure(state="normal" if idle else "disabled")
         self.reset_button.configure(state="normal" if self.can_start_battle() else "disabled")
         if hasattr(self, "review_button"):
@@ -241,7 +418,7 @@ class VisionPanel(ttk.Frame):
             self.review_button.configure(state="normal" if not self.busy and not self.analysis_busy and not reviewing and result and result.get("ok") and result.get("observation") else "disabled")
             self.manual_button.configure(state="normal" if not self.busy and not self.analysis_busy and not reviewing else "disabled")
             confirmed=bool(self.editor.task and self.editor.task["state"]=="confirmed")
-            if confirmed and result and self.tabs.index("current") < 2:
+            if confirmed and result and self._in_capture():
                 if result.get("battle_memory"):
                     confirmed = self.editor.task["task_id"] == self.memory.review_for(result)
                 elif result.get("capture"):
@@ -311,8 +488,7 @@ class VisionPanel(ttk.Frame):
         self._set_tip(Tip("等待新画面" if self.selected_window else "请先连接游戏窗口",
                           "出牌前点“看本回合”，或开启连续建议。"))
         self._reset_capture_hash()
-        self.memory_status.set("等待 STS2 战斗画面 · 换场未识别时请手动重置" if self.memory.enabled
-                               else "同场记忆已关闭 · 窗口最小化会停止采集")
+        self.memory_status.set("等待战斗画面，换场未识别时请点「新战斗」。" if self.memory.enabled else "")
         self.editor.refresh_memory()
         if self.result and self.result.get("status") == "unchanged":
             self._set_text(self.summary_text, "已重置，请重新采集并识别。")
@@ -347,7 +523,6 @@ class VisionPanel(ttk.Frame):
         if self.analysis_busy:
             self.continuous=False
             if self._cycle_id is not None:self.after_cancel(self._cycle_id);self._cycle_id=None
-            self.source_card.pack_forget()
             self.status_var.set("正在分析已确认的局面，采集暂停；可在操作分析页取消。")
         elif panel.analysis_id:
             self.status_var.set("操作分析已结束：%s；采集不会自动恢复。" % self.analysis_panel.status_var.get())
@@ -373,7 +548,7 @@ class VisionPanel(ttk.Frame):
             self._sync_record()
             return
         if not self.memory.enabled:
-            self.memory_status.set("同场记忆已关闭 · 窗口最小化会停止采集")
+            self.memory_status.set("")
         basis = "同局面沿用 · 未核对" if reused else "自动建议 · 未核对"
         self._set_tip(tip, "自动建议 · 未核对")
         self._last_auto_tip = tip
@@ -454,33 +629,55 @@ class VisionPanel(ttk.Frame):
             self._reset_capture_hash()
         self._schedule_next()
 
+    def _fit_panes(self, event):
+        width = self.body.winfo_width()
+        if width >= 1000:
+            lower, upper = (340, width - 588) if self._compact else (500, width - 410)
+            split = self.body.sashpos(0)
+            if not lower <= split <= upper:
+                self.body.sashpos(0, max(lower, min(split, upper)))
+
     def _tab_changed(self):
+        for page, (button, line) in self.tab_buttons.items():
+            selected = self.tabs.select() == page
+            button.configure(fg=COLORS["accent" if selected else "muted"])
+            line.configure(bg=COLORS["accent" if selected else "border"])
         if hasattr(self,"record_panel") and self.editor.task and self.tabs.select() in (
                 str(self.record_panel),str(self.analysis_panel),str(self.editor)):
             self._review_changed()
-        elif self.tabs.index("current") < 2:
+        elif self._in_capture():
             self._restore_source_preview()
-            if not self.busy and not self.editor.editing and self.return_button.winfo_manager():
-                self.status_var.set("已返回画面来源，点击采集并识别或开始连续识别。")
+            if not self.busy and not self.editor.editing and self._compact:
+                self.status_var.set("游戏窗口最小化会停止采集。")
         self._sync_record()
         self._sync_source_visibility()
         self._controls()
 
     def _sync_source_visibility(self):
-        if not hasattr(self,"analysis_panel"):return
-        compact = self.editor.editing or (self.analysis_busy and not self.analysis_panel.automatic) or self.tabs.select() in (
-            str(self.editor), str(self.analysis_panel), str(self.record_panel))
-        if self.editor.editing:
-            self.review_bar.pack_forget()
-        elif not self.review_bar.winfo_manager():
-            self.review_bar.pack(fill="x", pady=(4, 8), before=self.body)
+        compact = not self._in_capture() or self.editor.editing
+        if compact != self._compact:
+            self._compact = compact
+            width = self.body.winfo_width()
+            if width > 1:
+                if compact:
+                    self._capture_width = self.body.sashpos(0)
+                    self.body.sashpos(0, min(width - 588, int(width * .44)))
+                else:
+                    self.body.sashpos(0, max(500, min(width - 445, self._capture_width or int(width * .54))))
         if compact:
             self.source_card.pack_forget()
-            self.return_button.pack(side="left", before=self.review_button, padx=(0, 6))
+            self.controls_bar.pack_forget()
+            self.battle_bar.pack_forget()
+            self.review_bar.pack(side="bottom", fill="x", before=self.stage)
+            self.return_button.configure(text="继续核对" if self.editor.editing else "返回采集",
+                                         command=lambda: self.tabs.select(self.editor if self.editor.editing else 0))
+            if self.editor.editing and self.tabs.select() == str(self.editor):
+                self.review_bar.pack_forget()
         else:
-            self.return_button.pack_forget()
-            if not self.source_card.winfo_manager():
-                self.source_card.pack(fill="x", pady=(0, 12), before=self.status_label)
+            self.review_bar.pack_forget()
+            self.battle_bar.pack(fill="x", before=self.stage)
+            self.controls_bar.pack(side="bottom", fill="x", before=self.stage)
+            self.source_card.pack(fill="x", pady=(0, 16), before=self.status_label)
 
     def open_analysis(self):
         if self.editor.task:
@@ -493,14 +690,13 @@ class VisionPanel(ttk.Frame):
             self.analysis_panel.bind_observation(self.editor.task)
         self._sync_record()
         if self.editor.editing:
-            self.source_card.pack_forget()
             self.advice.reset()
             self._last_auto_tip = None
             self._last_hash = None
             if self._auto_request and self._review_result() and self._review_result().get("observation"):
                 self._show_recognition(self._review_result())
             self._set_tip(Tip("正在核对", "完成编辑后再采集，旧建议已隐藏。"))
-            self.status_var.set("正在核对局面，采集已暂停；保存草稿、确认或放弃后可继续采集。")
+            self.status_var.set("正在核对，采集已暂停。保存草稿、确认或放弃后可继续。")
             self.continuous = False
             if self._cycle_id is not None:
                 self.after_cancel(self._cycle_id)
@@ -509,8 +705,8 @@ class VisionPanel(ttk.Frame):
             if self.tip.title == "正在核对":
                 self._set_tip(Tip("已退出核对", "点“看本回合”获取新画面的建议。"))
             label = {"review": "草稿已保存", "confirmed": "局面已确认", "discarded": "局面已放弃"}
-            self.status_var.set(label[self.editor.task["state"]] + " · 点“返回采集”继续观察，游戏操作由你决定。")
-        if self.editor.task and (self.editor.editing or self.tabs.index("current") >= 2):
+            self.status_var.set(label[self.editor.task["state"]] + "  ·  观弈只提供建议，不操作游戏。")
+        if self.editor.task and (self.editor.editing or not self._in_capture()):
             source = self.editor.task["source"]
             image_path = source.get("image_path")
             if image_path and Path(image_path).is_file():
@@ -548,7 +744,7 @@ class VisionPanel(ttk.Frame):
     def begin_manual(self):
         if self.busy or self.analysis_busy: return
         self.stop_continuous()
-        game = "sts2" if self.game_var.get() == "杀戮尖塔2" else "generic"
+        game = "generic" if self.game_var.get() == "通用识别" else "sts2"
         if self.editor.begin(run_id=self.context_provider(), game=game):
             self.tabs.select(self.editor)
         self._controls()
@@ -563,11 +759,12 @@ class VisionPanel(ttk.Frame):
             self.windows = self.window_service.list_windows()
             self.window_box["values"] = [w.label for w in self.windows]
             supported = [w for w in self.windows if w.supported]
-            self.window_var.set("")
+            self.window_var.set("选择游戏窗口")
             if auto and len(supported) == 1:
                 self.window_var.set(supported[0].label)
                 self.selected_window = supported[0]
-                self.status_var.set("已连接：%s。可先采集预览，确认后识别。" % supported[0].title)
+                self._leave_image()
+                self.status_var.set("已连接 %s  ·  窗口最小化会停止采集。" % supported[0].title)
             elif auto:
                 self.status_var.set("检测到多个游戏窗口，请手动选择" if supported else "未检测到已支持的游戏进程，请启动游戏或在列表中手动选择窗口")
             else:
@@ -585,7 +782,8 @@ class VisionPanel(ttk.Frame):
         self.selected_window = next((w for w in self.windows if w.label == self.window_var.get()), None)
         self.reset_memory()
         if self.selected_window:
-            self.status_var.set("已选择：%s。只采集该窗口，不会读取游戏内存。" % self.selected_window.title)
+            self._leave_image()
+            self.status_var.set("已选择 %s  ·  窗口最小化会停止采集。" % self.selected_window.title)
         self._controls()
 
     def capture_window(self, recognize=True, *, automatic=None, refresh=False):
@@ -597,7 +795,7 @@ class VisionPanel(ttk.Frame):
         if self.analysis_panel.automatic and not self._auto_request:
             self.analysis_panel.bind_observation(None)
         self.path = None
-        if self.tabs.select() == str(self.editor) or (self._auto_request and not self.continuous):
+        if not self._in_capture() or (self._auto_request and not self.continuous):
             self.tabs.select(0)
         cancel = self._cancel
         window = self.selected_window
@@ -699,12 +897,23 @@ class VisionPanel(ttk.Frame):
         self._fit_preview()
 
     def _restore_source_preview(self):
-        if self._source_preview:
+        if not self._source_preview and self._in_capture() and not self.editor.editing:
+            self._preview_image = None
+            self.preview_label.configure(image="", text="")
+            self._fit_preview()
+        elif self._source_preview:
             self._preview_image, label = self._source_preview
             self._fit_preview()
             self.path_var.set(label)
 
     def _fit_preview(self, event=None):
+        if self._preview_image is None and not self.preview_label.cget("text"):
+            w, h = self.preview_label.winfo_width(), self.preview_label.winfo_height()
+            if min(w, h) > 1:
+                placeholder = ImageOps.fit(artwork("dusk.jpg"), (w, h), method=Image.Resampling.BILINEAR)
+                self._landscape = ImageTk.PhotoImage(placeholder, master=self)
+                self.preview_label.configure(image=self._landscape)
+            return
         if self._preview_image is None or (event and not self.preview_label.cget("image")):
             return
         picture = self._preview_image.copy()
@@ -714,7 +923,7 @@ class VisionPanel(ttk.Frame):
         self.preview_label.configure(image=self._preview, text="")
 
     def _text_tab(self, label):
-        frame = ttk.Frame(self.tabs)
+        frame = ttk.Frame(self.tabs, style="Surface.TFrame")
         self.tabs.add(frame, text=label)
         widget = tk.Text(frame, wrap="word", width=46, height=22, state="disabled")
         scroll = ttk.Scrollbar(frame, orient="vertical", command=widget.yview)
@@ -723,11 +932,30 @@ class VisionPanel(ttk.Frame):
         widget.pack(fill="both", expand=True)
         return widget
 
-    @staticmethod
-    def _set_text(widget, text):
+    def _set_text(self, widget, text):
+        if widget is self.summary_text:
+            if text:
+                self.empty.place_forget()
+            else:
+                self.empty.place(relwidth=1, relheight=1)
         widget.configure(state="normal")
         widget.delete("1.0", "end")
         widget.insert("1.0", text)
+        if widget is self.summary_text:
+            for index, line in enumerate(text.splitlines(), 1):
+                if line.startswith(("画面：", "自动建议", "同局面沿用", "本帧识别")):
+                    tag = "title"
+                elif line.startswith("玩家血量"):
+                    tag = "player"
+                elif line.startswith(("待核对", "同场记忆", "敌人")):
+                    tag = "warning"
+                elif line.startswith(("上次用时", "玩家增减益", "    增减益", "消耗牌堆")):
+                    tag = "sub"
+                else:
+                    if line.startswith("手牌："):
+                        widget.tag_add("label", f"{index}.0", f"{index}.3")
+                    continue
+                widget.tag_add(tag, f"{index}.0", f"{index}.end")
         widget.configure(state="disabled")
 
     def choose_image(self):
@@ -746,11 +974,13 @@ class VisionPanel(ttk.Frame):
         self._auto_request = False
         self.path = None
         self._source_preview = None
+        self._preview_image = None
+        self._reset_capture_hash()
         self.result = None
         self.run_button.configure(state="disabled")
         self._set_text(self.summary_text, "")
         self._set_text(self.json_text, "")
-        self.saved_var.set("识别记录会保存在 data/vision 中")
+        self.saved_var.set("")
         try:
             frame = self.service.prepare_image(path)
             with Image.open(io.BytesIO(frame.png)) as picture:
@@ -760,14 +990,16 @@ class VisionPanel(ttk.Frame):
             self.path = str(path)
             self.path_var.set(str(path))
             self._source_preview = self._preview_image, self.path_var.get()
-            self.status_var.set("图片已就绪（%d×%d），点击“识别导入图片”会请求模型" % frame.size)
-            self.run_button.configure(state="normal")
+            self.status_var.set(f"{Path(path).name}   {frame.size[0]} × {frame.size[1]}   本地预览，尚未发送图片。")
+            self.tabs.select(0)
+            self._controls()
             return True
         except (ImageInputError, OSError, ValueError) as exc:
             self._preview = None
             self.preview_label.configure(image="", text="无法读取图片")
             self.path_var.set("尚未选择有效截图")
             self.status_var.set(str(exc))
+            self._controls()
             return False
 
     def recognize(self):
@@ -784,7 +1016,7 @@ class VisionPanel(ttk.Frame):
         self.choose_button.configure(state="disabled")
         self.run_button.configure(state="disabled")
         self._controls()
-        self.status_var.set("正在识别……请稍候，界面可以正常切换")
+        self.status_var.set("正在识别图片…")
         self._set_text(self.summary_text, "")
         self._set_text(self.json_text, "")
         path = self.path
@@ -905,10 +1137,12 @@ class VisionPanel(ttk.Frame):
         if result.get("ok"):
             self._show_recognition(result)
             label = {"recognized": "识别完成", "partial": "已提取部分内容，仍有信息待核对", "unrecognized": "未确认画面类型，请检查截图"}
-            cost = (result.get("cost") or {}).get("cost_total_yuan", 0)
+            cost = (result.get("cost") or {}).get("cost_total_yuan")
             profile = "杀戮尖塔2" if result.get("game_profile") == "sts2" else "通用识别"
             local_label = "本地精读 " if result.get("request_settings", {}).get("local_review") == "anchored" else "本地 "
-            provider = local_label + result.get("model", "") if result.get("backend") == "local" else "云端 · 估算费用 %.4f 元" % cost
+            provider = local_label + result.get("model", "") if result.get("backend") == "local" else "云端 " + result.get("model", "")
+            if result.get("backend") == "cloud" and cost is not None:
+                provider += " · 估算费用 %.4f 元" % cost
             self.status_var.set("%s　%s　适配：%s　耗时 %.0f ms；请对照图片核对" % (
                 label.get(result.get("status"), "识别完成"), provider, profile,
                 result.get("capture_elapsed_ms", result.get("elapsed_ms", 0))))

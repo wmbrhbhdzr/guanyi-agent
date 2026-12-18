@@ -14,16 +14,16 @@ class AnalysisPanel(ttk.Frame):
         self.automatic = False
         self.restoring = False
         self.outcome = ""
-        self.status_var=tk.StringVar(value="可在悬浮窗点“看本回合”，也可以核对并确认局面后再分析。")
+        self.status_var=tk.StringVar(value="先在「核对编辑」中确认局面，再分析本回合。")
         self.backend_var = tk.StringVar(value="云端")
-        ttk.Label(self,textvariable=self.status_var,wraplength=650,style="Muted.TLabel").pack(fill="x")
+        ttk.Label(self,textvariable=self.status_var,wraplength=520,style="Muted.TLabel").pack(fill="x")
         bar=ttk.Frame(self);bar.pack(fill="x",pady=8)
         self.backend_box = self.backend_selector(bar)
         self.start_button=ttk.Button(bar,text="分析本回合",style="Primary.TButton",command=self.start)
         self.start_button.pack(side="left")
         self.cancel_button=ttk.Button(bar,text="取消分析",command=self.cancel);self.cancel_button.pack(side="left",padx=6)
         self.restore_button=ttk.Button(bar,text="查看上次分析",command=self.restore);self.restore_button.pack(side="left",padx=(0,6))
-        ttk.Label(bar,text="只提供建议，不执行游戏操作",style="Muted.TLabel").pack(side="left")
+
         body=ttk.Frame(self);body.pack(fill="both",expand=True)
         self.text=tk.Text(body,wrap="word",state="disabled",height=8,width=45,font=("Microsoft YaHei UI",-14))
         scroll=ttk.Scrollbar(body,command=self.text.yview);self.text.configure(yscrollcommand=scroll.set)
@@ -114,7 +114,7 @@ class AnalysisPanel(ttk.Frame):
         labels={"succeeded":"已生成建议（基础检查通过）","abstained":"本次暂不给建议","insufficient":"信息或资料不足",
                 "unsupported":"该游戏尚未接入操作分析","blocked":"建议被检查拦下","failed":"分析失败",
                 "timeout":"等待超时","cancelled":"已取消","stale":"旧局面已失效","interrupted":"旧请求已中断，请重新分析"}
-        cost=(job.get("cost") or {}).get("cost_total_yuan",0)
+        cost=(job.get("cost") or {}).get("cost_total_yuan")
         backend = {"local":"本地", "cloud":"云端"}.get(job.get("backend"), "历史记录")
         model = job.get("model") or job.get("settings", {}).get("model", "")
         self.outcome = labels.get(job["state"],job["state"])
@@ -124,7 +124,7 @@ class AnalysisPanel(ttk.Frame):
         if job.get("automatic"):
             self.outcome = "自动建议 · 未经核对 · " + self.outcome
         status = "%s · %s %s · %.2f秒"%(self.outcome, backend, model, job["elapsed_ms"]/1000)
-        self.status_var.set(status if backend == "本地" else status + " · 估算%.4f元"%cost)
+        self.status_var.set(status + " · 估算%.4f元"%cost if backend == "云端" and cost is not None else status)
         if job.get("restored"):self.status_var.set("已保存的历史结果 · "+self.status_var.get())
         text=job["summary"]
         if job.get("error",{}):text+="\n\n错误："+job["error"]["code"]

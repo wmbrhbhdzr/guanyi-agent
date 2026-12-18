@@ -90,7 +90,8 @@ class VisionService:
         record["requested_profile"] = game
         record["backend"] = backend
         record["request_settings"] = {"model": getattr(client, "model", config.MODEL), "max_tokens": config.MAX_TOKENS,
-                                      "temperature": config.TEMPERATURE, "thinking": config.THINKING["type"]}
+                                      "temperature": config.TEMPERATURE,
+                                      "thinking": config.THINKING["type"] if getattr(client, "deepseek", True) else None}
         folder = None
 
         def finish():
@@ -268,7 +269,7 @@ class VisionService:
         if llm.finish_reason=="content_filter":
             record["error"]={"code":"model_refusal","message":"模型未处理这次输入，可更换画面或转手工录入。"}
             return finish()
-        if detection is not None:
+        if detection is not None and (llm.cost or detection.cost):
             record["recognition_cost"] = dict(llm.cost)
             record["cost"] = {**llm.cost, "cost_total_yuan": round(
                 (llm.cost.get("cost_total_yuan", 0) or 0) +

@@ -12,6 +12,7 @@ from PIL import Image, ImageDraw
 from guanyi.ai.llm_client import LlmResult
 from guanyi.app.analysis_service import AnalysisService
 from guanyi.app.logging_setup import reset_loggers
+from guanyi.app.model_settings import SettingsStore
 from guanyi.app.observation_service import ObservationService
 from guanyi.app.service import SessionService
 from guanyi.app.window_vision_service import WindowVisionService
@@ -46,7 +47,7 @@ class OverlayTests(unittest.TestCase):
         self.obs = ObservationService(root/"obs")
         service = AnalysisService(self.obs, self.cloud, Retriever(), root/"analysis", local_client=self.client)
         self.app = GuanyiApp(service=SessionService(JsonlStore(root/"runs")), vision=self.reader,
-                              observations=self.obs, analysis=service)
+                              observations=self.obs, analysis=service, settings_store=SettingsStore(root / "desktop.json"))
         self.addCleanup(reset_loggers)
         self.addCleanup(self.app.destroy)
         self.errors = []
@@ -231,6 +232,48 @@ class OverlayTests(unittest.TestCase):
         self.assertIn("打击", self.panel.tip.title)
         self.assertEqual(len(self.client.messages), 2)
         self.assertIsNone(self.panel._cycle_id)
+
+    def test_transparency_preview_save_reopen_fold_and_reset(self):
+        overlay = self.overlay
+        self.assertFalse(overlay.transparency_bar.winfo_ismapped())
+        self.app.tab_settings.analysis.key.set("unsaved")
+        self.panel._last_hash = "unchanged"
+        overlay.transparency_button.invoke()
+        self.app.update()
+        self.assertTrue(overlay.slider.winfo_ismapped())
+        overlay.phase.configure(text="连续 · 采集 18:35:43")
+        self.app.update()
+        self.assertGreaterEqual(overlay.phase.winfo_width(), overlay.phase.winfo_reqwidth())
+        overlay.slider.set(43)
+        self.app.update()
+        self.assertAlmostEqual(float(overlay.attributes("-alpha")), .57, delta=.01)
+        self.assertIn("43%", overlay.percent.cget("text"))
+        overlay.slider.event_generate("<ButtonRelease-1>")
+        self.assertEqual(self.app.store.load_transparency(), 43)
+        self.assertFalse(self.app.store.path.exists())
+        self.assertEqual(self.panel._last_hash, "unchanged")
+        self.assertEqual(self.app.tab_settings.analysis.key.get(), "unsaved")
+        overlay.toggle()
+        self.app.update()
+        self.assertFalse(overlay.slider.winfo_ismapped())
+        self.assertFalse(overlay.transparency_button.winfo_ismapped())
+        overlay.toggle()
+        self.app.update()
+        self.assertTrue(overlay.transparency_button.winfo_ismapped())
+        overlay.close()
+        self.panel.show_overlay()
+        reopened = self.panel.overlay
+        self.assertAlmostEqual(float(reopened.attributes("-alpha")), .57, delta=.01)
+        reopened.transparency_button.invoke()
+        reopened.slider.set(100)
+        self.assertAlmostEqual(float(reopened.attributes("-alpha")), .25, delta=.01)
+        reopened.slider.set(0)
+        self.assertAlmostEqual(float(reopened.attributes("-alpha")), 1, delta=.01)
+        reopened.reset_button.invoke()
+        self.assertAlmostEqual(float(reopened.attributes("-alpha")), .92, delta=.01)
+        self.assertEqual(self.app.store.load_transparency(), 8)
+        self.assertEqual(self.reader.calls, 0)
+        self.assertFalse(self.client.messages or self.cloud.messages)
 
     def test_new_battle_preserves_loop_and_refreshes_even_an_identical_first_hand(self):
         self.assertAlmostEqual(float(self.overlay.attributes("-alpha")), .92, delta=.01)

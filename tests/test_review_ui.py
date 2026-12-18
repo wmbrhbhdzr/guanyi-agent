@@ -124,10 +124,17 @@ class ReviewUITests(unittest.TestCase):
         self.editor.transition("review")
         self.assertTrue(self.editor.editing)
 
-    def test_09_saved_review_never_populates_old_single_enemy_form(self):
-        before = self.app.read_state()
-        self.panel.result = recognition(); self.panel.begin_review(); self.editor.save(True)
-        self.assertEqual(before, self.app.read_state())
+    def test_09_confirmation_never_prefills_or_saves_player_choice(self):
+        self.panel.result = recognition()
+        self.panel.begin_review()
+        self.editor.save(True)
+        record = self.panel.record_panel
+        self.assertEqual(record.task["state"], "confirmed")
+        self.assertEqual(record.mode.get(), "own")
+        self.assertEqual(record.card_var.get(), "")
+        self.assertEqual(record.hp.get(), "")
+        self.assertIsNone(record.saved_run)
+        self.assertEqual(self.app.service.list_runs(), [])
 
     def test_10_load_and_reopen_blocked_while_recognition_busy(self):
         self.panel.result = recognition(); self.panel.begin_review(); self.editor.save(True)

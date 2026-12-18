@@ -8,7 +8,7 @@ import time
 import urllib.request
 import urllib.error
 
-from .llm_client import LlmResult
+from .llm_client import LlmResult, NoRedirect
 from .vision_grammar import vision_output_format
 from ..analysis.sts2 import SETTLEMENTS, known_path
 
@@ -111,11 +111,6 @@ def request_format(messages):
 LOCAL_MODEL = os.environ.get("GUANYI_LOCAL_MODEL") or "qwen3.5-4b"
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
 def _server_timings(result):
     """Keep optional server timings and coherent speculative decoding counts."""
     timings = result.get("timings")
@@ -140,7 +135,7 @@ def _local_chat(payload, timeout):
         "http://127.0.0.1:18080/v1/chat/completions", data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
     )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     started = time.monotonic()
     try:
         with opener.open(request, timeout=timeout) as response:
@@ -158,6 +153,9 @@ def _local_chat(payload, timeout):
         return LlmResult(ok=False, error={"code": "invalid_response", "message": str(error)}, attempts=1)
     except OSError as error:
         return LlmResult(ok=False, error={"code": "network_error", "message": str(error)}, attempts=1)
+    if result.get("model") and result["model"] != payload["model"]:
+        return LlmResult(ok=False, model=result["model"], attempts=1, error={
+            "code": "model_mismatch", "message": "本机服务加载的模型与选择不符，请切换模型或重启本地服务。"})
     return LlmResult(
         ok=True, text=answer, model=result.get("model", payload["model"]),
         finish_reason=choice.get("finish_reason", ""), attempts=1,
@@ -168,7 +166,8 @@ def _local_chat(payload, timeout):
 
 
 class LlamaCppVisionClient:
-    model = LOCAL_MODEL
+    def __init__(self, model=LOCAL_MODEL):
+        self.model = model
 
     def chat(self, messages, **options):
         timeout = options["timeout"]

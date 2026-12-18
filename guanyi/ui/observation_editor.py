@@ -41,10 +41,10 @@ class ObservationEditor(ttk.Frame):
         self._editing = False
         self.columnconfigure(0, weight=1)
         self.rowconfigure(1, weight=1)
-        self.info_var = tk.StringVar(value="识别后点击“核对当前结果”，或选择手工录入")
+        self.info_var = tk.StringVar(value="可在下方加载草稿，或回到「局面概览」手工录入。")
         header = ttk.Frame(self)
         header.grid(row=0, column=0, sticky="ew", pady=(0, 6))
-        ttk.Label(header, textvariable=self.info_var, style="Muted.TLabel", wraplength=650).pack(anchor="w")
+        ttk.Label(header, textvariable=self.info_var, style="Muted.TLabel", wraplength=540).pack(anchor="w")
         self.memory_bar = ttk.Frame(header)
         self.memory_label = tk.StringVar()
         ttk.Label(self.memory_bar, textvariable=self.memory_label, foreground="#92502B").pack(side="left")
@@ -75,8 +75,8 @@ class ObservationEditor(ttk.Frame):
         self.apply_button.pack(side="left", padx=4)
         self.unknown_button = ttk.Button(edit, text="设为未知", command=lambda: self.apply_field(unknown=True))
         self.unknown_button.pack(side="left")
-        self.hint_var = tk.StringVar(value="整数直接填写；布尔值填是/否；留空为未知。列表整体编辑使用JSON，也可用下方按钮增删。")
-        ttk.Label(self, textvariable=self.hint_var, style="Muted.TLabel", wraplength=650).grid(row=3, column=0, sticky="ew", pady=(0, 4))
+        self.hint_var = tk.StringVar(value="整数直接填写，布尔值填是或否。留空代表未知。")
+        ttk.Label(self, textvariable=self.hint_var, style="Muted.TLabel", wraplength=540).grid(row=3, column=0, sticky="ew", pady=(0, 4))
         items = ttk.Frame(self); items.grid(row=4, column=0, sticky="ew")
         self.add_card = ttk.Button(items, text="＋手牌", command=lambda: self.add("hand")); self.add_card.pack(side="left")
         self.add_enemy = ttk.Button(items, text="＋敌人", command=lambda: self.add("enemies")); self.add_enemy.pack(side="left", padx=4)
@@ -95,8 +95,6 @@ class ObservationEditor(ttk.Frame):
         self.saved_box.pack(side="left", fill="x", expand=True)
         self.load_button = ttk.Button(actions, text="加载", width=5, command=self.load)
         self.load_button.pack(side="left")
-        for button in (self.save_button, self.confirm_button, self.discard_button, self.reopen_button):
-            button.configure(width=8)
         self.note_var.trace_add("write", self._note_changed)
         self.refresh_saved()
         self.controls()
@@ -167,7 +165,7 @@ class ObservationEditor(ttk.Frame):
         visit("", task["payload"], [], task["original"])
         label = {"review": "待核对", "confirmed": "已确认", "discarded": "已放弃"}[task["state"]]
         count = len(task["check"]["unknown_fields"])
-        self.info_var.set("%s · %s · %s\n对局：%s；未知字段%d项；确认不会自动补齐，也不会执行游戏操作。" % (
+        self.info_var.set("%s · %s · %s\n对局 %s  ·  %d 项未知，确认后仍会保留。" % (
             task["task_id"][:16], task["game"], label, task["run_id"] or "未关联", count))
         self.refresh_memory()
         self.controls(); self.on_state()

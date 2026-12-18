@@ -4,6 +4,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from ..app.decision_record_service import DecisionRecordService
+from .theme import COLORS
 
 
 class DecisionRecordPanel(ttk.Frame):
@@ -16,7 +17,7 @@ class DecisionRecordPanel(ttk.Frame):
         self.task=None;self.analysis_id=None;self.identity=None;self.saving=False;self.saved_run=None
         self.columnconfigure(0,weight=1);self.rowconfigure(0,weight=1)
         viewport=ttk.Frame(self);viewport.grid(row=0,column=0,sticky="nsew")
-        self.canvas=tk.Canvas(viewport,highlightthickness=0,background="#F3F0E9",height=120)
+        self.canvas=tk.Canvas(viewport,highlightthickness=0,background=COLORS["background"],height=120)
         scroll=ttk.Scrollbar(viewport,orient="vertical",command=self.canvas.yview)
         self.canvas.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right",fill="y");self.canvas.pack(fill="both",expand=True)
@@ -25,7 +26,7 @@ class DecisionRecordPanel(ttk.Frame):
         content.bind("<Configure>",lambda _event:self.canvas.configure(scrollregion=self.canvas.bbox("all")))
         self.canvas.bind("<Configure>",lambda event:self.canvas.itemconfigure(window,width=event.width))
         self.info=tk.StringVar(value="先确认局面，再填写你实际采取的操作。")
-        ttk.Label(content,textvariable=self.info,style="Muted.TLabel",wraplength=620).pack(fill="x",pady=(0,10))
+        ttk.Label(content,textvariable=self.info,style="Muted.TLabel",wraplength=520).pack(fill="x",pady=(0,10))
         form=ttk.Frame(content);form.pack(fill="x");form.columnconfigure(1,weight=1)
         self.run_var=tk.StringVar();self.turn_var=tk.StringVar();self.card_var=tk.StringVar();self.target_var=tk.StringVar()
         self.mode=tk.StringVar(value="own");self.kind=tk.StringVar(value="play_card")
@@ -43,8 +44,8 @@ class DecisionRecordPanel(ttk.Frame):
         self.play_radio.grid(row=0,column=0,sticky="w")
         self.end_radio=ttk.Radiobutton(action,text="结束回合",variable=self.kind,value="end_turn")
         self.end_radio.grid(row=0,column=1,sticky="w")
-        self.card_box=ttk.Combobox(action,textvariable=self.card_var,state="readonly",width=27);self.card_box.grid(row=1,column=0,sticky="ew",pady=6)
-        self.target_box=ttk.Combobox(action,textvariable=self.target_var,state="readonly",width=27);self.target_box.grid(row=1,column=1,sticky="ew",padx=6)
+        self.card_box=ttk.Combobox(action,textvariable=self.card_var,state="readonly",width=20);self.card_box.grid(row=1,column=0,sticky="ew",pady=6)
+        self.target_box=ttk.Combobox(action,textvariable=self.target_var,state="readonly",width=20);self.target_box.grid(row=1,column=1,sticky="ew",padx=6)
         action.columnconfigure(0,weight=1);action.columnconfigure(1,weight=1)
         results=ttk.LabelFrame(content,text="结果（未知就留空，不自动推算伤害）",padding=10);results.pack(fill="x",pady=10)
         ttk.Label(results,text="玩家血量变化").grid(row=0,column=0,sticky="w")
@@ -57,8 +58,8 @@ class DecisionRecordPanel(ttk.Frame):
         bar=ttk.Frame(self);bar.grid(row=1,column=0,sticky="ew",pady=(8,0))
         self.save_button=ttk.Button(bar,text="保存决策记录",style="Primary.TButton",command=self.save);self.save_button.pack(side="left")
         self.report_button=ttk.Button(bar,text="生成并查看复盘",command=self.report);self.report_button.pack(side="left",padx=6)
-        self.status=tk.StringVar(value="同一局面版本只保存一次；同回合可以包含多个不同局面决策点。")
-        ttk.Label(self,textvariable=self.status,wraplength=620,style="Muted.TLabel").grid(row=2,column=0,sticky="ew",pady=8)
+        self.status=tk.StringVar(value="同一局面版本只保存一次。")
+        ttk.Label(self,textvariable=self.status,wraplength=520,style="Muted.TLabel").grid(row=2,column=0,sticky="ew",pady=8)
         self.mode.trace_add("write",lambda *_:self.mode_changed())
         self.controls()
 

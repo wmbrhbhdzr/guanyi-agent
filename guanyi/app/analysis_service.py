@@ -35,6 +35,7 @@ class AnalysisService:
     def __init__(self, observations, client=None, retriever=None, out_dir="data/analysis", timeout_s=config.TIMEOUT_S, local_client=None):
         self.observations=observations
         self.client=client if client is not None else LlmClient(model=config.MODEL, max_tokens=config.MAX_TOKENS)
+        self.attach_image = True
         self.local_client = local_client if local_client is not None else LlamaCppTextClient()
         self.retriever=retriever
         self.out_dir=Path(out_dir); self.timeout_s=timeout_s
@@ -63,7 +64,9 @@ class AnalysisService:
                  "observation_revision":confirmed["revision"],"run_id":confirmed["run_id"],"game":confirmed["game"],
                  "state":"queued","created_at":timestamp(),"updated_at":timestamp(),"input":confirmed,
                  "backend":backend, "prompt_version":config.PROMPT_VERSION,"settings":{"model":getattr(client,"model",config.MODEL),"max_tokens":getattr(client,"max_tokens",config.MAX_TOKENS),
-                 "thinking":"disabled","timeout_s":self.timeout_s},"sources":[],"proposal":None,
+                 "thinking":"disabled" if getattr(client, "deepseek", True) else None,
+                 "cloud_image_enabled":backend == "cloud" and self.attach_image,
+                 "timeout_s":self.timeout_s},"sources":[],"proposal":None,
                  "candidate":None,"summary":"","check":None,"error":None,"usage":{},"cost":{},"elapsed_ms":0}
             if automatic:
                 job.update(automatic=True, prompt_version=config.AUTOMATIC_VERSION)
@@ -302,6 +305,8 @@ class AnalysisService:
             image_status="confirmed_text_only" if local else "manual_or_unavailable"
             if automatic:
                 image_status = "unreviewed_text_only"
+            elif not job["settings"]["cloud_image_enabled"]:
+                image_status = "confirmed_text_only"
             elif path and not local:
                 frame=prepare_image(path)
                 expected=(source.get("image") or {}).get("submitted_sha256")
@@ -309,8 +314,10 @@ class AnalysisService:
                     return self._finish(analysis_id,"failed",started,error={"code":"image_changed","message":"原始图片已被替换，请重新采集核对"},summary="来源图片哈希不一致，未请求分析。")
                 content.append({"type":"image_url","image_url":{"url":frame.data_uri}})
                 image_status="attached"
+            # 纯文本云端服务可能只接受字符串，不能发送多模态的内容数组。
+            text_only = not local and not job["settings"]["cloud_image_enabled"]
             messages = [{"role": "system", "content": config.system_prompt(context["tactics"], automatic=automatic)},
-                        {"role": "user", "content": content}]
+                        {"role": "user", "content": content[0]["text"] if text_only else content}]
             with self._lock:
                 job=self._jobs[analysis_id]
                 if job["state"]=="cancelled": return copy.deepcopy(job)
