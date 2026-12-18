@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""JSONL 数据访问实现（实验3 设计里的 `StoragePort`）。
+"""在本机按对局保存 JSON 元数据和 JSONL 决策记录。
 
-目录结构（物理位置 data/runs，避开实验1 遗留的探针目录）：
+每个对局的文件布局如下。
 
     data/runs/index.json                 运行索引（列表页使用）
     data/runs/<run_id>/run.json          一局元信息
@@ -9,7 +9,7 @@
     data/runs/<run_id>/report.md         复盘报告
     data/runs/<run_id>/app.log           运行日志
 
-修订版相对初版的变化：
+异常处理
     - 文件不存在 → NotFoundError（而不是裸 FileNotFoundError）；
     - run.json 解析失败 → StorageError；
     - decisions.jsonl 逐行容错：损坏行被跳过并报告行号，其余记录照常可用；

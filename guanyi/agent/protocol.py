@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""工具协议层（实验6 §2.2）：工具 Schema、参数校验与白名单。
+"""工具协议层：工具 Schema、参数校验与白名单。
 
 三条硬规则（都由程序执行，不写在提示词里）：
 
@@ -76,7 +76,7 @@ class ToolSpec:
     read_only: bool = True            # 是否只读
     requires_confirm: bool = False    # 执行前是否需要人工确认
     timeout_s: float = 20.0           # 单次执行的最长等待（超时即放弃等待并报 timeout）
-    repeated_call: str = "可重复调用，结果相同"   # 重复调用的语义说明（讲义 2.2 要求）
+    repeated_call: str = "可重复调用，结果相同"   # 重复调用的语义说明
     side_effects: str = "无"
 
     def json_schema(self) -> Dict:

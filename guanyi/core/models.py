@@ -1,12 +1,5 @@
 # -*- coding: utf-8 -*-
-"""领域数据结构（对应实验3 图 5 的核心数据模型）。
-
-实验4 实现非AI 闭环需要的最小集：Run、DecisionPoint、Report。
-`Action` 与 `GuardrailVerdict` 用 dict 表示（值对象，内嵌于 DecisionPoint）。
-
-修订版相对初版新增的关键能力：**字段级校验**（`validate()`），
-把“格式错误的数据”挡在落盘之前，而不是等到读的时候才炸。
-"""
+"""对局、决策点和报告的领域模型。写入前校验字段，操作与检查结果嵌入决策点。"""
 
 import uuid
 from dataclasses import dataclass, field
@@ -119,7 +112,7 @@ class DecisionPoint:
     integration: Dict = field(default_factory=dict)
 
     def validate(self) -> bool:
-        """字段级校验：把错误数据挡在落盘之前（讲义 2.2 的“格式错误”场景）。"""
+        """在写入前校验决策点字段。"""
         if not self.dp_id:
             raise ValidationError("决策点缺少 dp_id", field="dp_id")
         if not self.run_id:

@@ -1,14 +1,5 @@
 # -*- coding: utf-8 -*-
-"""云端模型调用：文本/图像 chat completion，只用标准库。
-
-- 密钥与地址从项目根目录 `.env` 读取（`DEEPSEEK_API_KEY` / `DEEPSEEK_BASE_URL`），**不打印密钥**；
-- 参数：`model`、`temperature`、`max_tokens`、`timeout`、`retries`（网络类错误才重试，带退避）；
-- 失败不抛异常，统一返回 `LlmResult(ok=False, error={code, message, ...})`，便于界面与命令行提示；
-- 返回用量与按单价折算的费用（单价沿用实验1 的 `.env` 配置，便于跨实验对比）。
-
-价格（元 / 百万 token，来自官方公告，如调整请同步 `.env`）：
-    输入缓存命中 0.02–0.04、输入未命中 1–2、输出 4–8（空闲时段为高峰的一半）
-"""
+"""基于标准库的云端模型客户端。返回调用结果和用量，费用按内置参数估算。"""
 
 import json
 import os
@@ -58,7 +49,7 @@ def is_offpeak(now: Optional[datetime] = None) -> bool:
 
 
 def compute_cost(usage: Dict, offpeak: bool) -> Dict:
-    """按单价折算费用（与实验1 的脚本同一套口径）。"""
+    """按内置单价估算调用费用，实际金额以服务商账单为准。"""
     tier = "offpeak" if offpeak else "peak"
     hit = usage.get("prompt_cache_hit_tokens") or 0
     miss = usage.get("prompt_cache_miss_tokens")
@@ -93,7 +84,7 @@ class LlmResult:
     model: str = ""
     finish_reason: str = ""
     attempts: int = 0
-    tool_calls: List[Dict] = field(default_factory=list)   # 模型提出的工具调用请求（实验6）
+    tool_calls: List[Dict] = field(default_factory=list)   # 模型提出的工具调用请求
     timings: Dict = field(default_factory=dict)  # Optional server-side measurements, not token usage.
 
     def to_dict(self) -> Dict:

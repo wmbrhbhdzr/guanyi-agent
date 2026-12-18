@@ -1,19 +1,5 @@
 # -*- coding: utf-8 -*-
-"""界面层：Tkinter 六个页面，沿用实验3的分层与导航设计。
-
-    · 核心任务页：录入局面与操作 → 规则基线建议 → 护栏结论 → 落盘
-    · 记录列表页：对局选择 + 决策点表格（含空数据与损坏行提示）
-    · 复盘报告页：生成并展示逐回合复盘报告
-    · 知识问答、复盘 Agent、截图识别：分别接入对应应用服务
-
-设计要点（沿用实验3 的约束）：
-
-1. 界面层只调用应用层服务，不直接读写文件；
-2. 所有异常都转成中文提示（`zh_message`），程序不崩、不打印堆栈；
-3. “仅复盘”档不介入游玩：这里只做记录与复盘，玩家操作由自己填。
-
-启动：`python -m guanyi.ui`
-"""
+"""观弈主窗口。协调对局选择、手工记录、画面识别、问答和复盘页面。"""
 
 import os
 import sys
@@ -47,7 +33,7 @@ from ..core.errors import GuanyiError, zh_message
 from ..data.store import JsonlStore
 from .theme import install_theme, polish_classic_widgets, page_heading
 
-#: 实验4 只用最基础的几张牌，后续实验会改为从截图识别
+#: 手工录入页的基础卡牌选项，窗口识图独立读取手牌。
 CARDS = ["防御", "打击", "重击", "痛击", "铁斩波"]
 
 
@@ -58,8 +44,8 @@ class GuanyiApp(tk.Tk):
         super().__init__()
         self.ui_style = install_theme(self)
         self.service = service or SessionService(JsonlStore())
-        self._qa = qa                      # 答疑服务（实验5）；None 时首次使用再创建
-        self._agent_client = agent_client  # Agent 用的模型客户端（实验6）；None 时用真实客户端
+        self._qa = qa                      # 答疑服务默认在首次使用时创建
+        self._agent_client = agent_client  # 复盘 Agent 默认使用真实客户端
         self._vision = vision             # 可注入截图识别服务，方便不联网验证界面。
         from ..app.observation_service import ObservationService
         self.observations = observations if observations is not None else ObservationService()
@@ -99,7 +85,7 @@ class GuanyiApp(tk.Tk):
         ttk.Label(brand, text="GUANYI  /  GAME OBSERVER", style="Eyebrow.TLabel").pack(anchor="w")
         ttk.Label(brand, text="观弈", style="Brand.TLabel").pack(anchor="w", pady=(0, 2))
         ttk.Label(header, text="观察局面 · 理解决策 · 回看每一步", style="Muted.TLabel").pack(side="left", padx=22)
-        ttk.Label(header, text="仅复盘模式", style="Badge.TLabel").pack(side="right")
+        ttk.Label(header, text="仅建议 · 不自动操作", style="Badge.TLabel").pack(side="right")
 
     def _build_toolbar(self):
         bar = ttk.Frame(self, padding=(24, 4, 24, 12))
@@ -112,7 +98,7 @@ class GuanyiApp(tk.Tk):
         ttk.Button(bar, text="刷新", command=self.refresh_runs).pack(side="left", padx=2)
         ttk.Label(bar, text="手工记录使用规则基线建议", style="Muted.TLabel").pack(side="right")
 
-    # ---------------- 四个页面 ----------------
+    # ---------------- 主页面 ----------------
     def _build_pages(self):
         self.nb = ttk.Notebook(self)
         self.nb.pack(fill="both", expand=True, padx=24, pady=(0, 8))
@@ -439,7 +425,7 @@ class GuanyiApp(tk.Tk):
         self.nb.select(self.tab_report)
 
 
-    # ---------------- 实验5：答疑页 ----------------
+    # ---------------- 答疑页 ----------------
     def _build_qa_tab(self):
         top = ttk.Frame(self.tab_qa)
         top.pack(fill="x")
@@ -509,7 +495,7 @@ class GuanyiApp(tk.Tk):
         self.status_var.set("已回答：%s" % question)
 
 
-    # ---------------- 实验6：复盘 Agent 页 ----------------
+    # ---------------- 复盘 Agent 页 ----------------
     def _build_agent_tab(self):
         top = ttk.Frame(self.tab_agent)
         top.pack(fill="x")
@@ -537,7 +523,7 @@ class GuanyiApp(tk.Tk):
         body.add(answer_box, weight=2)
 
     def on_show_tools(self):
-        """把工具白名单与参数 Schema 显示在日志区（讲义 2.2 要求说明约束）。"""
+        """把工具白名单与参数 Schema 显示在日志区。"""
         try:
             from ..agent import build_registry
             registry = build_registry(service=self.service)

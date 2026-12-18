@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""知识库准备脚本（实验5 §2.3 & 本地决策扩展）：整理《杀戮尖塔 2》公开数据，生成 knowledge/*.md。
+"""整理《杀戮尖塔 2》公开数据，生成 knowledge/*.md。
 
 数据来源
 --------
@@ -35,7 +35,7 @@ if __name__ == "__main__":
 from guanyi.knowledge.sts2_cards import (CARD_FILE, CARD_SECTION, REVISION as PINNED_REVISION,
                                         card_block, clean_text, verified_cards)
 LANG = "zhs"
-UA = {"User-Agent": "GuanYi-coursework/0.1 (educational project; contact: repository owner)",
+UA = {"User-Agent": "GuanYi/0.1 (https://github.com/wmbrhbhdzr/guanyi-agent)",
       "Accept": "application/json"}
 
 RAW_DIR = os.path.join(ROOT, "data", "knowledge_raw")

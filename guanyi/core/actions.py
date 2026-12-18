@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """领域层动作校验的公共常量与工具。"""
 
-#: 允许的动作类型（对应实验3 图 5 的 `Action.action_type` 约束）
+#: 允许的动作类型
 ALLOWED_ACTION_TYPES = ("play_card", "end_turn", "use_potion")
 
 #: 一局的状态取值

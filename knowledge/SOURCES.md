@@ -1,16 +1,20 @@
 # 知识库来源与使用权限
 
+项目代码使用 MIT 许可。游戏资料、图标及上游项目保留各自的版权与使用条款。以下按日期记录数据来源和校验结果。
+
+## 初始数据快照
+
 - 抓取时间：2026-10-13T09:00:19+08:00（脚本 `scripts/build_kb.py`，可重跑更新）
 - 数据来源：`https://spire-codex.com/api/*?lang=zhs`（社区维护的《杀戮尖塔 2》数据接口）
 - 使用条款：该站点 `API_TERMS.md` 声明 `/api/*` **对社区免费使用**，限速 60 请求/分钟；建议在使用处回链 `https://spire-codex.com`
-- 版权归属：卡牌、遗物、怪物等游戏数据版权归 **Mega Crit Games**，本知识库仅取铁甲战士相关的一小部分，用于课程作业的检索演示，不重新分发完整原始数据
-- 隐私处理：知识库只含**通用游戏知识**，不含任何真实对局记录、截图或个人信息；调用模型时只发送“用户问题 + 检索到的知识片段”
+- 版权归属：卡牌、遗物、怪物等游戏数据版权归 **Mega Crit Games**，初始快照选取与铁甲战士相关的条目用于检索，未分发完整原始数据
+- 隐私处理：知识库只含**通用游戏知识**，不含任何真实对局记录、截图或个人信息。画面识别和局面分析的数据范围见[运行说明](../docs/视觉识别-运行说明.md#免确认建议与悬浮窗)
 - 更新方法：重跑 `scripts/build_kb.py`（原始 JSON 落在 `data/knowledge_raw/`，该目录不入库）
 - 本次条目数：卡牌 26、关键词 7、状态 11、敌人 4、遗物 5，合计 **53**
 
 ## 2026-12-08 增量核对
 
-Spire Codex 的版本列表中，按版本号排序，稳定条目最高为 v0.113.1，测试条目最高为 v0.114.0。此次状态元数据核对了社区接口与上游 `data/zhs` 稳定数据目录快照，提交为 `a21551eda6a00159155988bcea3b95e8d39fb836`。该快照含 265 项状态，课堂项目沿用少量条目的引用范围。社区资料的版本列表不能用于推断玩家安装的游戏版本。[版本接口](https://spire-codex.com/api/versions) · [中文数据快照](https://github.com/ptrlrd/spire-codex/tree/a21551eda6a00159155988bcea3b95e8d39fb836/data/zhs) · [API 使用条款](https://github.com/ptrlrd/spire-codex/blob/master/API_TERMS.md)
+Spire Codex 的版本列表中，按版本号排序，稳定条目最高为 v0.113.1，测试条目最高为 v0.114.0。此次状态元数据核对了社区接口与上游 `data/zhs` 稳定数据目录快照，提交为 `a21551eda6a00159155988bcea3b95e8d39fb836`。该快照含 265 项状态，此处仅引用核对所需的条目。社区资料的版本列表不能用于推断玩家安装的游戏版本。[版本接口](https://spire-codex.com/api/versions) · [中文数据快照](https://github.com/ptrlrd/spire-codex/tree/a21551eda6a00159155988bcea3b95e8d39fb836/data/zhs) · [API 使用条款](https://github.com/ptrlrd/spire-codex/blob/master/API_TERMS.md)
 
 新增两张状态参考图、薪火之源的状态文本，以及势不可当、薪火之源、火焰屏障三张卡的目标规则和卡牌条目。图像等游戏素材版权归 Mega Crit Games。元数据按该快照核对，两张图片的来源和哈希记录在视觉清单中。
 
@@ -42,7 +46,7 @@ Spire Codex 的版本列表中，按版本号排序，稳定条目最高为 v0.1
 
 ### 2026-12-13 跨牌库检索与确认后的状态说明
 
-我复用上表的中文稳定快照 `198a4ea1446c6e4e62a39aba46baa9a8c8776519`，校验 `cards.json`、`powers.json` 和 `API_TERMS.md`，许可和 SHA-256 见上表。游戏数据仍归 Mega Crit Games，课程用途仅保留少量说明和出处。595 条卡牌快照仅在本机 `data/knowledge_raw/cards-198a4ea1.json`，不随本项目分发。安装方法见[部署指南](../docs/本地模型部署与训练指南.md#2-用确认局面测试决策)。
+我复用上表的中文稳定快照 `198a4ea1446c6e4e62a39aba46baa9a8c8776519`，校验 `cards.json`、`powers.json` 和 `API_TERMS.md`，许可和 SHA-256 见上表。游戏数据仍归 Mega Crit Games，本次仅保留少量说明和出处。595 条卡牌快照仅在本机 `data/knowledge_raw/cards-198a4ea1.json`，不随本项目分发。安装方法见[部署指南](../docs/本地模型部署与训练指南.md#2-用确认局面测试决策)。
 
 1. 保留原文件名 `铁甲战士-卡牌.md`，检索分类改为「卡牌」，条目列明原始 `color`。补 `STOMP`、`ULTIMATE_STRIKE`、`NEUTRALIZE` 和对应目标规则；对照固定版本同步「预备打击」「恶魔形态」的基础与升级效果以及「放血」稀有度。重名的「打击」「防御」在本快照五个角色间费用、目标和基础 / 升级效果相同，沿用随库代表条目，不据此认定玩家角色。当前费用、升级与状态仍以玩家确认值为准。
 2. 新增 `IMBALANCED`、`PLATING`、`SLUMBER`、`ARTIFACT`、`AGGRESSION`、`MAYHEM`、`MINION` 与「临时力量」。后者是同名效果 `Temporary Strength` 的中文统称，正文参照 `SETUP_STRIKE`；“不直接相加”是避免未经核实重复计算的处理约定，不是游戏内部结算证据。身份仍按对应图标匹配，不能从英文名称推导出具体来源牌。
@@ -65,7 +69,7 @@ Spire Codex 的版本列表中，按版本号排序，稳定条目最高为 v0.1
 
 ### 2026-12-16 血条小图标与确认后的状态检索
 
-我复用 Spire Codex 中文快照 `198a4ea1446c6e4e62a39aba46baa9a8c8776519`。本机 `data/knowledge_raw/powers.json` 的 SHA-256 为 `784cfb773302d54057f97ab9c16f75f10fd5d4281e75deb3a2253f524408757d`，与上表固定版本一致。沿用上表的 `API_TERMS.md` 和课程使用范围，游戏数据及图片版权归 Mega Crit Games。本次不新增或分发图库文件。下列两个已有图标的名称、说明、文件校验值与本机清单相符，均实际加载；「幻象」见 12 月 13 日表。
+我复用 Spire Codex 中文快照 `198a4ea1446c6e4e62a39aba46baa9a8c8776519`。本机 `data/knowledge_raw/powers.json` 的 SHA-256 为 `784cfb773302d54057f97ab9c16f75f10fd5d4281e75deb3a2253f524408757d`，与上表固定版本一致。沿用上表的 `API_TERMS.md` 所列的使用范围，游戏数据及图片版权归 Mega Crit Games。本次不新增或分发图库文件。下列两个已有图标的名称、说明、文件校验值与本机清单相符，均实际加载；「幻象」见 12 月 13 日表。
 
 | 新增的检索条目 | ID | 已有图标 SHA-256 |
 |---|---|---|

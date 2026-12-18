@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
-"""命令行入口（实验3 设计的“自动化接口”在实验4 中的形态）。
+"""观弈命令行入口。
 
-界面层与命令行**调用同一套应用层服务**，因此“正常 / 空数据 / 错误输入”三种情况
-都可以在这里用 JSON 观察，也便于留证据。
+与桌面界面共用应用服务，以 JSON 输出结果。
 
 退出码：`0` 成功；`2` 业务错误（`GuanyiError`，带中文提示）；`3` 程序内部错误。
 
@@ -146,7 +145,7 @@ def cmd_report(args, service):
     return _print({"ok": True, **result})
 
 
-# ---------------- 实验5：知识问答（RAG）----------------
+# ---------------- 知识问答（RAG）----------------
 def _qa_service(args):
     from .app.qa_service import QaService
     return QaService(kb_dir=args.kb, out_dir=args.qa_dir)
@@ -189,7 +188,7 @@ def cmd_ask(args, service):
 
 
 def cmd_context(args, service):
-    """展示“实际发送给模型的完整输入”（讲义 2.2 要求留证）。不调用模型，不产生费用。"""
+    """预览模型输入，不发起请求。"""
     qa = _qa_service(args)
     hits, reason = [], "未使用检索（--no-rag）"
     if not args.no_rag:
@@ -204,14 +203,14 @@ def cmd_context(args, service):
                    "messages": messages})
 
 
-#: 实验6：Agent 的默认任务目标
+#: Agent 的默认任务目标
 AGENT_DEFAULT_TASK = (
     "分析 run-0001 这一局：先用工具查出这局的决策点数量、建议与实际操作的一致率、"
     "有哪些回合不一致，需要时查知识库解释原因，最后把复盘报告写出来并给出结论。")
 
 
 def cmd_agent(args, service):
-    """实验6：复盘分析 Agent（模型自主调用工具；写操作需人工确认）。"""
+    """复盘分析 Agent（模型自主调用工具；写操作需人工确认）。"""
     from .agent import AgentConfig, AgentHarness, AutoApprove, CliConfirm, build_registry
     registry = build_registry(service=service)
     if args.tools:
@@ -324,7 +323,7 @@ def build_parser():
     p.add_argument("--run", required=True)
     p.set_defaults(func=cmd_report)
 
-    # ---- 实验5：知识问答（RAG）----
+    # ---- 知识问答（RAG）----
     for name, func, helptext in (("kb", cmd_kb, "检索预览：查看 Top-k 片段与排序依据"),
                                  ("ask", cmd_ask, "知识问答：默认用 RAG，--no-rag 为直接模型组"),
                                  ("context", cmd_context, "展示实际发送给模型的完整输入")):
@@ -338,7 +337,7 @@ def build_parser():
         p.add_argument("--show-text", action="store_true", help="（kb）输出完整片段正文")
         p.set_defaults(func=func)
 
-    # ---- 实验6：复盘分析 Agent（工具调用 + Harness）----
+    # ---- 复盘分析 Agent（工具调用 + Harness）----
     p = sub.add_parser("agent", help="复盘分析 Agent：模型自主调用工具分析对局（写操作需确认）")
     p.add_argument("--task", default=AGENT_DEFAULT_TASK, help="任务目标")
     p.add_argument("--max-steps", type=int, default=8, help="最大执行步数（默认 8）")

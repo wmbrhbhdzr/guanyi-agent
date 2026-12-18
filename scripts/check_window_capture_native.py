@@ -1,6 +1,6 @@
 """Exercise real Win32 capture against an owned test window, never other apps.
 
-The fixture displays a saved evaluation image, not a live game. --online additionally
+The fixture displays a synthetic evaluation image, not a live game. --online additionally
 checks capture -> model -> saved observation; default is offline native capture only.
 """
 
@@ -28,7 +28,7 @@ def fixture(ready):
     from PIL import Image, ImageTk
     app = tk.Tk(); app.title("GuanYi Native Capture Fixture")
     app.maxsize(8192, 8192)
-    image = Image.open(ROOT/"evaluation/exp7/inputs/E10.png").convert("RGB")
+    image = Image.open(ROOT/"evaluation/vision/inputs/E10.png").convert("RGB")
     # Preserve source pixels: downscaling here can make HUD text harder to read.
     picture = ImageTk.PhotoImage(image, master=app)
     tk.Label(app, image=picture, borderwidth=0, highlightthickness=0).pack()
@@ -72,7 +72,7 @@ def main():
             # Client dimensions must match rendered image dimensions, excluding all decorations.
             assert result["capture"]["size"] == info["size"], (result["capture"], info)
             from PIL import Image
-            with Image.open(result["capture_path"]) as actual, Image.open(ROOT/"evaluation/exp7/inputs/E10.png") as expected:
+            with Image.open(result["capture_path"]) as actual, Image.open(ROOT/"evaluation/vision/inputs/E10.png") as expected:
                 assert actual.convert("RGB").tobytes() == expected.convert("RGB").tobytes(), "client pixels changed"
             print(json.dumps({"fixture": True, "live_game": False, "online": args.online,
                 "status": result["status"], "size": result["capture"]["size"],

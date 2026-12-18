@@ -1,13 +1,5 @@
 # -*- coding: utf-8 -*-
-"""复盘报告生成（对应功能需求 FR-05 与实验3 图 12 的界面原型）。
-
-输入的是一局的全部决策点，输出 Markdown 文本：
-    ① 结果摘要（胜负、决策点数、建议与操作一致率、被护栏标记数）
-    ② 逐回合表（回合｜局面摘要｜建议｜你的操作｜是否一致｜结果）
-    ③ 关键决策点（建议与操作不一致的回合）
-
-修订版新增：没有任何决策点时也要能出报告（写明“没有决策点记录”），而不是空白或报错。
-"""
+"""根据对局和决策记录生成 Markdown 报告，分别展示建议、玩家操作和实际结果。"""
 
 from datetime import datetime
 from typing import List
@@ -47,7 +39,6 @@ def build_report(run: Run, points: List[DecisionPoint]) -> str:
     lines.append("- 生成时间：%s" % datetime.now().astimezone().isoformat(timespec="seconds"))
     lines.append("- 对局：%s（种子 %s）" % (run.game_title, run.seed or "未记录"))
     lines.append("- 结果：%s" % (run.outcome or "进行中"))
-    lines.append("- 提示强度档位：%s" % run.config_snapshot.get("tier", "仅复盘"))
     lines.append("")
 
     total = len(points)
@@ -63,8 +54,7 @@ def build_report(run: Run, points: List[DecisionPoint]) -> str:
         lines.append("")
         lines.append("---")
         lines.append("")
-        lines.append("> 说明：本报告由观弈在“仅复盘”档生成，只记录与统计，不介入游玩；"
-                     "决策建议来自规则基线（实验4 为非 AI 版本），最终判断权在玩家。")
+        lines.append("> 保存决策记录后，可在此查看建议与实际操作。")
         return "\n".join(lines)
     lines.append("| 决策点数 | 建议与操作一致 | 一致率 | 被护栏标记 |")
     lines.append("| --- | --- | --- | --- |")
@@ -121,6 +111,5 @@ def build_report(run: Run, points: List[DecisionPoint]) -> str:
                 "- 玩家填写的结果：%s" % _result_text(p.result),
                 "- 说明：记录不触发游戏操作，不以一致率表示策略正确率。", ""])
     lines.append("")
-    lines.append("> 说明：本报告由观弈在“仅复盘”档生成，只记录与统计，不介入游玩；"
-                 "建议来源按记录区分规则基线与视觉分析；实际操作和结果由玩家填写，最终判断权在玩家。")
+    lines.append("> 建议来自手工记录的规则基线或画面分析。实际操作和结果由玩家填写，一致率仅反映选择是否相同。")
     return "\n".join(lines)

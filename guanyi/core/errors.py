@@ -1,9 +1,5 @@
 # -*- coding: utf-8 -*-
-"""统一错误码与异常。
-
-对应实验3 报告 3.4.2 的错误码表：每个异常都带 `code`（给日志与程序判断）
-与中文 `message`（直接显示给玩家，符合“失败信息为人类可读中文”的可用性需求）。
-"""
+"""统一业务异常。code 用于程序判断，中文 message 供玩家查看。"""
 
 
 class GuanyiError(Exception):
@@ -56,7 +52,7 @@ class GuardrailDenied(GuanyiError):
     zh = "建议与规则冲突，已按规则处理"
 
 
-#: 错误码 → 界面中文提示（实验3 报告 3.5.3 的状态表）
+#: 错误码 → 界面中文提示
 ZH_MESSAGES = {
     "invalid_input": "输入格式不正确，请检查后重试",
     "not_found": "找不到这条记录，可能已被清理",

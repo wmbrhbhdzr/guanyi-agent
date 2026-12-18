@@ -1,0 +1,28 @@
+{
+  "id": "E10",
+  "kind": "synthetic",
+  "scenario": "hover_detail",
+  "expected": {
+    "scene": "combat",
+    "turn": 2,
+    "player.hp": 68,
+    "player.max_hp": 80,
+    "player.energy": 3,
+    "player.max_energy": 3,
+    "player.block": 5,
+    "enemies.0.hp": 18,
+    "enemies.0.max_hp": 24,
+    "enemies.0.intent_damage": 1,
+    "enemies.0.intent_hits": 3,
+    "hand.0.name": "STRIKE",
+    "hand.0.cost": 1,
+    "enemies.1.hp": 23,
+    "enemies.1.max_hp": 30,
+    "enemies.1.intent_damage": 10,
+    "enemies.1.intent_hits": 1
+  },
+  "required_tooltip": "难以杀灭",
+  "image": "inputs/E10.png",
+  "sha256": "1bf942aca26838e1e4c9250bdb3d1c10090a038aade828dc5df107e0faa14722",
+  "label_source": "合成图生成参数"
+}

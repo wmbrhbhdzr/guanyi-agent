@@ -11,7 +11,7 @@
 
 图片来源：[Spire Codex](https://spire-codex.com)，清单`references.json`逐项保存源地址和SHA-256。
 身份元数据源自 `https://spire-codex.com/api/monsters?lang=zhs`；图片版权归Mega Crit Games，
-本项目仅用少量社区公开参考图辅助课程研究，沿用现有知识库来源说明。
+仅选取少量社区公开参考图用于本地匹配，详见[资料来源和使用范围](../../SOURCES.md)。
 随仓库附带外骨骼虫、缩小甲虫、熟睡甲虫、虱虫之祖四张图。缺少本机完整图库时，两端都退回这个小集合。
 
 ### 本地敌人外形图库

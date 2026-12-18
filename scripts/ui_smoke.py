@@ -137,7 +137,7 @@ def main():
     for line in head[:12]:
         print("   %s" % line)
 
-    # ⑧ 答疑页（实验5）：RAG 模式 → 假模型返回带引用的回答
+    # ⑧ 答疑页：RAG 模式 → 假模型返回带引用的回答
     app.qa_entry.delete(0, "end")
     app.qa_entry.insert(0, "痛击升级之后有什么变化？")
     app.qa_mode.set("rag")
@@ -155,7 +155,7 @@ def main():
     app.update()
     print("⑨ 资料不足场景：%s" % app.qa_answer.get("1.0", "end").strip())
 
-    # ⑩ 复盘 Agent 页（实验6）：工具白名单 + 一次完整循环（假模型）
+    # ⑩ 复盘 Agent 页：工具白名单 + 一次完整循环（假模型）
     app.nb.select(app.tab_agent)
     app.on_show_tools()
     app.update()

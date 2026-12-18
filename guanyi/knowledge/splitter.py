@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""知识库加载与切分（实验5 §2.3）。
+"""知识库加载与切分。
 
 切分策略
 --------
@@ -97,7 +97,7 @@ def load_chunks(kb_dir=KB_DIR) -> List[Chunk]:
 
 
 def stats(chunks: List[Chunk]) -> Dict:
-    """片段规模统计，用于报告 2.3 的“片段大小”说明。"""
+    """汇总分区、条目数和片段长度。"""
     if not chunks:
         return {"count": 0}
     sizes = sorted(c.chars for c in chunks)

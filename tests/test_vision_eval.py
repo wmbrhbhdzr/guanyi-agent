@@ -1,11 +1,11 @@
-"""Check independent grading and frozen input identity for the report evaluation."""
+"""Check independent grading and frozen input identity for synthetic visual regression."""
 
 import hashlib
 import json
 import unittest
 from pathlib import Path
 
-from scripts.run_exp7_eval import score
+from scripts.eval_vision import score
 
 
 class EvaluationTests(unittest.TestCase):
@@ -26,12 +26,13 @@ class EvaluationTests(unittest.TestCase):
         self.assertTrue(score(case, result)[0]["passed"])
 
     def test_fixed_ten_cases_have_intact_distinct_inputs(self):
-        root = Path(__file__).resolve().parents[1] / "evaluation/exp7"
+        root = Path(__file__).resolve().parents[1] / "evaluation/vision"
         manifest = json.loads((root/"manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(len(manifest["cases"]), 10)
         hashes = set()
         for filename in manifest["cases"]:
             case = json.loads((root/filename).read_text(encoding="utf-8"))
+            self.assertEqual(case["kind"], "synthetic")
             digest = hashlib.sha256((root/case["image"]).read_bytes()).hexdigest()
             self.assertEqual(case["sha256"], digest)
             hashes.add(digest)

@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""样例数据维护脚本（讲义 2.2：样例数据要能初始化、清空、恢复）。
+"""样例数据管理。clear 和 restore 会清空指定目录中的全部对局。
 
 用法：
 
     python scripts/demo_data.py seed                     # 写入样例对局 run-0001
     python scripts/demo_data.py seed --run-id run-0002 --outcome 负
-    python scripts/demo_data.py clear                    # 清空 runs/
+    python scripts/demo_data.py clear                    # 清空 data/runs/
     python scripts/demo_data.py restore                  # 清空后重新写入样例数据
     python scripts/demo_data.py report --run-id run-0001 # 顺手生成复盘报告
 """

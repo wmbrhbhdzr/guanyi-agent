@@ -1,0 +1,27 @@
+{
+  "id": "E09",
+  "kind": "synthetic",
+  "scenario": "two_enemies",
+  "expected": {
+    "scene": "combat",
+    "turn": 2,
+    "player.hp": 68,
+    "player.max_hp": 80,
+    "player.energy": 3,
+    "player.max_energy": 3,
+    "player.block": 5,
+    "enemies.0.hp": 18,
+    "enemies.0.max_hp": 24,
+    "enemies.0.intent_damage": 1,
+    "enemies.0.intent_hits": 3,
+    "hand.0.name": "STRIKE",
+    "hand.0.cost": 1,
+    "enemies.1.hp": 23,
+    "enemies.1.max_hp": 30,
+    "enemies.1.intent_damage": 10,
+    "enemies.1.intent_hits": 1
+  },
+  "image": "inputs/E09.png",
+  "sha256": "a2ff9f3e54067c0a07e7af6a96d3da1fb6527eb7b6eac8e7efd03a78c8b64af3",
+  "label_source": "合成图生成参数"
+}

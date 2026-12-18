@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""实验5 §2.5：固定问题集的两组对照实验（直接模型组 vs RAG 组）。
+"""使用固定问题集对照直接问答和检索增强问答。
 
 每组使用**相同的问题、模型、主要参数与基本输出格式**，各次测试使用独立上下文；
 RAG 组额外提供检索资料与“依据资料回答、标注来源”的要求。
 
 产出：
-    docs/实验5-对比测试.md     统一表格（问题 / 组别 / 回答 / 引用 / 耗时 / 用量 / 费用 / 自动检查）
+    data/qa/comparison.md     统一表格（问题 / 组别 / 回答 / 引用 / 耗时 / 用量 / 费用 / 自动检查）
     data/qa/eval_<时间戳>.json 原始记录（每次调用一行，便于复核）
 
 用法：
@@ -86,7 +86,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--only", nargs="*", help="只跑指定问题 id，如 Q1 Q5")
     parser.add_argument("--top-k", type=int, default=3)
-    parser.add_argument("--out", default="data/qa/实验5-对比测试.md",
+    parser.add_argument("--out", default="data/qa/comparison.md",
                         help="Markdown 输出路径（默认写到 data/qa/；要用 docs/ 请自行指定）")
     args = parser.parse_args()
 
@@ -139,7 +139,7 @@ def main():
         json.dump({"summary": summary, "rows": rows}, fp, ensure_ascii=False, indent=2)
 
     # ---------- 写 Markdown ----------
-    lines = ["# 实验5 对比测试记录（自动生成）", "",
+    lines = ["# 知识问答对照结果（自动生成）", "",
              "- 生成时间：%s" % summary["timestamp"],
              "- 问题数 %d，调用 %d 次（每组独立上下文），总费用约 %.4f 元，平均耗时 %.0f ms"
              % (summary["questions"], summary["calls"], summary["cost_total_yuan"], summary["latency_avg_ms"]),
