@@ -80,7 +80,10 @@ def _panel(source, frame_size, targets, icon_scale=1):
         right = max(128, (x-anchor_x + 20*icon_unit) / bar_unit)
         bar = native_box(anchor_x, anchor_y, (-5, -12, right, 32))
         icon = native_box(x, y, (-12, -11, SLOT_PITCH-2, 15), icon_unit)
-        digit = native_box(x, y, (2, 0, SLOT_PITCH-4, 15), icon_unit)
+        # A wide counter can extend left of the icon centre. Keep the
+        # preceding slot out of the crop even when digits overlap the sprite.
+        start = -7 if hit.get("counter_overlap") else 2
+        digit = native_box(x, y, (start, 0, SLOT_PITCH-4, 15), icon_unit)
         field = hit.get("field", "amount")
         if field == "block":
             # Blue shield obscures the cap. Its number is centred slightly
@@ -149,6 +152,37 @@ def _confirms_digit(source, region):
     errors = np.abs(_digit_templates() - _glyph(mask)).mean(axis=(2, 3)).min(axis=0)
     best, second = np.argsort(errors)[:2]
     return best == amount and errors[best] <= 0.25 and errors[second] - errors[best] >= 0.03
+
+
+def _confirms_cropped_pair(source, region, value):
+    """A right-aligned reread can clip the tens digit. Require both on the original."""
+    amount = region["first_pass_amount"]
+    if (region["field"] != "amount" or type(amount) is not int or not 10 <= amount <= 99
+            or value != amount % 10):
+        return False
+    x, y, u, v = region["counter_box"]
+    h = v-y
+    if h < 24 or not 1.1*h <= u-x <= 1.3*h:
+        return False
+    box = (x-round(.36*h), y-round(.32*h), u-round(.18*h), v-round(.18*h))
+    mask = (np.asarray(source.crop(box).convert("RGB")).min(2) > 145).astype(np.uint8)
+    parts = sorted(c for c in cv2.connectedComponentsWithStats(mask)[2][1:].tolist() if c[4] > h*h*.003)
+    if len(parts) != 2 or not .18*h <= parts[1][0]-parts[0][0] <= .32*h:
+        return False
+    for (left, top, width, height, _), digit in zip(parts, str(amount)):
+        if (not .15*h <= left <= .61*h or not .22*h <= top <= .45*h
+                or not .14*h <= width <= .25*h or not .32*h <= height <= .5*h
+                or abs(top-parts[0][1]) > .06*h):
+            return False
+        glyph = _glyph(mask[top:top+height, left:left+width])
+        errors = np.abs(_digit_templates() - glyph).mean(axis=(2, 3)).min(axis=0)
+        best, second = np.argsort(errors)[:2]
+        if best != int(digit) or errors[best] > .20 or errors[second] - errors[best] < .05:
+            return False
+    if parts[0][0] + box[0] >= x:
+        return False
+    region["verification_box"] = list(box)
+    return True
 
 
 def _read(client, pixels, regions, deadline, cancel):
@@ -246,6 +280,9 @@ def read_status_counters(frame, observation, gallery, client, deadline, cancel, 
         for key, (_, _, status) in zip(regions, batch):
             field = regions[key]["field"]
             value = result[key]
+            if verify_digits and _confirms_cropped_pair(background, regions[key], value):
+                regions[key]["cropped_amount"] = value
+                value = regions[key]["first_pass_amount"]
             if field == "block" and value is not None and value <= 0:
                 value = None  # a detected shield contradicts a non-positive value
             status[field] = value

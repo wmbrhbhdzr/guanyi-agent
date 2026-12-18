@@ -16,8 +16,9 @@ class TaskService:
     ACTIVE=("queued","running")
     TERMINAL=("succeeded","failed","timeout","cancelled","interrupted")
 
-    def __init__(self,out_dir="data/tasks"):
+    def __init__(self,out_dir="data/tasks", *, memory=None):
         self.out_dir=Path(out_dir);self._jobs={};self._lock=threading.RLock()
+        self.memory = memory
 
     def _path(self,task_id):
         if not isinstance(task_id,str) or not re.fullmatch(r"task-[0-9a-f]{32}",task_id):raise ValidationError("任务编号不合法")
@@ -35,6 +36,8 @@ class TaskService:
         with self._lock:
             job={"task_id":"task-"+uuid.uuid4().hex,"kind":kind,"context":copy.deepcopy(context),
                  "state":"queued","created_at":timestamp(),"updated_at":timestamp(),"output":None,"error":None,"adopted":False}
+            if self.memory and kind == "window_recognition":
+                self.memory.begin(job["task_id"], context)
             self._jobs[job["task_id"]]=job;self._save(job);return copy.deepcopy(job)
 
     def running(self,task_id):
@@ -54,6 +57,8 @@ class TaskService:
     def cancel(self,task_id):
         with self._lock:
             job=self._jobs[task_id]
+            if self.memory:
+                self.memory.cancel(task_id)
             if job["state"] in self.ACTIVE or (job["state"]=="succeeded" and not job.get("adopted")):
                 job.update(state="cancelled",updated_at=timestamp(),output=None,error={"code":"cancelled","message":"已停止采用结果；远端处理不保证取消"})
                 self._save(job)
@@ -62,7 +67,24 @@ class TaskService:
     def adopted(self,task_id):
         with self._lock:
             job=self._jobs[task_id]
-            if job["state"]=="succeeded":job["adopted"]=True;self._save(job)
+            if job["adopted"] or job["state"] in self.ACTIVE:
+                return None
+            memory = None
+            if self.memory and job["kind"] == "window_recognition":
+                memory = self.memory.accept(task_id, job["output"] or {})
+            if job["state"] == "succeeded":
+                if memory:
+                    job["output"]["battle_memory"] = copy.deepcopy(memory)
+                job["adopted"] = True
+                self._save(job)
+            return memory
+
+    def note_advice(self, task_id, state, *, analysis_id=None, reason=None):
+        with self._lock:
+            job = self._jobs[task_id]
+            if job["adopted"] and job["kind"] == "window_recognition":
+                job["advice"] = dict(state=state, analysis_id=analysis_id, reason=reason)
+                self._save(job)
 
     def snapshot(self,task_id):
         with self._lock:

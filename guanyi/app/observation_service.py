@@ -8,12 +8,12 @@ import copy
 import json
 import os
 import re
-import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
 
 from ..core.errors import ValidationError, StorageError, NotFoundError
+from .battle_memory import BattleMemory
 from ..observation.contracts import CONTRACT_VERSION, adapter_for, empty_payload, extract_payload, CARD_TEMPLATE, ENEMY_TEMPLATE
 
 
@@ -21,11 +21,38 @@ def timestamp():
     return datetime.now().astimezone().isoformat(timespec="milliseconds")
 
 
+def _validate_memory(task):
+    """A saved audit trail can be displayed, but cannot establish a live session."""
+    if "battle_memory" not in task:
+        return
+    memory = task["battle_memory"]
+    rows = memory["rows"]
+    if (not isinstance(rows, list) or len(rows) != len(task["original"]["enemies"] or [])
+            or (not memory.get("detached") and len(rows) != len(task["payload"]["enemies"] or []))
+            or not isinstance(memory["capture_task_id"], str)):
+        raise ValueError("invalid frame")
+    for i, row in enumerate(rows):
+        if type(row["enemy_index"]) is not int or row["enemy_index"] != i:
+            raise ValueError("invalid enemy index")
+        if row["candidate"] is not None and (
+                not isinstance(row["candidate"], str) or not isinstance(row["source_task_id"], str)
+                or any(type(row[k]) is not int for k in ("source_revision", "source_turn", "verified_frame_seq"))):
+            raise ValueError("invalid candidate")
+    for key in ("accepted", "pending"):
+        indices = memory.get(key, [])
+        if not isinstance(indices, list) or any(type(i) is not int or not 0 <= i < len(rows) for i in indices):
+            raise ValueError("invalid review indices")
+    if memory.get("detached") and "pending" not in memory:
+        raise ValueError("missing pending indices")
+
+
 class ObservationService:
-    def __init__(self, out_dir="data/observations"):
+    def __init__(self, out_dir="data/observations", *, memory=None):
         self.out_dir = Path(out_dir)
         self._tasks = {}
-        self._lock = threading.RLock()
+        self._automatic_id = None
+        self.memory = memory if memory is not None else BattleMemory()
+        self._lock = self.memory.lock
 
     def _id(self, task_id):
         if not isinstance(task_id, str) or not re.fullmatch(r"obs-[0-9a-f]{32}", task_id):
@@ -45,7 +72,7 @@ class ObservationService:
             if temp.exists():
                 temp.unlink()
 
-    def create(self, result=None, run_id=None, game="generic"):
+    def create(self, result=None, run_id=None, game="generic", *, window_task_id=None, captured_at=None):
         with self._lock:
             if run_id is not None and (not isinstance(run_id, str) or not re.fullmatch(r"run-[A-Za-z0-9_-]{1,64}", run_id)):
                 raise ValidationError("所属对局编号不合法")
@@ -76,7 +103,17 @@ class ObservationService:
                     "recognition_warnings": copy.deepcopy((result or {}).get("warnings", [])),
                     "reference_annotations": annotations, "reference_scope": "original", "edits": [], "review_note": "",
                     "check": adapter_for(game).summary(payload)}
+            if window_task_id is not None:
+                if task["source"]["kind"] != "window" or game != "sts2":
+                    raise ValidationError("免确认建议只接受当前 STS2 窗口识别结果")
+                task["source"].update(window_task_id=window_task_id, automatic=True, captured_at=captured_at,
+                                      backend=result.get("backend"), model=result.get("model"))
+            if result is not None:
+                self.memory.bind(task, result)
             self._write(task)
+            if window_task_id is not None:
+                self._automatic_id = task["task_id"]
+            self.memory.saved(task)
             self._tasks[task["task_id"]] = task
             return copy.deepcopy(task)
 
@@ -96,6 +133,25 @@ class ObservationService:
                                            "payload", "source", "check", "review_note", "edits",
                                            "reference_annotations", "reference_scope")}
 
+    def automatic_input(self, task_id):
+        """Only a fresh window draft. Never elevate a draft, manual edit or candidate."""
+        with self._lock:
+            if task_id != self._automatic_id:
+                raise ValidationError("该窗口结果已过期，请重新采集")
+            task = self.snapshot(task_id)
+            if task["revision"] != 0 or task["state"] != "review" or task["payload"] != task["original"]:
+                raise ValidationError("局面已修改，请确认后重新分析")
+            return {key: task[key] for key in ("contract_version", "task_id", "revision", "game", "run_id",
+                                               "payload", "source", "check")}
+
+    def end_automatic(self):
+        with self._lock:
+            self._automatic_id = None
+
+    def hand_evidence(self, task_id):
+        with self._lock:
+            return self.memory.hand_evidence(self.snapshot(task_id))
+
     def list_saved(self):
         if not self.out_dir.exists(): return []
         return sorted(p.stem for p in self.out_dir.glob("obs-*.json") if re.fullmatch(r"obs-[0-9a-f]{32}", p.stem))
@@ -112,6 +168,7 @@ class ObservationService:
                     raise ValueError("invalid envelope")
                 adapter_for(task["game"]).validate(task["payload"])
                 adapter_for(task["game"]).validate(task["original"])
+                _validate_memory(task)
                 if type(task["revision"]) is not int or task["revision"] < 0 or not isinstance(task["source"], dict):
                     raise ValueError("invalid revision/source")
                 for key in ("run_id", "check", "review_note", "reference_annotations", "reference_scope", "edits"):
@@ -133,12 +190,70 @@ class ObservationService:
         return task
 
     def _commit(self, task, action, before=None, after=None, path=None):
+        memory = task.get("battle_memory")
+        if memory and path and path[0] in ("scene", "turn", "hand", "player"):
+            self.memory.invalidate_hand(task)
+        if memory and path and path[0] == "enemies":
+            if not memory.get("detached") and len(path) <= 2 and (action != "set" or before != after):
+                # No safe position mapping after a structural edit. Retain pending
+                # dependencies so removing a neighbour cannot bypass revocation.
+                previous = self._tasks[task["task_id"]]["payload"]["enemies"]
+                memory["detached"] = True
+                memory["pending"] = [i for i, row in enumerate(memory["rows"]) if row["candidate"]
+                                     and previous[i]["name"] == row["candidate"]]
+            if memory.get("detached"):
+                names = {e["name"] for e in task["payload"]["enemies"] or []}
+                memory["pending"] = [i for i in memory["pending"] if memory["rows"][i]["candidate"] in names]
         task["revision"] += 1; task["updated_at"] = timestamp()
         task["check"] = adapter_for(task["game"]).summary(task["payload"])
         task["edits"].append({"action": action, "path": copy.deepcopy(path), "before": copy.deepcopy(before),
                               "after": copy.deepcopy(after), "at": task["updated_at"]})
         self._tasks[task["task_id"]] = task
         return copy.deepcopy(task)
+
+    def candidate_available(self, task, row):
+        return (task["state"] == "review" and not task["battle_memory"].get("detached")
+                and self.memory.available(task, row))
+
+    def adopt_candidate(self, task_id, revision, index):
+        with self._lock:
+            task = self._editable(task_id, revision)
+            rows = task.get("battle_memory", {}).get("rows", [])
+            if type(index) is not int or not 0 <= index < len(rows):
+                raise ValidationError("没有对应的同场候选")
+            row = rows[index]
+            if not self.candidate_available(task, row):
+                raise ValidationError("候选来源已失效，请按当前画面核对")
+            enemy = task["payload"]["enemies"][index]
+            if enemy["name"] is not None or task["original"]["enemies"][index]["name"] is not None:
+                raise ValidationError("已有敌人名称，不能用同场候选覆盖")
+            enemy["name"] = row["candidate"]
+            adapter_for(task["game"]).validate(task["payload"])
+            return self._commit(task, "adopt_candidate", None, enemy["name"], ["enemies", index, "name"])
+
+    def _check_candidates(self, task):
+        memory = task.get("battle_memory")
+        if not memory:
+            return
+        accepted = []
+        for row in memory["rows"]:
+            i = row["enemy_index"]
+            if not row["candidate"]:
+                continue
+            if memory.get("detached"):
+                if i not in memory["pending"]:
+                    continue
+                valid = self.memory.current_source(memory, row)
+            else:
+                if task["payload"]["enemies"][i]["name"] != row["candidate"]:
+                    continue
+                valid = self.candidate_available(task, row)
+            # A previous successful confirmation is a historical player choice.
+            # Editing that record must not require a live battle or seed a new one.
+            if not valid and i not in memory.get("accepted", []):
+                raise ValidationError("同场候选“%s”已失效，请改名或设为未知再确认" % row["candidate"])
+            accepted.append(i)
+        memory["accepted"] = accepted
 
     def set_value(self, task_id, revision, path, value):
         with self._lock:
@@ -204,10 +319,13 @@ class ObservationService:
                 raise ValidationError("核对备注不能超过2000字")
             adapter_for(task["game"]).validate(task["payload"])
             task["review_note"] = note
-            if confirm: task["state"] = "confirmed"
+            if confirm:
+                self._check_candidates(task)
+                task["state"] = "confirmed"
             task["revision"] += 1; task["updated_at"] = timestamp()
             task["check"] = adapter_for(task["game"]).summary(task["payload"])
             self._write(task)  # Persist before updating state; failure does not confirm.
+            self.memory.saved(task)
             self._tasks[task_id] = task
             return copy.deepcopy(task)
 
@@ -218,5 +336,8 @@ class ObservationService:
             if (task["state"], state) not in (("review", "discarded"), ("confirmed", "review")):
                 raise ValidationError("不支持这个状态变更")
             task["state"] = state; task["revision"] += 1; task["updated_at"] = timestamp()
-            self._write(task); self._tasks[task_id] = task
+            self._write(task)
+            self.memory.invalidate_hand(task)
+            self.memory.saved(task)
+            self._tasks[task_id] = task
             return copy.deepcopy(task)

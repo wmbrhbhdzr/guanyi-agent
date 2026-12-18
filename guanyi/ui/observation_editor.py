@@ -13,8 +13,9 @@ LABELS = {"scene": "画面类型", "turn": "回合", "player": "玩家", "hp": "
           "intent": "意图", "intent_damage": "单次伤害", "intent_hits": "攻击次数", "uncertainties": "识别疑问",
           "tooltips": "悬停说明", "owner": "所属对象", "owner_index": "敌人序号（从0开始）", "title": "标题",
           "text": "可见原文", "source": "识别依据", "description": "说明", "playable": "是否可打出",
-          "card_type": "卡牌类型", "keywords": "关键词"}
-NUMBERS = {"turn", "hp", "max_hp", "energy", "max_energy", "block", "amount", "intent_damage", "intent_hits", "owner_index"}
+          "card_type": "卡牌类型", "keywords": "关键词", "exhaust_count": "消耗牌堆张数"}
+NUMBERS = {"turn", "hp", "max_hp", "energy", "max_energy", "block", "amount", "intent_damage", "intent_hits",
+           "owner_index", "exhaust_count"}
 SCENES = {"combat": "战斗", "map": "地图", "menu": "菜单", "reward": "奖励", "unknown": "未知"}
 
 
@@ -41,7 +42,17 @@ class ObservationEditor(ttk.Frame):
         self.columnconfigure(0, weight=1)
         self.rowconfigure(1, weight=1)
         self.info_var = tk.StringVar(value="识别后点击“核对当前结果”，或选择手工录入")
-        ttk.Label(self, textvariable=self.info_var, style="Muted.TLabel", wraplength=650).grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        header = ttk.Frame(self)
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        ttk.Label(header, textvariable=self.info_var, style="Muted.TLabel", wraplength=650).pack(anchor="w")
+        self.memory_bar = ttk.Frame(header)
+        self.memory_label = tk.StringVar()
+        ttk.Label(self.memory_bar, textvariable=self.memory_label, foreground="#92502B").pack(side="left")
+        self.memory_button = ttk.Button(self.memory_bar, text="采纳名称", command=self.apply_memory)
+        self.memory_button.pack(side="right", padx=(4, 0))
+        self.memory_box = ttk.Combobox(self.memory_bar, state="readonly", width=30)
+        self.memory_box.pack(side="left", fill="x", expand=True, padx=(4, 0))
+        self.memory_box.bind("<<ComboboxSelected>>", lambda _: self.refresh_memory())
         tree_frame = ttk.Frame(self); tree_frame.grid(row=1, column=0, sticky="nsew")
         self.tree = ttk.Treeview(tree_frame, columns=("value", "origin"), show="tree headings", height=6)
         self.tree.heading("#0", text="局面字段"); self.tree.heading("value", text="当前值"); self.tree.heading("origin", text="修改")
@@ -82,7 +93,10 @@ class ObservationEditor(ttk.Frame):
         self.saved_var = tk.StringVar()
         self.saved_box = ttk.Combobox(actions, textvariable=self.saved_var, state="readonly", width=13)
         self.saved_box.pack(side="left", fill="x", expand=True)
-        ttk.Button(actions, text="加载", command=self.load).pack(side="left")
+        self.load_button = ttk.Button(actions, text="加载", width=5, command=self.load)
+        self.load_button.pack(side="left")
+        for button in (self.save_button, self.confirm_button, self.discard_button, self.reopen_button):
+            button.configure(width=8)
         self.note_var.trace_add("write", self._note_changed)
         self.refresh_saved()
         self.controls()
@@ -104,6 +118,23 @@ class ObservationEditor(ttk.Frame):
 
     def refresh_saved(self):
         self.saved_box["values"] = self.service.list_saved()
+
+    def detach_automatic(self):
+        """Remove the prior battle's unedited draft from live views, retaining its saved history."""
+        if (self.editing or not self.task or self.task["state"] != "review" or self.task["revision"]
+                or not self.task["source"].get("automatic")):
+            return
+        self.task = None
+        self.tree.delete(*self.tree.get_children())
+        self.paths.clear()
+        self.values.clear()
+        self.value_var.set("")
+        self.note_var.set("")
+        self.field_var.set("选择字段后修改")
+        self.info_var.set("等待新战斗。上场草稿仍可从历史列表加载。")
+        self.refresh_memory()
+        self.refresh_saved()
+        self.controls()
 
     def show_task(self, task):
         self.task = task; self.note_var.set(task.get("review_note", ""))
@@ -138,7 +169,67 @@ class ObservationEditor(ttk.Frame):
         count = len(task["check"]["unknown_fields"])
         self.info_var.set("%s · %s · %s\n对局：%s；未知字段%d项；确认不会自动补齐，也不会执行游戏操作。" % (
             task["task_id"][:16], task["game"], label, task["run_id"] or "未关联", count))
+        self.refresh_memory()
         self.controls(); self.on_state()
+
+    def refresh_memory(self):
+        memory = (self.task or {}).get("battle_memory") or {}
+        self.candidates = [r for r in memory.get("rows", []) if r["candidate"] and not memory.get("detached")]
+        if not self.candidates:
+            self.memory_bar.pack_forget()
+            return
+        selected = max(0, self.memory_box.current())
+        self.memory_box["values"] = [
+            f'敌人{r["enemy_index"]+1} · {r["candidate"]} · 第{r["source_turn"]}回合 '
+            f'#{r["verified_frame_seq"]} · {r["source_task_id"][:12]} v{r["source_revision"]}'
+            for r in self.candidates]
+        self.memory_box.current(min(selected, len(self.candidates)-1))
+        row = self.candidates[self.memory_box.current()]
+        name = self.task["payload"]["enemies"][row["enemy_index"]]["name"]
+        chosen = name == row["candidate"]
+        available = self.service.candidate_available(self.task, row)
+        if self.task["state"] == "confirmed":
+            label = "玩家已确认" if chosen else "未采纳"
+        elif not available:
+            label = "同场候选已失效"
+        elif chosen:
+            label = "已采纳，待确认"
+        else:
+            label = "同场记忆待核对" if not name else "已手动改名"
+        self.memory_label.set(label)
+        enabled = self.editing and (chosen or (available and name is None))
+        self.memory_button.configure(text="撤销采纳" if chosen else "采纳名称",
+                                     state="normal" if enabled else "disabled")
+        self.memory_bar.pack(fill="x", pady=(4, 0))
+
+    def apply_memory(self):
+        if not self.editing or not self.candidates:
+            return
+        row = self.candidates[self.memory_box.current()]
+        index = row["enemy_index"]
+        path = ["enemies", index, "name"]
+        if self._field_pending():
+            if not self.apply_field() or not self.candidates:
+                return
+            if self.task["edits"][-1]["path"] == path:
+                return
+        identity = self.task["task_id"], self.task["revision"]
+        try:
+            note = self.note_var.get()
+            if self.task["payload"]["enemies"][index]["name"] == row["candidate"]:
+                task = self.service.set_value(*identity, path, None)
+            else:
+                task = self.service.adopt_candidate(*identity, index)
+            self.show_task(task)
+            self.note_var.set(note)
+            self.dirty = True
+            iid = next(i for i, p in self.paths.items() if p == path)
+            self.tree.selection_set(iid)
+            self.tree.see(iid)
+            self.select_field()
+        except GuanyiError as exc:
+            self.refresh_memory()
+            self.info_var.set(exc.message)
 
     def begin(self, result=None, run_id=None, game="generic"):
         if self.editing:
@@ -231,20 +322,25 @@ class ObservationEditor(ttk.Frame):
             self.note_var.set(note); self.dirty = True
         except GuanyiError as exc: self.info_var.set(exc.message)
 
+    def _field_pending(self):
+        if not self.tree.selection():
+            return False
+        current = self.values[self.tree.selection()[0]]
+        expected = ("" if current is None else json.dumps(current, ensure_ascii=False)
+                    if isinstance(current, (dict, list)) else display(current))
+        return self.value_var.get().strip() != expected
+
     def save(self, confirm=False):
-        if not self.editing: return
-        if self.tree.selection():
-            current = self.values[self.tree.selection()[0]]
-            expected = ("" if current is None else json.dumps(current, ensure_ascii=False)
-                        if isinstance(current, (dict, list)) else display(current))
-            if self.value_var.get().strip() != expected:
-                if not self.apply_field(): return
+        if not self.editing or (self._field_pending() and not self.apply_field()):
+            return
         try:
             task = self.service.save(self.task["task_id"], self.task["revision"], confirm, self.note_var.get())
             self._editing = False
             self.show_task(task)
             self.dirty = False; self.refresh_saved()
-        except GuanyiError as exc: self.info_var.set(exc.message)
+        except GuanyiError as exc:
+            self.refresh_memory()
+            self.info_var.set(exc.message)
 
     def transition(self, state):
         if not self.task: return

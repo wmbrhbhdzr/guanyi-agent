@@ -37,7 +37,7 @@ class DecisionRecordPanel(ttk.Frame):
         ttk.Entry(form,textvariable=self.turn_var,width=10).grid(row=1,column=1,sticky="w")
         choices=ttk.Frame(content);choices.pack(fill="x",pady=10)
         self.own_radio=ttk.Radiobutton(choices,text="按我的操作记录",value="own",variable=self.mode);self.own_radio.pack(side="left")
-        self.adopt_radio=ttk.Radiobutton(choices,text="我实际采用了建议",value="adopt",variable=self.mode);self.adopt_radio.pack(side="left",padx=12)
+        self.adopt_radio=ttk.Radiobutton(choices,text="我实际采用了建议的首步",value="adopt",variable=self.mode);self.adopt_radio.pack(side="left",padx=12)
         action=ttk.LabelFrame(content,text="实际操作（不会替你点击游戏）",padding=10);action.pack(fill="x")
         self.play_radio=ttk.Radiobutton(action,text="打出手牌",variable=self.kind,value="play_card")
         self.play_radio.grid(row=0,column=0,sticky="w")
@@ -90,7 +90,11 @@ class DecisionRecordPanel(ttk.Frame):
 
     def refresh_choices(self):
         runs=self.sessions.list_runs();self.run_box["values"]=[r["run_id"] for r in runs]
-        if not self.task:return
+        if not self.task:
+            self.cards, self.targets = [], []
+            self.card_box["values"] = self.target_box["values"] = ()
+            self.info.set("等待核对当前局面。")
+            return
         payload=self.task["payload"]
         self.cards = []
         for i, card in enumerate(payload["hand"] or [], 1):

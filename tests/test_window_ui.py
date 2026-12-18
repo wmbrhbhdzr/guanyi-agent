@@ -6,11 +6,13 @@ import unittest
 from pathlib import Path
 
 from guanyi.app.window_vision_service import WindowVisionService
+from guanyi.app.observation_service import ObservationService
 from guanyi.app.service import SessionService
 from guanyi.app.logging_setup import reset_loggers
 from guanyi.data.store import JsonlStore
 from guanyi.ui.main_window import GuanyiApp
 from test_window_capture import FakeBackend, FakeVision
+from test_battle_memory import reading, KNOWN, HIDDEN
 
 
 class WindowUITests(unittest.TestCase):
@@ -19,7 +21,8 @@ class WindowUITests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.backend = FakeBackend(); self.vision = FakeVision()
-        self.app = GuanyiApp(service=SessionService(JsonlStore(self.root/"runs")), vision=self.vision)
+        self.app = GuanyiApp(service=SessionService(JsonlStore(self.root/"runs")), vision=self.vision,
+                              observations=ObservationService(self.root/"reviews"))
         self.app.withdraw()
         self.panel = self.app.vision_panel
         self.panel.window_service = WindowVisionService(self.vision, self.backend, self.root/"capture")
@@ -99,3 +102,110 @@ class WindowUITests(unittest.TestCase):
         self.assertIsNone(self.panel._cycle_id)
         self.assertEqual(self.panel.result["error"]["code"], "window_closed")
         self.assertEqual(self.vision.calls, [])
+
+    def memory_sequence(self):
+        def recognize(path, game):
+            self.vision.calls.append((path, game))
+            n = len(self.vision.calls)
+            response = reading(n, KNOWN if n == 1 else HIDDEN, turn=n)
+            del response["capture"], response["capture_hash"]
+            return response
+
+        self.vision.recognize = recognize
+        panel = self.panel
+        self.assertFalse(panel.memory.enabled)
+        panel.memory_switch.invoke()
+        panel.capture_run_button.invoke()
+        self.pump(.22)
+        panel.review_button.invoke()
+        panel.editor.confirm_button.invoke()
+        first = panel.editor.task
+        self.assertEqual(first["state"], "confirmed")
+        self.backend.picture.putpixel((0, 0), (6, 7, 8))
+        panel.capture_run_button.invoke()
+        self.pump(.22)
+        self.assertIn("同场记忆", panel.summary_text.get("1.0", "end"))
+        self.assertEqual(panel.tabs.index("current"), 0)
+        self.assertEqual(str(panel.analyze_button.cget("state")), "disabled")
+        self.assertNotIn("甲", panel.json_text.get("1.0", "end"))
+        return first
+
+    def test_memory_ui_adoption_undo_and_confirmation_on_unchanged_frame(self):
+        panel, editor = self.panel, self.panel.editor
+        first = self.memory_sequence()
+        panel.start_continuous()
+        self.pump(.22)
+        self.assertEqual(panel.result["status"], "unchanged")
+        panel.review_button.invoke()
+        self.assertTrue(editor.editing)
+        self.assertFalse(panel.continuous)
+        self.assertEqual(editor.memory_label.get(), "同场记忆待核对")
+        self.assertIn(first["task_id"][:12], editor.memory_box.get())
+        self.assertIsNone(editor.task["payload"]["enemies"][0]["name"])
+        self.app.deiconify()
+        self.app.geometry("1100x800")
+        self.app.update()
+        self.assertGreaterEqual(editor.tree.winfo_height(), 120)
+        for widget in (editor.memory_button, editor.confirm_button, editor.value_entry, editor.load_button):
+            self.assertTrue(widget.winfo_ismapped())
+            self.assertLessEqual(widget.winfo_rooty()+widget.winfo_height(), self.app.winfo_rooty()+800)
+            self.assertLessEqual(widget.winfo_rootx()+widget.winfo_reqwidth(), self.app.winfo_rootx()+1100)
+        editor.note_var.set("核对")
+        editor.memory_button.invoke()
+        self.assertEqual(editor.value_var.get(), "甲")
+        editor.memory_button.invoke()
+        self.assertIsNone(editor.task["payload"]["enemies"][0]["name"])
+        editor.memory_button.invoke()
+        editor.confirm_button.invoke()
+        self.assertEqual(editor.memory_label.get(), "玩家已确认")
+        self.assertEqual(editor.task["review_note"], "核对")
+        self.assertEqual(editor.task["payload"]["enemies"][0]["name"], "甲")
+        self.assertIsNone(editor.task["original"]["enemies"][0]["name"])
+        self.assertEqual(len(self.vision.calls), 2)
+        panel.return_button.invoke()
+        self.app.update()
+        self.assertTrue(panel.capture_run_button.winfo_ismapped())
+        self.assertLessEqual(panel._preview.width(), panel.preview_label.winfo_width())
+        self.assertLessEqual(panel._preview.height(), panel.preview_label.winfo_height())
+        self.assertEqual(str(panel.analyze_button.cget("state")), "normal")
+        task_id = editor.task["task_id"]
+        panel.review_button.invoke()
+        self.assertEqual(editor.task["task_id"], task_id)
+        self.assertEqual(editor.task["state"], "confirmed")
+        self.assertEqual(len(editor.service.list_saved()), 2)
+
+    def test_return_from_history_restores_current_pixels_and_draft(self):
+        panel, editor = self.panel, self.panel.editor
+        first = self.memory_sequence()
+        panel.review_button.invoke()
+        editor.memory_button.invoke()
+        editor.save()
+        draft = editor.task["task_id"]
+        editor.saved_var.set(first["task_id"])
+        editor.load()
+        self.app.update()
+        self.assertEqual(panel._preview_image.getpixel((0, 0)), (69, 103, 137))
+        panel.return_button.invoke()
+        self.app.update()
+        self.assertEqual(panel._preview_image.getpixel((0, 0)), (6, 7, 8))
+        self.assertEqual(str(panel.analyze_button.cget("state")), "disabled")
+        panel.review_button.invoke()
+        self.assertEqual(editor.task["task_id"], draft)
+        self.assertTrue(editor.editing)
+        self.assertEqual(editor.task["payload"]["enemies"][0]["name"], "甲")
+
+    def test_memory_ui_switch_run_and_manual_reset(self):
+        panel = self.panel
+        self.memory_sequence()
+        self.app.run_var.set("run-other")
+        self.assertIsNone(panel.memory.battle_id)
+        self.assertNotIn("甲", panel.summary_text.get("1.0", "end"))
+        panel.capture_run_button.invoke()
+        self.pump(.22)
+        self.assertEqual(panel.result["battle_memory"]["frame_seq"], 1)
+        panel.reset_button.invoke()
+        self.assertIsNone(panel.memory.battle_id)
+        panel.review_button.invoke()
+        self.assertNotIn("battle_memory", panel.editor.task)
+        panel.editor.confirm_button.invoke()
+        self.assertIsNone(panel.memory.battle_id)

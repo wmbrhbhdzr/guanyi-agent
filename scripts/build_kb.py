@@ -49,7 +49,7 @@ POWERS_KEEP = ["VULNERABLE", "WEAK", "STRENGTH", "DEXTERITY", "FRAIL", "THORNS",
                "ESCAPE_ARTIST", "HARD_TO_KILL", "SWIPE", "FLUTTER", "IMBALANCED", "PLATING",
                "SLUMBER", "ARTIFACT", "AGGRESSION", "MAYHEM", "MINION", "SETUP_STRIKE",
                "SHRINK", "ILLUSION", "TERRITORIAL", "BURROWED", "REATTACH", "DARK_EMBRACE",
-               "SLIPPERY", "SANDPIT"]
+               "SLIPPERY", "SANDPIT", "INFESTED", "SLOW", "ASLEEP", "PLOW", "RINGING"]
 RELICS_KEEP = ["BURNING_BLOOD", "RED_SKULL", "PAPER_PHROG", "SELF_FORMING_CLAY", "BAG_OF_MARBLES"]
 
 ACT_CN = {
@@ -380,6 +380,8 @@ def power_block(power):
         effect = "单次伤害和生命减少均不超过该目标当前的上限。上限取已确认的状态数值，不是固定减伤。"
     elif power.get("id") == "FLUTTER":
         effect = "受到的攻击牌伤害减少50%。造成足够次数的攻击伤害可使其击晕，所需次数以当前确认的计数为准。"
+    elif power.get("id") == "PLOW":
+        effect = "该生物的生命值首次降至图标所示数值或更低时，会被击晕并失去所有力量。"
     elif power.get("id") == "SWIPE":
         effect += "该图标不表示被偷的张数或牌名。"
     name, rule_id = power.get("name", "?"), power.get("id", "")

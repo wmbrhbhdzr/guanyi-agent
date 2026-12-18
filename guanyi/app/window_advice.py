@@ -1,0 +1,226 @@
+"""Select a readable window decision point and present the same advice in both views."""
+
+from dataclasses import dataclass
+
+from ..analysis.sts2 import Sts2AnalysisAdapter, proposal_summary
+from ..analysis.sts2_turn import turn_lines
+from ..core.errors import ValidationError
+from ..observation.contracts import adapter_for, extract_payload
+from ..observation.sts2_tracking import boundary
+from ..vision.sts2_intents import intent_parts
+from ..vision.status_counters import block_warnings
+
+
+@dataclass(frozen=True)
+class Tip:
+    title: str
+    detail: str = ""
+    context: str = ""
+    kind: str = "waiting"
+    captured_at: str = ""
+    compact: str = ""
+    wait_for: str = ""
+
+
+def position_label(payload):
+    player = payload.get("player") or {}
+    fields = [("回合", payload.get("turn")), ("生命", player.get("hp")),
+              ("格挡", player.get("block")), ("能量", player.get("energy"))]
+    if payload.get("hand"):
+        fields.append(("手牌", len(payload["hand"])))
+    return "  ·  ".join(f"{key} {value}" for key, value in fields if value is not None)
+
+
+def between_battles(continuous):
+    return Tip("等待新战斗", "进入战斗后会自动给出建议。" if continuous else "进入战斗后点“看本回合”或“连续建议”。",
+               "上场建议已清空  ·  最小化会停止采集", kind="between")
+
+
+def job_tip(job, *, continuous=False):
+    """Never expose a rejected candidate or present an archived result as live."""
+    if job.get("restored"):
+        return Tip("历史分析", "请重新采集当前画面")
+    state = job["state"]
+    payload = job["input"]["payload"]
+    context = position_label(payload)
+    if state == "succeeded" and (job.get("proposal") or (job.get("continued_from") and job.get("turn_plan"))):
+        proposal = job.get("proposal")
+        plan = job.get("turn_plan")
+        first = plan["steps"][0] if plan else proposal
+        action = turn_lines(plan, payload, compact=True) if plan else proposal_summary(proposal, payload).split("\n", 1)[0]
+        compact = "考虑结束回合"
+        if first["action"] == "play_card":
+            i, target = first["card_index"], first["target_index"]
+            compact = f'第{i+1}张 {payload["hand"][i]["name"]}'
+            if target is not None:
+                compact += f" → 敌人{target+1}"
+            if "upgrade_index" in first:
+                compact += f' → 升级{payload["hand"][first["upgrade_index"]]["name"]}'
+            elif first.get("upgrade_all"):
+                compact += " → 升级全部手牌"
+        captured = job["input"]["source"].get("captured_at") or ""
+        detail = proposal["reason"] if proposal else ""
+        wait_for = ""
+        if plan:
+            detail = "每步从左重新数牌。" if len(plan["steps"]) > 1 else ""
+            if len(payload["enemies"]) > 1:
+                detail += "敌人按原图编号。"
+            if any(s.get("play_by_name") for s in plan["steps"]):
+                detail = "升级后按牌名出牌。"
+            wait_for = plan["steps"][-1].get("wait_for", "") if plan["steps"] else ""
+            if plan.get("play_limit"):
+                detail = "昏眩限一张"
+                if gain := plan.get("block_gain"):
+                    detail += f" · 格挡 {gain}"
+                if plan.get("lethal_risk"):
+                    detail += " · 仍有致命风险"
+                if plan["boundary"]:
+                    detail += " · " + plan["boundary"]
+                return Tip(action, detail, context, "suggestion", captured[11:19], compact, wait_for)
+            if wait_for:
+                follow = "结算后点“看本回合”" if job.get("automatic") else "结算后重新采集"
+                if continuous:
+                    follow = "结算后自动续算"
+                detail = f'{plan["boundary"]}，{follow}。'
+            elif plan.get("if_stunned"):
+                detail = "结算后自动续算。" if continuous else "先确认敌人已眩晕。"
+            elif plan.get("order_check", {}).get("direct_clear") and proposal:
+                detail = proposal["reason"]
+            elif plan["boundary"]:
+                detail = plan["boundary"] + ("，结算后自动续算。" if continuous else "，请重新采集。")
+            elif plan.get("note") or plan.get("order_check"):
+                detail += plan.get("note") or (proposal or {}).get("reason", "")
+        info = (job.get("tactics") or {}).get("同场推测", {})
+        if "未知原因" in info:
+            detail += f'\n{info["未知原因"]}，痛殴伤害待核对。'
+        elif "痛殴" in info:
+            if not any("estimated_per_hit" in step for step in (plan or {}).get("steps", [])):
+                detail += f'\n若为同一张痛殴，推测 {info["痛殴"]["估计每段"]}×2。'
+        elif events := info.get("消耗候选"):
+            event = events[-1]
+            detail += f'\n同场推测，{event["可能打出"]}可能消耗了{event["可能消耗"]}。'
+        elif any((c.get("name") or "").rstrip("+＋") == "痛殴" for c in payload.get("hand") or []):
+            detail += "\n缺少同场依据，痛殴当前伤害待核对。"
+        return Tip(action, detail.strip(), context, "suggestion", captured[11:19], compact, wait_for)
+    if state == "blocked":
+        check = job.get("check") or {}
+        errors = check.get("errors") or []
+        title = "建议理由未通过核对" if check.get("basic_ok") else "建议动作未通过核对"
+        retry = "同一局面不重复分析，可点“重新识图”。" if continuous else "可点“看本回合”重试。"
+        detail = (errors[0] if errors else "可在主窗查看核对结果") + "\n" + retry
+        return Tip(title, detail, context, "error")
+    labels = {"queued": "正在分析", "running": "正在分析", "cancelled": "分析已停止",
+              "insufficient": "信息不足", "abstained": "暂无确定操作",
+              "timeout": "分析超时", "failed": "分析失败", "stale": "局面已变化"}
+    detail = (job.get("error") or {}).get("message") or job.get("summary", "").split("\n", 1)[0]
+    return Tip(labels.get(state, "暂无法建议"), detail, context,
+               "error" if state in ("failed", "timeout") else "waiting")
+
+
+def _position(payload, adapter):
+    """Compare gameplay, not differences in tooltip wording or evidence metadata."""
+    def actor(row):
+        result = dict(row)
+        if row.get("statuses") is not None:
+            result["statuses"] = [(s.get("name"), s.get("amount")) for s in row["statuses"]]
+        if "intent" in row:
+            result["intent"] = intent_parts(row) or row["intent"]
+        return result
+
+    hand = []
+    for card in payload["hand"]:
+        if card.get("cost") is None and adapter.unplayable(card, adapter.rule_for(card["name"])):
+            # A non-playable curse may have a confirmed blank badge in only one frame.
+            hand.append((card["name"], "unplayable", bool(card.get("upgraded"))))
+        else:
+            hand.append(card)
+    return payload["turn"], actor(payload["player"]), hand, [actor(e) for e in payload["enemies"]]
+
+
+def _limited_play_seen(before, now):
+    """Require a new hand plus a changed resource or hit, never a suggested move."""
+    if before["turn"] != now["turn"] or before["hand"] == now["hand"]:
+        return False
+    old, new = before["player"], now["player"]
+    if new["energy"] < old["energy"] or new["block"] > old["block"]:
+        return True
+    targets = [(e.get("hp"), e.get("block")) for e in before["enemies"]]
+    return targets != [(e.get("hp"), e.get("block")) for e in now["enemies"]]
+
+
+class WindowAdvice:
+    """Serial desktop workflow. Only the last completed decision can be reused."""
+
+    def __init__(self, observations, analyses):
+        self.observations = observations
+        self.analyses = analyses
+        self.adapter = Sts2AnalysisAdapter()
+        self.reset()
+
+    def reset(self):
+        self.key = self.analysis_id = self.pending_plan = None
+        self.limited_turn = None
+        self.observations.end_automatic()
+
+    def prepare(self, job, backend, *, continuous=False):
+        if job["kind"] != "window_recognition" or job["state"] != "succeeded" or not job["adopted"]:
+            raise ValidationError("当前没有可用的窗口识别结果")
+        result = job["output"]
+        context = job["context"]
+        window = result.get("capture") or {}
+        if not window or any(window.get(k) != context["window"].get(k) for k in ("hwnd", "pid", "process")):
+            raise ValidationError("窗口已变化，请重新连接")
+        if result.get("game_profile") != "sts2" or not result.get("observation"):
+            self.reset()
+            return "skip", Tip("等待 STS2 战斗画面", "可在主窗口选择游戏适配")
+        payload, _ = extract_payload(result["observation"])
+        adapter_for("sts2").validate(payload)
+        if boundary(None, payload) == "exit":
+            self.reset()
+            return "skip", between_battles(continuous)
+        hold = self.adapter.automatic_hold(payload)
+        if ((result.get("monster_gallery") or {}).get("alignment") == "ambiguous"
+                or (result.get("icon_gallery") or {}).get("enemy_alignment") == "ambiguous"):
+            hold = hold or "敌人和血条无法对应，请重新采集"
+        gallery = result.get("icon_gallery") or {}
+        if not hold and gallery.get("rows"):
+            hold = next(block_warnings(payload, gallery), None)
+        if hold:
+            self.reset()
+            return "skip", Tip("暂不分析", hold, position_label(payload))
+
+        # Only variations in pixels/recognition notes can be ignored. Preserve slot order,
+        # all dynamic fields, source backend and selected decision backend.
+        key = (window["hwnd"], window["pid"], window["process"], context.get("run_id"),
+               result.get("backend"), result.get("model"), backend,
+               (result.get("battle_memory") or {}).get("battle_id"),
+               _position(payload, self.adapter))
+        # A recommendation does not spend the allowance. Only a fresh hand
+        # change with a visible cost or effect can indicate a play this turn.
+        scope = key[:-1] + (payload["turn"],)
+        if continuous and self.limited_turn == scope:
+            return "skip", Tip("等待下一回合", "昏眩限一张，手牌已变化。", position_label(payload))
+        pending = None
+        if continuous and self.analysis_id and self.key and key[:-1] == self.key[:-1]:
+            last = self.analyses.snapshot(self.analysis_id)
+            if last["state"] in ("succeeded", "abstained", "blocked") and not last.get("restored"):
+                if ((last.get("tactics") or {}).get("本回合出牌上限") == 1
+                        and _limited_play_seen(last["input"]["payload"], payload)):
+                    self.reset()
+                    self.limited_turn = scope
+                    return "skip", Tip("等待下一回合", "昏眩限一张，手牌已变化。", position_label(payload))
+                if key == self.key:
+                    evidence = self.observations.memory.hand_evidence(result=result) if backend == "local" else None
+                    if (last["input"].get("hand_evidence") == evidence
+                            or (not evidence and not (last.get("tactics") or {}).get("同场推测", {}).get("痛殴"))):
+                        return "reuse", last
+                steps = (last.get("turn_plan") or {}).get("steps", [])
+                if len(steps) > 1 and steps[-1].get("wait_for"):
+                    pending = self.analysis_id
+
+        self.reset()
+        task = self.observations.create(result, run_id=context.get("run_id"), window_task_id=job["task_id"],
+                                        captured_at=result.get("captured_at") or job["created_at"])
+        self.key = key
+        self.pending_plan = pending
+        return "ready", task

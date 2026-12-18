@@ -161,7 +161,7 @@ class TacticsTests(unittest.TestCase):
             service = AnalysisService(obs, client, local_client=client, out_dir=Path(root) / "jobs")
             for backend in ("local", "cloud"):
                 job = service.run(service.start(oid, backend)["analysis_id"])
-                self.assertEqual(job["prompt_version"], "analysis-v10")
+                self.assertEqual(job["prompt_version"], "analysis-v17")
                 self.assertEqual(job["state"], "blocked")
                 self.assertTrue(job["check"]["basic_ok"])
                 self.assertIsNone(job["proposal"])

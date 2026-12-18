@@ -76,6 +76,23 @@ class SingleHitTests(unittest.TestCase):
         self.assertCountEqual(hit["citations"], self.refs)
         self.assertEqual(rejected["reason_check"]["estimate"], hit)
 
+    def test_only_the_estimated_hit_can_support_a_numeric_reason(self):
+        # Printed 8, plus 2 strength, capped at 9, only 4 HP remaining.
+        reason = "利用升级后的愤怒+造成9点伤害。"
+        result = self.check(reason=reason)
+        self.assertTrue(result["ok"])
+        self.assertIn("估算", result["reason_check"]["checked_reason"])
+        self.assertTrue(self.check(reason="造成 9 点伤害")["ok"])
+        for n in (8, 10, 4):
+            self.assertFalse(self.check(reason=reason.replace("9", str(n)))["ok"])
+        for bad in ("直接斩杀，" + reason, "造成3点伤害，再" + reason, reason + "还能斩杀。",
+                    "敌人造成9点伤害。", "针对攻击意图施压，" + reason):
+            self.assertFalse(self.check(reason=bad)["ok"], bad)
+        self.assertFalse(self.check(reason=reason, cautions=["必定击杀"])["ok"])
+        self.assertFalse(self.check(reason=reason, citations=self.refs[:-1])["ok"])
+        self.payload["enemies"][0]["block"] = 2
+        self.assertFalse(self.check(reason=reason)["ok"])
+
     def test_cap_is_not_a_subtraction_and_cannot_raise_a_smaller_hit(self):
         enemy = self.payload["enemies"][0]
         enemy["hp"] = 19

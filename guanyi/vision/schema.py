@@ -244,6 +244,8 @@ def summarize_observation(value, *, game="generic"):
              "玩家血量：%s / %s　能量：%s / %s　格挡：%s" % tuple(
                  show(p[k]) for k in ("hp", "max_hp", "energy", "max_energy", "block"))]
     lines.append("玩家" + status_text(p))
+    if game == "sts2" and "exhaust_count" in p:
+        lines.append("消耗牌堆张数　" + show(p["exhaust_count"]))
     if value["hand"] is None:
         lines.append("手牌：区域未识别")
     else:

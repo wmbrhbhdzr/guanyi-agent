@@ -14,15 +14,17 @@ from ..vision.images import ImageFrame, ImageInputError, prepare_image
 from ..vision.prompts import PROMPT_VERSION, STS2_CLOUD_PROMPT_VERSION, build_messages
 from ..vision.schema import ObservationError, observation_response_format, observation_warnings, parse_observation, summarize_observation, annotate_tooltip_sources
 from ..vision.profiles import apply_rules, apply_intent_tooltips, load_references
-from ..vision.sts2_icons import match_status_icons, apply_icon_matches, icon_hint, status_detail
+from ..vision.sts2_icons import (match_status_icons, apply_icon_matches, clear_resolved_status_notes,
+                                 icon_hint, status_detail)
 from ..vision.sts2_monsters import (match_monsters, apply_monster_names, monster_hint, intent_detail, intent_hint,
                                     check_first_pass_intents, read_enemy_intents, supports_compact_rows,
-                                    supports_inline_edges)
+                                    supports_inline_edges, clear_resolved_icon_notes)
 from ..vision.status_counters import block_warnings, read_status_counters
 from ..vision.card_upgrades import check_overlapping_upgrades, verify_card_upgrades
 from ..vision.hand_slots import verify_hand_slots
 from ..vision.cost_markers import check_cost_markers
 from ..vision.sts2_intents import intent_parts
+from ..vision.sts2_piles import energy_orb, exhaust_pile
 from ..vision.enemy_rows import verify_enemy_rows
 from ..vision.diagnostics import model_error
 from ..vision.game_detection import detect_game
@@ -308,6 +310,7 @@ class VisionService:
                         return finish()
                     for batch in counters["batches"]:
                         _add_review_usage(record, batch)
+                clear_resolved_status_notes(observation, gallery)
             record["normalizations"] = apply_rules(observation, game, check_enemy_names=gallery is not None)
             if record.get("enemy_row_pass", {}).get("inserted_indices"):
                 record["normalizations"].append({
@@ -337,6 +340,13 @@ class VisionService:
                     record["normalizations"].extend(apply_intent_tooltips(observation))
                 elif not local:
                     record["normalizations"].extend(check_first_pass_intents(frame, observation, monsters))
+                if any(row.get("intent_hint") == "stun" for row in monsters["rows"]):
+                    record["prompt_version"] += "-stars1"
+                if any(row.get("intent_hint") == "sleep" for row in monsters["rows"]):
+                    record["prompt_version"] += "-sleep2" if local else "-sleep1"
+                if any(row.get("intent_hint") in ("summon", "summon_mixed") for row in monsters["rows"]):
+                    record["prompt_version"] += "-summon1"
+                clear_resolved_icon_notes(observation, monsters)
             if review_combat and guarded:
                 slots = verify_hand_slots(frame, observation["hand"], client, deadline, cancel, folder)
                 if slots:
@@ -354,6 +364,28 @@ class VisionService:
                             "field": f"hand[{slots['inserted_index']}]", "previous": None,
                             "reason": "同帧分槽复读确认相邻同名手牌漏读一张",
                         })
+            if (game == "sts2" and observation["scene"] == "combat" and use_gallery
+                    and observation.get("hand") is not None and (observation["hand"] or observation.get("turn"))):
+                with frame.native_image() as image:
+                    pile = exhaust_pile(image)
+                    orb = energy_orb(image)
+                player = observation["player"]
+                if orb and player.get("max_energy") in (None, orb["max_energy"]):
+                    record["energy_orb"] = orb
+                    for key in ("energy", "max_energy"):
+                        if player.get(key) != orb[key]:
+                            record["normalizations"].append({
+                                "field": "player." + key, "previous": player.get(key), "box": orb["box"],
+                                "reason": "同帧能量球斜杠和两侧数字匹配，分别读取当前能量和上限",
+                            })
+                            player[key] = orb[key]
+                # A tooltip elsewhere cannot hide a digit we actually matched.
+                # An apparently empty slot under an overlay is weaker evidence.
+                if pile and pile["method"] == "empty_slot" and observation.get("tooltips"):
+                    pile = None
+                observation["player"]["exhaust_count"] = pile["count"] if pile else None
+                if pile:
+                    record["exhaust_pile"] = pile
             # Do not override a conflicting local reread or renumber its slots.
             hand_changes = []
             if (use_gallery and observation["scene"] == "combat" and len(observation.get("hand") or []) >= 3

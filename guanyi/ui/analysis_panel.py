@@ -11,12 +11,15 @@ class AnalysisPanel(ttk.Frame):
         self.service=service; self.on_busy=on_busy or (lambda:None); self.can_start=can_start or (lambda:True)
         self.observation_id=None; self.observation_revision=None; self.analysis_id=None
         self.busy=False; self._poll_id=None
-        self.status_var=tk.StringVar(value="先在核对页确认局面，再分析下一步操作。")
+        self.automatic = False
+        self.restoring = False
+        self.outcome = ""
+        self.status_var=tk.StringVar(value="可在悬浮窗点“看本回合”，也可以核对并确认局面后再分析。")
         self.backend_var = tk.StringVar(value="云端")
         ttk.Label(self,textvariable=self.status_var,wraplength=650,style="Muted.TLabel").pack(fill="x")
         bar=ttk.Frame(self);bar.pack(fill="x",pady=8)
         self.backend_box = self.backend_selector(bar)
-        self.start_button=ttk.Button(bar,text="分析下一步",style="Primary.TButton",command=self.start)
+        self.start_button=ttk.Button(bar,text="分析本回合",style="Primary.TButton",command=self.start)
         self.start_button.pack(side="left")
         self.cancel_button=ttk.Button(bar,text="取消分析",command=self.cancel);self.cancel_button.pack(side="left",padx=6)
         self.restore_button=ttk.Button(bar,text="查看上次分析",command=self.restore);self.restore_button.pack(side="left",padx=(0,6))
@@ -47,8 +50,18 @@ class AnalysisPanel(ttk.Frame):
         if self.busy or not self.observation_id or not self.can_start():return
         try:
             job=self.service.latest_saved(self.observation_id,self.observation_revision)
-            self.analysis_id=job["analysis_id"];self.show_job(job);self.on_busy();self.controls()
+            self.restoring = True
+            self.analysis_id=job["analysis_id"];self.show_job(dict(job, restored=True));self.on_busy();self.controls()
         except Exception as exc:self.status_var.set(str(exc))
+        finally:self.restoring = False
+
+    def show_live(self, job):
+        self.observation_id = job["observation_id"]
+        self.observation_revision = job["observation_revision"]
+        self.analysis_id = job["analysis_id"]
+        self.automatic = True
+        self.show_job(job)
+        self.controls()
 
     def set_text(self,value):
         self.text.configure(state="normal");self.text.delete("1.0","end");self.text.insert("1.0",value);self.text.configure(state="disabled")
@@ -57,21 +70,29 @@ class AnalysisPanel(ttk.Frame):
         identity=(task["task_id"],task["revision"]) if task else (None,None)
         if identity!=(self.observation_id,self.observation_revision):
             if self.busy:self.cancel()
+            self.automatic = False
             self.analysis_id=None; self.set_text("")
             self.observation_id,self.observation_revision=identity
-            self.status_var.set("局面已确认，可以分析下一步。" if task and task["state"]=="confirmed" else "先确认当前局面，旧版本建议不再显示。")
+            self.status_var.set("局面已确认，可以分析本回合。" if task and task["state"]=="confirmed" else "先确认当前局面，旧版本建议不再显示。")
         self.controls()
 
-    def start(self):
-        if self.busy or not self.observation_id or not self.can_start():return
-        try: job=self.service.start(self.observation_id, backend="local" if self.backend_var.get()=="本地" else "cloud")
+    def start(self, *, automatic=False, backend=None, current_check=None, pending_plan=None):
+        if self.busy or not self.observation_id or not self.can_start():return False
+        backend = backend or ("local" if self.backend_var.get()=="本地" else "cloud")
+        try:
+            job = self.service.start(self.observation_id, backend=backend, automatic=automatic)
         except Exception as exc:
-            self.status_var.set(str(exc));self.controls();return
+            self.status_var.set(str(exc));self.controls();return False
+        self.automatic = automatic
         self.analysis_id=job["analysis_id"];self.busy=True;self.set_text("")
-        self.status_var.set("正在分析当前已确认局面……")
+        self.status_var.set("正在分析本帧识别结果 · 未经玩家核对" if automatic else "正在分析当前已确认局面……")
         self.on_busy();self.controls()
-        threading.Thread(target=self.service.run,args=(self.analysis_id,),daemon=True).start()
+        options = {"current_check": current_check} if current_check else {}
+        if automatic and pending_plan:
+            options["pending_plan"] = pending_plan
+        threading.Thread(target=self.service.run,args=(self.analysis_id,),kwargs=options,daemon=True).start()
         self._poll_id=self.after(50,self.poll)
+        return True
 
     def poll(self):
         self._poll_id=None
@@ -82,7 +103,8 @@ class AnalysisPanel(ttk.Frame):
         self.busy=False
         # Recheck live task before showing any answer; another view could have edited it.
         current=self.service.observations.snapshot(job["observation_id"])
-        if current["state"]!="confirmed" or current["revision"]!=job["observation_revision"]:
+        expected = "review" if job.get("automatic") else "confirmed"
+        if current["state"]!=expected or current["revision"]!=job["observation_revision"]:
             self.bind_observation(current);self.status_var.set("局面已变化，旧分析结果未采用。")
         else:
             self.show_job(job)
@@ -95,7 +117,13 @@ class AnalysisPanel(ttk.Frame):
         cost=(job.get("cost") or {}).get("cost_total_yuan",0)
         backend = {"local":"本地", "cloud":"云端"}.get(job.get("backend"), "历史记录")
         model = job.get("model") or job.get("settings", {}).get("model", "")
-        status = "%s · %s %s · %.2f秒"%(labels.get(job["state"],job["state"]), backend, model, job["elapsed_ms"]/1000)
+        self.outcome = labels.get(job["state"],job["state"])
+        if job.get("continued_from") and job["state"] == "succeeded":
+            self.outcome = "已核对剩余步骤 · 未再请求决策模型"
+            backend, model = "本机核对", ""
+        if job.get("automatic"):
+            self.outcome = "自动建议 · 未经核对 · " + self.outcome
+        status = "%s · %s %s · %.2f秒"%(self.outcome, backend, model, job["elapsed_ms"]/1000)
         self.status_var.set(status if backend == "本地" else status + " · 估算%.4f元"%cost)
         if job.get("restored"):self.status_var.set("已保存的历史结果 · "+self.status_var.get())
         text=job["summary"]
@@ -104,7 +132,7 @@ class AnalysisPanel(ttk.Frame):
         if proposal and proposal["evidence"]:text+="\n\n观察依据：\n"+"\n".join(proposal["evidence"])
         if job["sources"]:
             cited=set(proposal["citations"] if proposal else [])
-            text+="\n\n本次检索资料（只有标注已引用的条目被模型引用）：\n"
+            text+="\n\n本次检索资料（标注已引用的条目是当前首步的依据）：\n"
             for source in job["sources"]:
                 text+="[%s] %s%s\n%s\n%s\n\n"%(source["id"],source["title"]," · 已引用" if source["id"] in cited else "",source["source"],source["text"])
         if job.get("storage_warning"):text+="\n"+job["storage_warning"]

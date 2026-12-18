@@ -125,6 +125,23 @@ class DecisionKnowledgeTests(unittest.TestCase):
         self.assertIn("未说明计数", build_kb.power_block(sample))
         self.assertNotIn("未说明计数", build_kb.power_block(dict(sample, description="某生物的能力。抽牌。")))
 
+    def test_ringing_has_a_fixed_play_limit_without_a_counter(self):
+        self.payload["player"]["statuses"] = [dict(name="昏眩", amount=None)]
+        texts = {s["title"]: s["text"] for s in self.service._sources(self.payload)}
+        self.assertIn("本回合你只能打出1张牌", texts["【昏眩】RINGING"])
+        self.assertIn("RINGING", build_kb.POWERS_KEEP)
+        self.assertIsNone(self.payload["player"]["statuses"][0]["amount"])
+
+    def test_stun_threshold_is_read_from_the_icon_not_the_monster(self):
+        self.payload["enemies"][0]["statuses"] = [dict(name="横冲直撞", amount=72)]
+        texts = {s["title"]: s["text"] for s in self.service._sources(self.payload)}
+        rule = texts["【横冲直撞】PLOW"]
+        self.assertIn("首次降至图标所示数值或更低", rule)
+        self.assertIn("失去所有力量", rule)
+        self.assertNotIn("72", rule)
+        self.assertNotIn("150", rule)
+        self.assertIn("PLOW", build_kb.POWERS_KEEP)
+
     def test_signed_counter_requires_direction_and_magnitude_in_source(self):
         raw = dict(id="TEST", name="测试", stack_type="Counter",
                    description="增加属性值[blue][/blue]点。",

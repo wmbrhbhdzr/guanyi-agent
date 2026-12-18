@@ -10,11 +10,14 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw
 
 from .profiles import ROOT
 from .schema import load_unique_json
 from .sts2_intents import ICON_LABELS, intent_parts
+from .sts2_stun import intent_crop as _intent_crop, stun_icon
+from .sts2_sleep import sleep_icon
+from .sts2_summon import summon_shape
 from .template_cache import gallery_variants
 
 
@@ -721,11 +724,27 @@ def _ensure_intent_boxes(frame, matches):
                 )
                 if cand_box[2] > cand_box[0] and cand_box[3] > cand_box[1]:
                     if extend:
-                        # Extend only a clipped coloured icon at the top edge, not the adjacent column.
+                        # Extend clipped icons within this enemy's column.
                         x0, y0, x1, y1 = cand_box
-                        edge = rgb_frame[round(y0/sy):round(y0/sy)+3, round(x0/sx):round(x1/sx)]
-                        if ((edge.max(2) > 145) & (np.ptp(edge, axis=2) > 50)).sum() >= 12:
-                            cand_box = (x0, max(round(top*sy), y0-round(.05*height*sy)), x1, y1)
+                        patch = rgb_frame[round(y0/sy):round(y1/sy), round(x0/sx):round(x1/sx)]
+                        vivid = (patch.max(2) > 145) & (np.ptp(patch, axis=2) > 50)
+                        if vivid[:3].sum() >= 12:
+                            y0 = max(round(top*sy), y0-round(.05*height*sy))
+                        # A wide sprite can put the symbol on a side edge.
+                        # Ignore the body below and keep the original crop intact.
+                        above = vivid[:2*len(vivid)//3]
+                        third = above.shape[1]//3
+                        wider_left = max(round(left*sx), x0-round(.09*height*sx))
+                        # An icon near the left edge can have a neighbouring
+                        # sword or digits entirely outside the nominal crop.
+                        edge = max(3, round(.10 * above.shape[1]))
+                        strip = rgb_frame[round(y0/sy):round(y1/sy), round(wider_left/sx):round(x0/sx)+3]
+                        if ((above[:, :3].sum() >= 12 and not above[:, third:].any())
+                                or (above[:, :edge].sum() >= 12 and (strip.min(2) > 180).sum() >= 6)):
+                            x0 = wider_left
+                        elif above[:, -3:].sum() >= 12 and not above[:, :2*third].any():
+                            x1 = min(round(right*sx), x1+round(.09*height*sx))
+                        cand_box = (x0, y0, x1, y1)
                     row["intent_source_box"] = cand_box
                     box = cand_box
             elif rgb_frame is not None:
@@ -800,8 +819,18 @@ def _analyze_intent_crop(contained_crop, *, anchored=False, check_arrows=False):
     return True, white_digits, is_blank, down
 
 
-def _intent_crop(image, row):
-    return ImageOps.contain(image.crop(row["intent_source_box"]), (310, 142), Image.Resampling.LANCZOS)
+_SLEEP_HINT = "若只有一大一小两个金色Z，睡眠符号本身就是意图，intent填睡眠，伤害和次数都填null。"
+_SUMMON_HINT = ('若只有一张紫色小脸，两眼向内倾斜，这是召唤图标。下方怪物身体不算图标。'
+                '没有红剑和白字时，填 "intent":"召唤","intent_damage":null,"intent_hits":null。')
+
+
+def _summon_candidate(crop, row):
+    # The bottom of the crop can contain a red sprite. Check the icon band
+    # itself for adjacent symbols, independently of the full crop's red flag.
+    if (not row.get("candidate") or row.get("intent_locator") or row.get("post_candidate")
+            or row["candidate"].get("identity_only") or row.get("conflict")):
+        return None
+    return summon_shape(crop)
 
 
 def intent_detail(frame, matches):
@@ -818,11 +847,26 @@ def intent_detail(frame, matches):
             draw.text((4,144*i+45), f'E{row["index"]+1}', fill="black", font_size=20)
     data = io.BytesIO()
     panel.save(data, format="PNG")
-    return [{"type":"text","text":"同帧敌人头顶的意图放大图。E1 起按全图从左到右逐格独立核对，每格只填对应的 enemies[i]，不得把相邻敌人的意图复制过来："
+    single = (len(rows) == len(matches["rows"]) == 1 and rows[0].get("index") == 0
+              and matches.get("alignment") != "ambiguous")
+    face = _summon_candidate(crop, rows[0]) if single else None
+    if face:
+        rows[0]["intent_hint"] = face
+        prompt = _hint_lines({face: ["1"]})
+    elif (single and rows[0].get("candidate")
+            and not rows[0].get("intent_locator") and not rows[0].get("post_candidate")
+            and not rows[0]["candidate"].get("identity_only") and not rows[0].get("conflict")
+            and sleep_icon(crop) and not _analyze_intent_crop(crop, check_arrows=True)[0]):
+        # Don't prime the reader with unrelated swords and escape arrows.
+        rows[0]["intent_hint"] = "sleep"
+        prompt = _hint_lines({"sleep": ["1"]})
+    else:
+        prompt = ("同帧敌人头顶的意图放大图。E1 起按全图从左到右逐格独立核对，每格只填对应的 enemies[i]，不得把相邻敌人的意图复制过来："
              "若格内并排显示多个意图图标，必须从左到右用“+”合写进 intent（如红剑配数字加橙色卡牌图标写“攻击+卡牌减益”，红剑加盾牌写“攻击+防守”）；"
              "格内有直斜向红剑及白色数字时含“攻击”，D×N 填 intent_damage=D、intent_hits=N，单个白色数字 D 填 intent_damage=D、intent_hits=1；"
              "格内若是红色打圈弯箭头，或其从尾到头渐显动画中途的半截红色弧线/形似“6”的红色圆环（周围无任何白色数字），这是“懦弱（逃跑）”而非攻击，记 intent=\"逃跑\"，intent_damage=null，intent_hits=null；"
-             "格内只有青蓝色向上箭头（无红剑、无数字）时记 intent=\"增益\"，intent_damage=null，intent_hits=null。"},
+             "格内只有青蓝色向上箭头（无红剑、无数字）时记 intent=\"增益\"，intent_damage=null，intent_hits=null。")
+    return [{"type": "text", "text": prompt},
             {"type":"image_url","image_url":{"url":"data:image/png;base64,"+base64.b64encode(data.getvalue()).decode("ascii")}}]
 
 
@@ -917,7 +961,13 @@ def intent_hint(frame, matches):
             red, white, blank, down = _analyze_intent_crop(crop, check_arrows=True)
             if blank:
                 continue
-            if _possible_card_count(crop, red, white, allow_mixed=True):
+            if not red and not row.get("intent_locator") and stun_icon(crop):
+                shape = "stun"
+            elif not red and not row.get("intent_locator") and sleep_icon(crop):
+                shape = "sleep"
+            elif (face := _summon_candidate(crop, row)):
+                shape = face
+            elif _possible_card_count(crop, red, white, allow_mixed=True):
                 shape = "card_count"
             elif down and not white:
                 shape = "down_arrow"
@@ -927,9 +977,15 @@ def intent_hint(frame, matches):
                 continue
             row["intent_hint"] = shape
             groups.setdefault(shape, []).append(str(row["index"] + 1))
-    if not groups:
-        return ""
+    return _hint_lines(groups) if groups else ""
+
+
+def _hint_lines(groups):
     checks = {
+        "stun": "若只有两颗黄色五角星和浅色弧线，记眩晕，伤害和次数都填null。星星不是数字。",
+        "sleep": _SLEEP_HINT,
+        "summon": _SUMMON_HINT,
+        "summon_mixed": "若有双眼向内倾斜的紫色小脸，记召唤。另有红剑和白字时保留攻击和数字，按顺序用+合写。",
         "card_count": "若是紫色竖卡片，左下白字N是张数，intent写添加状态牌×N，张数不清只写添加状态牌。不是伤害或次数。",
         "down_arrow": "若是红色直向下箭头，记减益，不是逃跑。",
         "loop": "若是无白字的红色打圈弯箭头，记逃跑，不是卡牌。",
@@ -940,6 +996,41 @@ def intent_hint(frame, matches):
     return "\n".join(lines)
 
 
+_STARS = (r"(?:两颗|双|两个|一对)?(?:黄色?|金色?)?(?:五角星|星星|星形|星型|星状|星)"
+          r"(?:(?:和|与|带|加)(?:弯箭头|弧线|圆弧|弯曲箭头))?(?:图标|符号)?")
+_STAR_DESCRIPTION = re.compile(_STARS + r"(?:[，,]\s*(?:减益|眩晕))?")
+_UNKNOWN_STARS = re.compile(r"(?:敌人)?头顶" + _STARS + r"(?:意图)?的?(?:具体)?(?:意图|效果|意图效果)(?:未知|不明|不确定)。?")
+
+
+_SLEEP_DESCRIPTION = re.compile(r"(?:金色?|黄色?)?(?:[Zz]{1,3}字?(?:睡眠|沉睡)?|沉睡|睡眠)(?:图标|符号)?")
+_UNKNOWN_SLEEP = re.compile(r"(?:敌人)?头顶(?:仅见|为)(?:[Zz]{1,3})?(?:睡眠|沉睡)(?:符号|图标)"
+                            r"[，,]无明确意图图标(?:[，,]intent留null)?。?")
+_PURPLE_FACE = r"紫色?(?:(?:小?恶魔|小?怪物|小)?脸(?:形|型)?)?(?:图标|符号)?"
+_SUMMON_DESCRIPTION = re.compile(_PURPLE_FACE + r"(?:[，,]\s*(?:减益|召唤))?|减益")
+_UNKNOWN_SUMMON = re.compile(r"(?:敌人)?头顶" + _PURPLE_FACE + r"的?(?:具体)?(?:意图|效果)"
+                             r"(?:未显示|未知|不明|不确定)(?:[，,]仅记录可见图形)?。?")
+
+
+def clear_resolved_icon_notes(observation, matches):
+    """A group note is obsolete only when every row has matching, unambiguous evidence."""
+    rows, enemies = matches["rows"], observation.get("enemies") or []
+    if (not enemies or observation.get("scene") != "combat" or observation.get("tooltips")
+            or len(rows) != len(enemies) or matches.get("alignment") == "ambiguous"):
+        return
+    shape = rows[0].get("intent_hint")
+    unresolved = {"stun": _UNKNOWN_STARS, "sleep": _UNKNOWN_SLEEP, "summon": _UNKNOWN_SUMMON}.get(shape)
+    if not unresolved:
+        return
+    for i, (row, enemy) in enumerate(zip(rows, enemies)):
+        if (row.get("index") != i or row.get("intent_hint") != shape or not row.get("applied")
+                or row.get("conflict") or row.get("intent_locator") or row.get("post_candidate")
+                or (row.get("candidate") or {}).get("identity_only")
+                or enemy.get("intent") != ICON_LABELS[shape] or enemy.get("intent_damage") is not None
+                or enemy.get("intent_hits") is not None):
+            return
+    observation["uncertainties"] = [n for n in observation["uncertainties"] if not unresolved.fullmatch(n)]
+
+
 def check_first_pass_intents(frame, observation, matches):
     """Check a single-pass answer against its own pixels, never infer a number."""
     rows, enemies = matches.get("rows") or [], observation.get("enemies") or []
@@ -947,12 +1038,13 @@ def check_first_pass_intents(frame, observation, matches):
             or matches.get("alignment") == "ambiguous" or len(rows) != len(enemies)
             or any(row["index"] != i for i, row in enumerate(rows))):
         return []
-    arrows = []
+    candidates = []
     for row, enemy in zip(rows, enemies):
         text = (enemy.get("intent") or "").strip()
-        if not text or not row.get("intent_source_box") or row.get("conflict"):
-            continue
         hint = row.get("intent_hint")
+        if ((not text and hint not in ("stun", "sleep", "summon"))
+                or not row.get("intent_source_box") or row.get("conflict")):
+            continue
         numbered = enemy.get("intent_damage") is not None or enemy.get("intent_hits") is not None
         # A locator or colour candidate alone warrants a question, not a correction.
         if hint == "card_count":
@@ -966,21 +1058,50 @@ def check_first_pass_intents(frame, observation, matches):
         if (numbered or not row.get("applied") or row.get("post_candidate") or row.get("intent_locator")
                 or (row.get("candidate") or {}).get("identity_only")):
             continue
-        # Only an entire shape-only answer qualifies. Keep existing labels and
-        # compound descriptions verbatim.
+        # A single icon description can carry a guessed category. Never
+        # collapse a compound icon, independent label or attack reading.
         if hint == "down_arrow" and re.fullmatch(r"红色?向下箭头", text):
-            arrows.append((row, enemy, "down_arrow", "减益"))
+            candidates.append((row, enemy, "down_arrow", "减益"))
         elif hint is None and re.fullmatch(r"青?蓝色?向上箭头", text):
-            arrows.append((row, enemy, "up_arrow", "增益"))
-    if not arrows:
+            candidates.append((row, enemy, "up_arrow", "增益"))
+        elif hint == "stun" and (not text or _STAR_DESCRIPTION.fullmatch(text)):
+            candidates.append((row, enemy, "stun", "眩晕"))
+        elif hint == "sleep" and text != "睡眠" and (not text or _SLEEP_DESCRIPTION.fullmatch(text)):
+            candidates.append((row, enemy, "sleep", "睡眠"))
+        elif hint == "summon" and (not text or _SUMMON_DESCRIPTION.fullmatch(text)):
+            candidates.append((row, enemy, "summon", "召唤"))
+        elif hint == "summon_mixed" and text in ("召唤", "减益"):
+            candidates.append((row, enemy, "summon_mixed", None))
+    if not candidates:
         return []
     changes = []
     with frame.native_image() as image:
-        for row, enemy, shape, label in arrows:
-            if not _single_icon_shape(_intent_crop(image, row), shape, above_sprite=True):
-                continue
-            changes.append({"field": f"enemies[{row['index']}].intent", "previous": enemy["intent"],
-                            "reason": "初读仅描述箭头，原图同一血条上方确认单个同色同向箭头，无并排图标或数字"})
+        for row, enemy, shape, label in candidates:
+            crop = _intent_crop(image, row)
+            if shape == "stun":
+                if not stun_icon(crop):
+                    continue
+                reason = "同帧头顶有两颗黄色五角星和配对弧线，无并排图标或数字，核对为眩晕"
+            elif shape == "sleep":
+                if not sleep_icon(crop):
+                    continue
+                reason = "同帧头顶有一大一小两个金色Z，无并排图标或数字，核对为睡眠"
+            elif shape == "summon":
+                if _summon_candidate(crop, row) != "summon":
+                    continue
+                reason = "同帧头顶有紫色小脸和向内倾斜的双眼，无并排图标或数字，核对为召唤"
+            elif shape == "summon_mixed":
+                red, white, _, _ = _analyze_intent_crop(crop, check_arrows=True)
+                if not red or white < MIN_WHITE_PIXELS or _summon_candidate(crop, row) != "summon_mixed":
+                    continue
+                reason = "紫色小脸旁另有红色图形和白字，初读未记录攻击，请核对并排意图和数字"
+                row["intent_warning"] = reason
+            else:
+                if not _single_icon_shape(crop, shape, above_sprite=True):
+                    continue
+                reason = "初读仅描述箭头，原图同一血条上方确认单个同色同向箭头，无并排图标或数字"
+            changes.append({"field": f"enemies[{row['index']}].intent", "previous": enemy.get("intent"),
+                            "reason": reason})
             enemy["intent"] = label
     return changes
 
@@ -1010,6 +1131,7 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
 
     crop_stats = {}
     card_rows, arrows, compound = [], [], []
+    stars, sleeping, summons, mixed_faces = [], [], [], []
     conflicts = []
     disputed = {}
     confirmed_icon = False
@@ -1033,11 +1155,27 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
                 "red_icon": has_red,
                 "white_digit_pixels": white_digits,
             }
+            if (not has_red and matches.get("alignment") != "ambiguous" and not row.get("conflict")
+                    and not row.get("intent_locator") and not observation.get("tooltips")):
+                if stun_icon(crop):
+                    row["intent_hint"] = "stun"
+                    stars.append(key)
+                elif (0 <= idx < len(rows) and rows[idx] is row and not row.get("post_candidate")
+                      and not (row.get("candidate") or {}).get("identity_only") and sleep_icon(crop)):
+                    row["intent_hint"] = "sleep"
+                    sleeping.append(key)
+            if (matches.get("alignment") != "ambiguous" and not observation.get("tooltips")
+                    and 0 <= idx < len(rows) and rows[idx] is row and (face := _summon_candidate(crop, row))):
+                row["intent_hint"] = face
+                if face == "summon" and not white_digits:
+                    summons.append(key)
+                else:
+                    mixed_faces.append(key)
             if down:
                 items[key]["down_arrow_candidate"] = True
                 if white_digits >= MIN_WHITE_PIXELS:
                     compound.append(key)
-            if check_escape and not is_blank:
+            if check_escape and not is_blank and key not in summons and key not in mixed_faces:
                 if has_red and white_digits < MIN_WHITE_PIXELS:
                     arrows.append(key)
                 elif _possible_card_count(crop, has_red, white_digits):
@@ -1049,6 +1187,8 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
                 # This row has no initial intent reading to cross-check against.
                 conflicts.append(key)
                 disputed[key] = "unresolved_recovered_icon_with_digits"
+            elif key in mixed_faces and has_red and white_digits >= MIN_WHITE_PIXELS and not has_attack:
+                disputed[key] = "unresolved_summon_with_digits"
             elif (check_escape and has_red and white_digits >= MIN_WHITE_PIXELS
                   and ("逃跑" in intent or "懦弱" in intent)):
                 items[key]["escape_conflict"] = True
@@ -1061,7 +1201,10 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
             if (verify_icon and not down and len(rows) == 1 and row.get("applied") and not row.get("conflict")
                     and not row.get("post_candidate")
                     and not row.get("intent_locator") and matches.get("alignment") != "ambiguous"
-                    and _confirms_single_icon(crop, items[key]["first_pass"], crop_stats[key])):
+                    and (_confirms_single_icon(crop, items[key]["first_pass"], crop_stats[key])
+                         or (key in summons and items[key]["first_pass"] == ["召唤", None, None])
+                         or (key in sleeping and items[key]["first_pass"] == ["睡眠", None, None]
+                             and not white_digits and not (row.get("candidate") or {}).get("identity_only")))):
                 confirmed_icon = True
                 items[key]["resolved"] = items[key]["first_pass"][:]
         buf = io.BytesIO()
@@ -1114,7 +1257,8 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
             ),
         },
     ]
-    if matches.get("anchored") or card_rows or (matches.get("aligned_rows") and len(rows) > 1):
+    sword_text = any(item["red_icon"] and item["white_digit_pixels"] >= MIN_WHITE_PIXELS for item in items.values())
+    if matches.get("anchored") or card_rows or (matches.get("aligned_rows") and (len(rows) > 1 or sword_text)):
         number_label = "白字" if card_rows else "攻击数字"
         content[-1]["text"] = (
             "逐行抄右侧的所有意图图标，按从左到右顺序，不要抄角色身体。先找白字。"
@@ -1124,6 +1268,18 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
             "橙色卡牌 card_debuff，Z字 sleep，眩晕 stun。只有无数字的红色打圈弯箭头才是 escape。"
             "其余图标 other 并填 label，看不清填 []。"
         )
+    if stars:
+        content[-1]["text"] += (f"核对{'、'.join(stars)}：若只有两颗黄色五角星和浅色弧线，"
+                                '填 icons=["stun"]，raw_text=null。星星不是数字。')
+    if sleeping:
+        content[-1]["text"] += (f"核对{'、'.join(sleeping)}：若只有一大一小两个金色Z，"
+                                '填 icons=["sleep"]，raw_text=null。')
+    if summons:
+        content[-1]["text"] += (f"核对{'、'.join(summons)}：若只有紫色小脸、两只深色眼睛向内倾斜，"
+                                '填 icons=["summon"]，raw_text=null。忽略下方的角色身体。')
+    if mixed_faces:
+        content[-1]["text"] += (f"核对{'、'.join(mixed_faces)}：双眼向内倾斜的紫色小脸是 summon。"
+                                '若红剑和小脸并排，按顺序填入 attack 和 summon，raw_text 抄红剑旁的白字。')
     if card_rows:
         content[-1]["text"] += (f"重点看{'、'.join(card_rows)}：紫色竖卡片配白字是 status_card，"
                                 "raw_text 只抄卡片左下角的张数。无红剑不要写 attack。")
@@ -1138,7 +1294,10 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
     if compound:
         content[-1]["text"] += (f"核对{'、'.join(compound)}：红剑和红色向下箭头是两个图标，"
                                 '若两者并排，写 ["attack","debuff"]，只抄剑旁白字。')
+    # Keep the existing grammar for unrelated rows and crops.
     known = {"enum": list(ICON_LABELS)}
+    if not summons and not mixed_faces:
+        known["enum"].remove("summon")
     if card_rows:
         known["enum"].append("status_card")
     any_icon = {"enum": [*known["enum"], "other"]}
@@ -1234,7 +1393,7 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
         for icon in icons:
             if icon == "attack":
                 if has_red and white_digits < MIN_WHITE_PIXELS:
-                    if check_escape or matches.get("anchored"):
+                    if check_escape or matches.get("anchored") or key in summons:
                         items[key]["pixel_guard"] = "rejected_digitless_attack"
                         continue
                     parts.append("逃跑")
@@ -1259,12 +1418,25 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
             elif icon == "other":
                 if label:
                     parts.append(label)
+            elif icon == "summon" and key not in summons and key not in mixed_faces:
+                # The schema is shared across rows. A neighbour's face cannot
+                # substantiate a new summon here. Retain independent readings.
+                items[key]["pixel_guard"] = "unconfirmed_summon"
             elif icon in ICON_LABELS:
                 parts.append(ICON_LABELS[icon])
 
         # White pixels flag a conflict; they do not identify the icon or read its value.
         disputed_escape = check_escape and has_red and white_digits >= MIN_WHITE_PIXELS and "escape" in icons
-        if disputed_count:
+        missing_sword = key in mixed_faces and not readable_attack
+        if ((missing_sword or icons in (["stun"], ["sleep"], ["summon"]))
+                and has_red and white_digits >= MIN_WHITE_PIXELS):
+            # A neighbouring icon hint is not evidence against this row's sword.
+            # Keep an independently transcribed attack, otherwise ask for review.
+            if not any(p["kind"] == "attack" for p in intent_parts(enemy)):
+                enemy.update(intent=None, intent_damage=None, intent_hits=None)
+            items[key]["pixel_guard"] = ("unresolved_summon_with_digits" if missing_sword
+                                         else icons[0] + "_conflicts_with_sword")
+        elif disputed_count:
             enemy.update(intent=None, intent_damage=None, intent_hits=None)
             items[key]["pixel_guard"] = "unresolved_card_or_attack"
         elif items[key].get("down_arrow_candidate") and ("escape" in icons or not parts):
@@ -1284,7 +1456,7 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
         elif white_digits < MIN_WHITE_PIXELS and (
             enemy.get("intent_damage") is not None or any(p["kind"] == "attack" for p in intent_parts(enemy))
         ):
-            if has_red and not check_escape and not matches.get("anchored"):
+            if has_red and not check_escape and not matches.get("anchored") and key not in summons:
                 enemy["intent"] = "逃跑"
                 items[key]["pixel_guard"] = "red_icon_without_digits->escape"
             else:
@@ -1293,6 +1465,22 @@ def read_enemy_intents(frame, observation, matches, client, deadline, cancel, fo
             enemy["intent_damage"] = None
             enemy["intent_hits"] = None
 
+        shape = None
+        if key in stars:
+            shape, description = "stun", _STAR_DESCRIPTION
+        elif key in sleeping:
+            shape, description = "sleep", _SLEEP_DESCRIPTION
+        elif key in summons:
+            shape, description = "summon", _SUMMON_DESCRIPTION
+        if (shape and not disputed_count and len(icons) <= 1
+                and row.get("applied") and not row.get("post_candidate")
+                and not (row.get("candidate") or {}).get("identity_only")
+                and enemy.get("intent_damage") is None and enemy.get("intent_hits") is None
+                and (not enemy.get("intent") or (enemy["intent"] != ICON_LABELS[shape]
+                                                and description.fullmatch(enemy["intent"])))):
+            # Only replace an unresolved reading after the digit guard ran.
+            enemy["intent"] = ICON_LABELS[shape]
+            items[key]["shape_check"] = shape
         after = (enemy.get("intent"), enemy.get("intent_damage"), enemy.get("intent_hits"))
         items[key]["resolved"] = list(after)
         if after != before:

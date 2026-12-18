@@ -1,11 +1,23 @@
-"""Conditional, single-hit calculations for reviewed STS2 observations only."""
+"""Conditional, single-hit calculations from the current STS2 observation."""
 
 import re
+
+from .sts2_tactics import effect_text
 
 
 # Only these effects have been checked for a fixed, single hit with no other
 # damage triggers. Never infer that a card is single-hit from its first number.
-_SINGLE_HITS = {"ANGER", "STRIKE_IRONCLAD"}
+_SINGLE_HITS = {"ANGER", "STRIKE_IRONCLAD", "ASHEN_STRIKE"}
+PILE_HIT = re.compile(r"造成(\d+)点伤害。你的消耗牌堆中每有一张牌，伤害增加(\d+)。")
+
+
+def slow_damage(value, percent, resolved=0):
+    """The red HUD counter already shows percent, e.g. 10 after one play."""
+    return value * (100 + percent + 10 * resolved) / 100
+
+
+def valid_slow(percent):
+    return type(percent) is int and percent >= 0 and percent % 10 == 0
 
 
 def _statuses(owner, understood):
@@ -36,20 +48,28 @@ def estimate_hit(payload, card_index, target_index, rule, sources):
     # Do not assume an order for block, caps and other modifiers.
     if not enemy.get("name") or enemy.get("block") != 0:
         return None
-    player = _statuses(payload["player"], {"力量", "势不可当", "薪火之源"})
-    target = _statuses(enemy, {"难以杀灭", "力量"})
+    player = _statuses(payload["player"], {"力量", "势不可当", "薪火之源", "荆棘", "昏眩"})
+    target = _statuses(enemy, {"难以杀灭", "力量", "缓慢", "虚弱"})
     if player is None or target is None:
         return None
 
     # Bind to this request's actual knowledge chunks, never a fixed K number.
     by_title = {s.get("title"): s for s in sources}
     source = by_title.get(f'【{rule["name"]}】{rule["id"]}', {})
-    field = "升级后" if upgraded else "效果"
-    match = re.search(rf"^- {field}：造成([0-9]{{1,4}})点伤害。(?: 将一张此牌的复制品加入你的弃牌堆。)?$",
-                      source.get("text", ""), re.M)
-    if not match:
-        return None
-    base = int(match[1])
+    line = effect_text(card, source.get("text", "")).replace(" ", "")
+    detail = {}
+    if rule["id"] == "ASHEN_STRIKE":
+        count = payload["player"].get("exhaust_count")
+        match = PILE_HIT.fullmatch(line)
+        if not match or type(count) is not int or count < 0:
+            return None
+        detail.update(printed=int(match[1]), per_exhaust=int(match[2]), exhaust_count=count)
+        base = int(match[1]) + count * int(match[2])
+    else:
+        match = re.fullmatch(r"造成([0-9]{1,4})点伤害。(?:将一张此牌的复制品加入你的弃牌堆。)?", line)
+        if not match:
+            return None
+        base = int(match[1])
     required = {source["id"]}
     strength = player.get("力量", 0)
     if "力量" in player:
@@ -71,17 +91,32 @@ def estimate_hit(payload, card_index, target_index, rule, sources):
         required.add(source["id"])
 
     before_cap = base + strength
+    if "缓慢" in target:
+        percent = target["缓慢"]
+        source = by_title.get("【缓慢】SLOW", {})
+        if (not valid_slow(percent)
+                or "- 效果：你在本回合内每打出一张牌，该敌人本回合从攻击牌中受到的伤害增加10%。"
+                not in source.get("text", "").splitlines()):
+            return None
+        detail["slow_percent"] = percent
+        before_cap = int(slow_damage(before_cap, percent))
+        required.add(source["id"])
     damage = min(before_cap, cap) if cap is not None else before_cap
     hp = enemy["hp"]
     loss = min(damage, hp)
     citations = [s["id"] for s in sources if s["id"] in required]
-    return {"card_index": card_index, "target_index": target_index, "citations": citations,
+    return {**detail, "card_index": card_index, "target_index": target_index, "citations": citations,
             "base": base, "player_strength": strength, "before_cap": before_cap, "cap": cap,
             "damage": damage, "block": enemy["block"], "hp_before": hp, "hp_loss": loss, "hp_after": hp - loss}
 
 
 def calculation(hit):
-    text = "基础{base}＋玩家力量{player_strength}＝{before_cap}".format(**hit)
+    text = ("牌面{printed}＋消耗牌堆{exhaust_count}张×{per_exhaust}＝{base}".format(**hit)
+            if "exhaust_count" in hit else f"基础{hit['base']}")
+    if "exhaust_count" not in hit or hit["player_strength"]:
+        text += f"＋玩家力量{hit['player_strength']}＝{hit['base'] + hit['player_strength']}"
+    if "slow_percent" in hit:
+        text += "，缓慢加成{slow_percent}%，取整后{before_cap}".format(**hit)
     if hit["cap"] is not None:
         text += "，难以杀灭上限{cap}，单次伤害{damage}".format(**hit)
     return text + "；目标格挡{block}，现有{hp_before} HP，损失{hp_loss} HP，剩余{hp_after} HP。".format(**hit)
@@ -112,19 +147,27 @@ def check_untargeted_reason(proposal):
     return []
 
 
-def check_hit_reason(proposal, hit):
+def check_hit_reason(proposal, hit, card_name):
     errors = []
     reason = proposal["reason"].strip()
+    checked_reason = None
     if hit is not None:
         missing = [ref for ref in hit["citations"] if ref not in proposal["citations"]]
         if missing:
             errors.append("单次伤害依据缺少引用：" + "、".join(missing))
         if reason == calculation(hit):
             reason = ""
+        elif match := re.search(r"造成\s*(\d+)\s*点伤害[。！.!]?$", reason):
+            # Verify one direct hit, never the printed base or the HP lost.
+            # Still check the rest of the explanation and every caution.
+            prefix = reason[:match.start()].rstrip()
+            if match[1] == str(hit["damage"]) and (not prefix or prefix.endswith(card_name)):
+                reason = prefix
+                checked_reason = f"按可见状态估算，{card_name}造成{hit['damage']}点伤害。"
         elif hit["hp_after"] == 0:
             # A tactical goal is reasonable here, not a guarantee of a kill.
             reason = re.sub(r"(?:优先|尝试|争取|有望)(?:击杀|斩杀)", "", reason)
     if any(_OUTCOME.search(text) for text in [reason, *proposal["cautions"]]):
         errors.append("理由含无法核对的伤害或斩杀推断，请以分步估算为准" if hit else
                       "升级、状态、格挡或规则依据不足，不能确认伤害或斩杀")
-    return errors
+    return errors, checked_reason

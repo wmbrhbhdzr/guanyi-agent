@@ -132,6 +132,7 @@ class GuanyiApp(tk.Tk):
                                        sessions=self.service,on_record_saved=self.on_integrated_record,
                                        on_report=lambda run_id:self.on_integrated_report(run_id))
         self.nb.add(self.vision_panel, text="游戏画面识别")
+        self.run_var.trace_add("write", lambda *_: self.vision_panel.run_changed())
         for parent, title, description in [
             (self.tab_task, "记录一次决策", "填写局面，查看规则建议，再记录你实际采取的操作。"),
             (self.tab_list, "回看对局记录", "逐回合查看建议、实际操作与结果。"),

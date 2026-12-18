@@ -12,11 +12,14 @@ import uuid
 from pathlib import Path
 
 from ..agent.runtime import wait_call
+from ..capture import CaptureError
 from ..ai.llm_client import LlmClient
 from ..ai.llamacpp import LlamaCppTextClient
 from ..analysis import config
 from ..analysis.sts2 import (CARD_SECTION, STATUS_SECTION, Sts2AnalysisAdapter, hit_summary,
                              parse_proposal, proposal_summary, tactical_summary)
+from ..analysis.sts2_turn import build_turn, remaining_turn, turn_lines, turn_options, wait_reason
+from ..analysis.sts2_growth import hand_hypothesis, hand_note
 from ..core.errors import ValidationError, StorageError
 from ..knowledge.sts2_cards import REVISION, card_block, lookup
 from ..vision.images import prepare_image
@@ -38,11 +41,21 @@ class AnalysisService:
         if not math.isfinite(timeout_s) or timeout_s<=0: raise ValueError("分析等待时间必须大于0")
         self._jobs={}; self._lock=threading.RLock();self._cancels={}
 
-    def start(self, observation_id, backend="cloud"):
+    def start(self, observation_id, backend="cloud", *, automatic=False):
         if backend not in ("local", "cloud"):
             raise ValidationError("请选择本地或云端分析")
         client = self.local_client if backend == "local" else self.client
-        confirmed=self.observations.confirmed_input(observation_id)
+        if automatic:
+            confirmed = self.observations.automatic_input(observation_id)
+            hold = Sts2AnalysisAdapter().automatic_hold(confirmed["payload"])
+            if hold:
+                raise ValidationError(hold)
+        else:
+            confirmed = self.observations.confirmed_input(observation_id)
+        if backend == "local" and confirmed["game"] == "sts2" and confirmed["source"]["kind"] == "window":
+            evidence = self.observations.hand_evidence(observation_id)
+            if evidence:
+                confirmed["hand_evidence"] = evidence
         with self._lock:
             if any(j["state"] in ("queued","running") and j["observation_id"]==observation_id for j in self._jobs.values()):
                 raise ValidationError("该局面已有分析任务，请等待或取消")
@@ -52,6 +65,8 @@ class AnalysisService:
                  "backend":backend, "prompt_version":config.PROMPT_VERSION,"settings":{"model":getattr(client,"model",config.MODEL),"max_tokens":getattr(client,"max_tokens",config.MAX_TOKENS),
                  "thinking":"disabled","timeout_s":self.timeout_s},"sources":[],"proposal":None,
                  "candidate":None,"summary":"","check":None,"error":None,"usage":{},"cost":{},"elapsed_ms":0}
+            if automatic:
+                job.update(automatic=True, prompt_version=config.AUTOMATIC_VERSION)
             self._jobs[job["analysis_id"]]=job
             self._cancels[job["analysis_id"]]=threading.Event()
             self._persist(job)
@@ -72,12 +87,21 @@ class AnalysisService:
             if analysis_id not in self._jobs: raise ValidationError("未找到该分析任务")
             job=self._jobs[analysis_id]
             if job["state"] in ("succeeded","abstained") and not self._current(job):
-                job.update(state="stale",proposal=None,summary="局面已重新编辑，旧建议已失效，请确认新局面后重试。")
+                job.update(state="stale",proposal=None,turn_plan=None,summary="局面已重新编辑，旧建议已失效，请确认新局面后重试。")
                 self._persist(job)
             return copy.deepcopy(job)
 
     def _current(self, job):
         try:
+            if ("hand_evidence" in job["input"] and job["state"] in ("queued", "running")
+                    and self.observations.hand_evidence(job["observation_id"]) != job["input"]["hand_evidence"]):
+                return False
+            if job.get("automatic"):
+                if job["state"] in ("queued", "running"):
+                    current = self.observations.automatic_input(job["observation_id"])
+                    return current["revision"] == job["observation_revision"]
+                current = self.observations.snapshot(job["observation_id"])
+                return current["state"] == "review" and current["revision"] == job["observation_revision"]
             current=self.observations.confirmed_input(job["observation_id"])
             return current["revision"]==job["observation_revision"]
         except ValidationError: return False
@@ -106,7 +130,7 @@ class AnalysisService:
                 if value.get("observation_id")==observation_id and value.get("observation_revision")==revision:
                     matches.append((value.get("created_at",""),path.stem))
             except (OSError,ValueError):continue
-        if not matches:raise ValidationError("该局面没有保存的分析，可点击分析下一步")
+        if not matches:raise ValidationError("该局面没有保存的分析，可点击分析本回合")
         return self.load_saved(max(matches)[1])
 
     def cancel(self, analysis_id):
@@ -124,25 +148,26 @@ class AnalysisService:
             job=self._jobs[analysis_id]
             if job["state"]=="cancelled": return copy.deepcopy(job)
             if not self._current(job):
-                state="stale"; values.update(proposal=None,summary="局面版本已变化，本次结果未采用，请确认后重新分析。")
+                state="stale"; values.update(proposal=None,turn_plan=None,summary="局面版本已变化，本次结果未采用，请确认后重新分析。")
             job.update(values,state=state,elapsed_ms=round((time.monotonic()-started)*1000,1),updated_at=timestamp())
             self._persist(job)
             return copy.deepcopy(job)
 
-    def _sources(self, payload, *, gaps=None):
+    def _sources(self, payload, *, gaps=None, automatic=False, hand_evidence=None):
         if self.retriever is None:
             from ..knowledge import Retriever
             self.retriever=Retriever(kb_dir=str(Path(__file__).resolve().parents[2]/"knowledge"))
         cards = [(c["name"].rstrip("+＋"), CARD_SECTION)
                  for c in payload["hand"] or [] if c.get("name")]
-        enemies = [(e["name"], "敌人 · 行动与出招规律")
+        enemies = [] if automatic else [(e["name"], "敌人 · 行动与出招规律")
                    for e in payload["enemies"] or [] if e.get("name")]
         statuses = [(s["name"], STATUS_SECTION)
                     for owner in [payload["player"], *(payload["enemies"] or [])]
                     for s in owner.get("statuses") or [] if s.get("name")]
         sources = []
         remaining = MAX_SOURCE_CHARS
-        for name, section in dict.fromkeys(cards + enemies + statuses):
+        past = [(c["name"], CARD_SECTION) for e in (hand_evidence or {}).get("events", []) for c in e["removed"]]
+        for name, section in dict.fromkeys(cards + enemies + statuses + past):
             if len(sources) == MAX_SOURCES:
                 if gaps is None:
                     break
@@ -185,13 +210,23 @@ class AnalysisService:
                     gaps.append({"section": section, "name": name, "reason": reason or "没有匹配的正文"})
         return sources
 
-    def _decision_context(self, confirmed, adapter):
+    def _decision_context(self, confirmed, adapter, *, automatic=False):
         payload = adapter.reviewed_payload(confirmed["payload"], confirmed.get("edits", []))
+        if automatic and payload.get("tooltips"):
+            # Unattributed overlays can contain advice from other programs.
+            # Keep the original text for review, outside the decision prompt.
+            payload = {**payload, "tooltips": [t for t in payload["tooltips"] if t["owner"] != "unknown"]}
         gaps = []
-        sources = self._sources(payload, gaps=gaps)
+        evidence = confirmed.get("hand_evidence")
+        sources = self._sources(payload, gaps=gaps, automatic=automatic, hand_evidence=evidence)
         rules = adapter.context(payload, sources)
-        return {"visual_observation": payload, "public_target_rules": rules, "knowledge": sources,
-                "tactics": adapter.tactics(payload, sources, rules)}, gaps
+        context = {"visual_observation": payload, "public_target_rules": rules, "knowledge": sources,
+                   "tactics": adapter.tactics(payload, sources, rules)}
+        hypothesis = hand_hypothesis(payload, evidence, sources)
+        if hypothesis:
+            context["tactics"]["同场推测"] = hypothesis
+        context["tactics"].update(turn_options(context))
+        return context, gaps
 
     def inspect_knowledge(self, observation_id):
         """Read-only preview, using the same confirmation gate and rules as run()."""
@@ -205,7 +240,42 @@ class AnalysisService:
                 "sources": context["knowledge"], "source_gaps": gaps,
                 "public_target_rules": context["public_target_rules"], "tactics": context["tactics"]}
 
-    def run(self, analysis_id):
+    def _remaining_plan(self, previous_id, job, context, adapter):
+        last = self.snapshot(previous_id)
+
+        def window_source(item):
+            source = item["input"]["source"]
+            capture = source.get("capture") or {}
+            return (source.get("backend"), source.get("model"), capture.get("hwnd"),
+                    capture.get("pid"), capture.get("process"))
+
+        if (not last.get("automatic") or last.get("restored") or last["state"] != "succeeded"
+                or not last.get("turn_plan") or last["backend"] != job["backend"]
+                or window_source(last) != window_source(job)
+                or last["run_id"] != job["run_id"] or last["settings"]["model"] != job["settings"]["model"]):
+            return None
+        previous = last["input"]["payload"]
+        original = {"visual_observation": previous, "knowledge": last["sources"], "tactics": last["tactics"],
+                    "public_target_rules": adapter.context(previous, last["sources"])}
+        return remaining_turn(original, last["turn_plan"], context)
+
+    def _publish(self, analysis_id, started, current_check, *, proposal=None, candidate=None, check=None, plan, summary, **metadata):
+        candidate = candidate or proposal
+        if current_check is not None and not self._cancels[analysis_id].is_set():
+            try:
+                current = current_check()
+            except (CaptureError, OSError) as exc:
+                return self._finish(analysis_id, "failed", started, candidate=candidate, check=check,
+                                    error={"code": getattr(exc, "code", "capture_failed"), "message": str(exc)},
+                                    summary="未能复核游戏窗口，本次建议已撤下。", **metadata)
+            if not current:
+                return self._finish(analysis_id, "stale", started, candidate=candidate, check=check,
+                                    hand_changed=True, summary="手牌、能量或血条已变化，未采用此前的建议。", **metadata)
+        state = "abstained" if proposal and proposal["action"] == "abstain" else "succeeded"
+        return self._finish(analysis_id, state, started, proposal=proposal, candidate=candidate, check=check,
+                            turn_plan=plan, summary=summary, **metadata)
+
+    def run(self, analysis_id, *, current_check=None, pending_plan=None):
         started=time.monotonic(); deadline=started+self.timeout_s
         with self._lock:
             job=self._jobs[analysis_id]
@@ -221,22 +291,25 @@ class AnalysisService:
             adapter=Sts2AnalysisAdapter(); missing=adapter.missing(payload)
             if missing:
                 return self._finish(analysis_id,"insufficient",started,summary="暂不分析，请补充："+"、".join(missing),missing=missing)
-            context, gaps = self._decision_context(confirmed, adapter)
+            automatic = bool(job.get("automatic"))
+            context, gaps = self._decision_context(confirmed, adapter, automatic=automatic)
             payload, sources = context["visual_observation"], context["knowledge"]
-            if not sources or (payload["hand"] and not any(s["section"] == CARD_SECTION for s in sources)):
+            if not sources or (payload["hand"] and not any(r["card_source_id"] for r in context["public_target_rules"])):
                 return self._finish(analysis_id,"insufficient",started,source_gaps=gaps,
                                     summary="资料库没有命中当前手牌，不能据此编造效果。可修改局面或转人工处理。")
             content=[{"type":"text","text":json.dumps(context,ensure_ascii=False)}]
             source=confirmed["source"]; path=source.get("image_path")
             image_status="confirmed_text_only" if local else "manual_or_unavailable"
-            if path and not local:
+            if automatic:
+                image_status = "unreviewed_text_only"
+            elif path and not local:
                 frame=prepare_image(path)
                 expected=(source.get("image") or {}).get("submitted_sha256")
                 if expected and frame.sha256!=expected:
                     return self._finish(analysis_id,"failed",started,error={"code":"image_changed","message":"原始图片已被替换，请重新采集核对"},summary="来源图片哈希不一致，未请求分析。")
                 content.append({"type":"image_url","image_url":{"url":frame.data_uri}})
                 image_status="attached"
-            messages = [{"role": "system", "content": config.system_prompt(context["tactics"])},
+            messages = [{"role": "system", "content": config.system_prompt(context["tactics"], automatic=automatic)},
                         {"role": "user", "content": content}]
             with self._lock:
                 job=self._jobs[analysis_id]
@@ -246,6 +319,15 @@ class AnalysisService:
                            image_status=image_status,input_hash=hashlib.sha256(
                     json.dumps(payload,sort_keys=True,ensure_ascii=False).encode()).hexdigest())
                 self._persist(job)
+            if automatic and pending_plan:
+                plan = self._remaining_plan(pending_plan, job, context, adapter)
+                if plan:
+                    summary = ("本帧与原建议的中间局面吻合，已按当前牌位和目标核对剩余步骤。未再请求决策模型。\n"
+                               + turn_lines(plan, payload, details=True)
+                               + "\n" + wait_reason(plan, payload) + "。等结算后再看本回合剩余操作。")
+                    return self._publish(analysis_id, started, current_check, plan=plan, summary=summary,
+                                         continued_from=pending_plan, attempts=0, model=None,
+                                         check={"ok": True, "scope": "verified_remaining_steps"})
             llm=wait_call(lambda:client.chat(messages,temperature=0,thinking={"type":"disabled"},
                     max_tokens=job["settings"]["max_tokens"],timeout=self.timeout_s,deadline=deadline,cancel=self._cancels[analysis_id]),deadline-time.monotonic())
             # Do not mutate terminal/cancelled jobs even if a request eventually returns.
@@ -271,19 +353,80 @@ class AnalysisService:
                 return self._finish(analysis_id,"failed",started,error={"code":"invalid_proposal","message":str(exc)},
                                     summary="分析返回格式不符合要求，未采用建议。",**metadata)
             check=adapter.check(proposal,payload,sources,tactics=context["tactics"])
-            notes = hit_summary(check)
+            plan = build_turn(context, proposal) if check["ok"] else None
+            candidate = proposal
+            if plan and plan.get("order_check") and any(
+                    plan["steps"][0][k] != proposal[k] for k in ("card_index", "target_index")):
+                # A new opener needs its own references and check. Never show
+                # the original hit calculation or rationale for a different card.
+                metadata["candidate_check"] = check
+                proposal = adapter.reordered_opener(plan, sources, context["public_target_rules"])
+                check = adapter.check(proposal, payload, sources, tactics=context["tactics"])
+            notes = hit_summary(check) + hand_note(context["tactics"].get("同场推测"))
             if check["basic_ok"]:
                 notes += tactical_summary(payload, context["tactics"], sources, check["reason_check"]["estimate"],
                                           selected=proposal["card_index"])
             if not check["ok"]:
                 prefix = "动作通过基础检查，但理由未通过核对：" if check["basic_ok"] else "建议未通过程序检查："
-                return self._finish(analysis_id,"blocked",started,candidate=proposal,check=check,proposal=None,
+                return self._finish(analysis_id,"blocked",started,candidate=candidate,check=check,proposal=None,
                     summary=prefix+"；".join(check["errors"])+notes,**metadata)
-            summary = proposal_summary(proposal, payload) + notes
-            warnings = check["warnings"] + proposal["cautions"]
-            summary += "\n\n提醒：" + "；".join(note.rstrip("。") for note in warnings) + "。"
-            return self._finish(analysis_id,"abstained" if proposal["action"]=="abstain" else "succeeded",started,
-                                proposal=proposal,candidate=proposal,check=check,summary=summary,**metadata)
+            if "settlement" in candidate:
+                # Keep the unverified continuation in the audit record only.
+                # All views and decision records consume the checked plan.
+                metadata["model_sequence"] = {"settlement": candidate.pop("settlement"),
+                                              "continuation": candidate.pop("continuation")}
+            if checked_reason := check["reason_check"]["checked_reason"]:
+                # Publish the conditional estimate, not unrelated prose around the number.
+                proposal = dict(proposal, reason=checked_reason)
+            waiting = plan and plan["steps"][-1].get("wait_for")
+            # Free-form prose can promise a follow-up despite the structured
+            # stop. Retain it in the original proposal, outside the live plan.
+            summary = notes if waiting else proposal_summary(proposal, payload) + notes
+            if plan:
+                sequence = turn_lines(plan, payload, details=True)
+                if plan.get("play_limit"):
+                    sequence += "\n昏眩，本回合只能打出一张牌。"
+                    if plan.get("block_gain"):
+                        sequence += f"预计获得 {plan['block_gain']} 点格挡。"
+                    if plan.get("lethal_risk"):
+                        sequence += "仍有致命风险。"
+                    if plan["boundary"]:
+                        sequence += plan["boundary"] + "。"
+                elif waiting:
+                    sequence += "\n" + wait_reason(plan, payload) + "。等结算后再看本回合剩余操作。"
+                elif plan["boundary"]:
+                    prefix = "主方案" if plan.get("upgrade_alternative") else ""
+                    sequence += "\n" + prefix + plan["boundary"] + "。请看结算后的画面再决定。"
+                elif plan.get("note"):
+                    sequence += "\n" + plan["note"]
+                count = plan.get("model_steps", 0)
+                method = (f"采用模型提出的前 {count} 步，程序逐步校验并按规则补全可确定的操作。" if count
+                          else "首步由模型选择，后续按可见费用和规则推算。")
+                order = plan.get("order_check") or {}
+                if order.get("single_play"):
+                    method = "程序按单张牌能减少的可见攻击压力重新选择，并复核费用、目标和引用。"
+                elif plan.get("play_limit"):
+                    method = "按昏眩限制，只保留模型首步。"
+                elif order.get("direct_clear"):
+                    method = "程序按当前费用单独试算了原计划的末张群攻牌，省去前面的操作。"
+                elif order.get("upgrade"):
+                    method = "程序先试算升级后的费用和效果，再把升级手牌提前。"
+                elif order.get("discount"):
+                    method = ("程序在群攻前补入攻击牌，利用降费保持总费用不变。"
+                              f"预计有效伤害从 {order['before']} 点提高到 {order['after']} 点（含格挡）。")
+                elif order:
+                    method = (f"程序调整了出牌顺序。按可见状态估算，确定步骤的有效伤害从 {order['before']} 点"
+                              f"提高到 {order['after']} 点（含格挡，超出剩余生命的部分不计）。")
+                guide = ("升级后按牌名出牌" if any(s.get("play_by_name") for s in plan["steps"])
+                         else "每步从当时手牌左侧重新数")
+                summary = (f"本回合建议 · {guide}，敌人按原图编号\n" + sequence
+                           + "\n" + method
+                           + ("" if waiting else "实际变化时请重新采集。\n\n首步") + summary)
+            warnings = check["warnings"] + ([] if waiting else proposal["cautions"])
+            if warnings:
+                summary += "\n\n提醒：" + "；".join(note.rstrip("。") for note in warnings) + "。"
+            return self._publish(analysis_id, started, current_check if automatic else None,
+                                 proposal=proposal, candidate=candidate, check=check, plan=plan, summary=summary, **metadata)
         except TimeoutError:
             return self._finish(analysis_id,"timeout",started,summary="分析等待超时，可重新分析或转人工处理。",
                                 error={"code":"timeout","message":"分析等待时间已到，不采用迟到结果"})

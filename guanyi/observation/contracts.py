@@ -42,12 +42,17 @@ def extract_payload(observation):
 
 class CardBattleAdapter:
     """Current card-battle payload. PVZ can register a different schema later."""
-    def __init__(self, *, supports_unmarked=False):
+    def __init__(self, *, supports_unmarked=False, supports_exhaust=False):
         self.supports_unmarked = supports_unmarked
+        self.supports_exhaust = supports_exhaust
 
     def validate(self, payload):
         value = copy.deepcopy(payload)
         try:
+            if self.supports_exhaust and isinstance(value.get("player"), dict) and "exhaust_count" in value["player"]:
+                count = value["player"].pop("exhaust_count")
+                if count is not None and (type(count) is not int or not 0 <= count <= 1_000_000):
+                    raise ObservationError("消耗牌堆张数应为非负整数或未知")
             for card in value.get("hand") or []:
                 if self.supports_unmarked and "cost_marked" in card:
                     if (card.pop("cost_marked") is not False or card.get("cost") is not None
@@ -87,7 +92,7 @@ class CardBattleAdapter:
                 "enemy_count": None if payload["enemies"] is None else len(payload["enemies"])}
 
 
-ADAPTERS = {"generic": CardBattleAdapter(), "sts2": CardBattleAdapter(supports_unmarked=True)}
+ADAPTERS = {"generic": CardBattleAdapter(), "sts2": CardBattleAdapter(supports_unmarked=True, supports_exhaust=True)}
 
 
 def adapter_for(game):

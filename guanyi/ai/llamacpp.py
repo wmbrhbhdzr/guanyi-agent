@@ -10,7 +10,7 @@ import urllib.error
 
 from .llm_client import LlmResult
 from .vision_grammar import vision_output_format
-from ..analysis.sts2 import known_path
+from ..analysis.sts2 import SETTLEMENTS, known_path
 
 
 INDEX = {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]}
@@ -37,17 +37,45 @@ def request_format(messages):
     content = json.loads(user["content"])
     payload = content["visual_observation"]
     rules = content.get("public_target_rules", [])
+    tactics = content.get("tactics", {})
+    if tactics.get("分段决策"):
+        timing = {"type": "string", "enum": list(SETTLEMENTS)}
+        step = {"card_index": {"type": "integer", "minimum": 0}, "target_index": INDEX, "settlement": timing}
+        schema["properties"].update(settlement=timing, continuation={
+            "type": "array", "maxItems": min(9, max(0, len(rules)-1)),
+            "items": {"type": "object", "properties": step, "required": list(step), "additionalProperties": False},
+        })
+        schema["required"].extend(["settlement", "continuation"])
     slots = [r["card_index"] for r in rules if r["allowed_target_indices"]]
-    limits = content.get("tactics", {}).get("allowed_actions")
+    # When a direct alternative exists, the conservative local policy avoids
+    # high-risk life payments. Keep the original rules for checks and review.
+    if tactics.get("优先比较的其他牌位"):
+        risky = {r["card_index"] for r in tactics.get("自损牌", []) if r["高风险"]}
+        slots = [i for i in slots if i not in risky]
+    limits = tactics.get("allowed_actions")
     if limits:
         schema["properties"]["action"]["enum"] = limits
         for key in ("card_index", "target_index"):
             schema["properties"][key] = {"type": "null"}
     elif slots and len(slots) != len(rules):
         schema["properties"]["card_index"] = {"enum": [*slots, None]}
+    if slots and all(i in tactics.get("随机目标牌位", ()) for i in slots):
+        schema["properties"]["target_index"] = {"type": "null"}
+        schema["properties"]["reason"] = {"type": "string", "enum": [
+            "让游戏随机选敌人。", "随机目标无法预先指定。"]}
+    if tactics.get("可单击解围的牌位"):
+        schema["properties"]["card_index"] = {"enum": [*tactics["可单击解围的牌位"], None]}
+        schema["properties"]["target_index"] = {"enum": [0, None]}
+    if slots and (tactics.get("费用不明的牌位") or tactics.get("可单击解围的牌位")):
+        schema["properties"]["action"]["enum"] = ["play_card", "abstain"]
+    reasons = tactics.get("可选理由")
+    if reasons:
+        schema["properties"]["reason"] = {"type": "string", "enum": reasons}
     refs = [item["id"] for item in content.get("knowledge", [])]
     if refs:
         schema["properties"]["citations"]["items"] = {"type": "string", "enum": refs}
+        if any(len(h["citations"]) > 3 for r in rules for h in r.get("single_hits", [])):
+            schema["properties"]["citations"]["maxItems"] = 4
     paths = []
 
     def collect(value, path):

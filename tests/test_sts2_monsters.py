@@ -453,6 +453,43 @@ class MonsterGalleryTests(unittest.TestCase):
         self.assertIn("敌人1：若是无白字", intent_hint(frame, {"rows": rows}))
         self.assertEqual([r.get("intent_hint") for r in rows], ["loop", None, None, None])
 
+    def test_side_clipped_symbol_extends_only_within_its_enemy_column(self):
+        path = self.root/"clipped.png"
+        # A centred sprite yields the nominal box (581, 146, 684, 219).
+        for x, extra, bounds in [(581, False, (560, 684)), (683, False, (581, 700)),
+                                 (581, True, (581, 684)), (609, False, (581, 684))]:
+            with self.subTest(x=x, extra=extra):
+                image = self.image.copy()
+                draw = ImageDraw.Draw(image)
+                draw.rectangle((x-7, 162, x+7, 178), fill="cyan")
+                if extra:
+                    draw.rectangle((636, 162, 649, 178), fill="red")
+                # The body enters the bottom of the crop.
+                draw.rectangle((622, 204, 690, 268), fill="cyan")
+                image.save(path)
+                frame = prepare_image(path)
+                row = dict(index=0, candidate={"top_center": [630, 200]}, roi=[560, 100, 700, 350])
+                matches = dict(rows=[row], aligned_rows=True)
+                intent_detail(frame, matches)
+                left, top, right, bottom = row["intent_source_box"]
+                self.assertEqual((left, right), bounds)
+                self.assertEqual((top, bottom), (146, 219))
+                self.assertEqual(monsters._ensure_intent_boxes(frame, matches)[0]["intent_source_box"],
+                                 (left, top, right, bottom))
+
+    def test_near_edge_intent_needs_adjacent_bright_digits_to_expand_left(self):
+        path = self.root/"near-edge.png"
+        for shade, start in [(255, 560), (175, 581), (0, 581)]:
+            with self.subTest(shade=shade):
+                image = self.image.copy()
+                draw = ImageDraw.Draw(image)
+                draw.rectangle((589, 162, 602, 178), fill="cyan")
+                draw.rectangle((568, 174, 573, 185), fill=(shade, shade, shade))
+                image.save(path)
+                row = dict(index=0, candidate={"top_center": [630, 200]}, roi=[560, 100, 700, 350])
+                intent_detail(prepare_image(path), dict(rows=[row], aligned_rows=True))
+                self.assertEqual(row["intent_source_box"], (start, 146, 684, 219))
+
     def test_intent_strip_uses_native_pixels_and_keeps_unmatched_enemy_index_gap(self):
         path = self.root/"large.png"
         image = self.image.resize((2560,1440))

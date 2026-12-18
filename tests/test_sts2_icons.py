@@ -69,6 +69,19 @@ class StatusGalleryTests(unittest.TestCase):
                 self.assertEqual([r[0] for r in _health_bars(pix, anchored=True)], [145, *starts])
                 self.assertEqual([r[0] for r in _health_bars(pix)], [145, starts[0]])
 
+    def test_red_cost_digit_cannot_add_a_health_bar_or_remove_a_shield(self):
+        from guanyi.vision.sts2_icons import _exclude_hand_badges
+        d = ImageDraw.Draw(self.base)
+        for x in (344, 535):
+            y = 420
+            d.ellipse((x-11, y-11, x+11, y+11), fill=(220, 60, 56))
+            d.rectangle((x-4, y-7, x+4, y+6), fill=(144, 0, 0))
+            d.line((x, y-4, x, y+4), fill=(255, 246, 226), width=3)
+        pixels = np.asarray(self.base, dtype=np.int16)
+        bars = [(154, 370, 244), (337, 412, 351), (528, 412, 542), (650, 415, 665)]
+        self.assertEqual(_exclude_hand_badges(pixels, bars, set()), [bars[0], bars[-1]])
+        self.assertEqual(_exclude_hand_badges(pixels, bars, {(528, 412)}), [bars[0], *bars[2:]])
+
     def test_lower_neighbour_limits_icon_search_even_when_hp_labels_are_offset(self):
         from guanyi.vision import sts2_icons as icons
         self.draw_row(450, 297, ["power_strength.webp", None, None, None, "power_weak.webp"])
@@ -168,22 +181,57 @@ class StatusGalleryTests(unittest.TestCase):
             return dict(id=name, slot=slot, center=[x, 120], error=12, margin=15)
         a, b, c = (hit(name, i, 40+24*i) for i,name in enumerate("ABC"))
         self.assertTrue(_consistent_strip([a, c], [a, b, c], 1))
+        self.assertTrue(_consistent_strip([a], [dict(a, center=[37, 120]), b], 1))
+        self.assertFalse(_consistent_strip([a], [a, dict(b, error=21)], 1))
+        self.assertFalse(_consistent_strip([a], [c, b], 1))
+        self.assertFalse(_consistent_strip([b], [a, b], 1))
         for before, after in [([], [a, b]), ([b, a], [a, b, c]), ([hit("B", 1, 22)], [a, b, c]),
                               ([hit("D", 1, 64)], [a, b, c]), ([], [a, dict(b, slot=2), c]),
                               ([], [a, dict(b, id="A"), c]), ([], [a, b, dict(c, margin=1)]),
                               ([], [a, b, dict(c, error=32)])]:
             self.assertFalse(_consistent_strip(before, after, 1))
 
+    def test_first_wide_counter_permits_a_tighter_strip_only_on_full_agreement(self):
+        from guanyi.vision import sts2_icons as icons
+        pixels = np.zeros((540, 960, 3), dtype=np.int16)
+        x, y = 613, 316
+        for slot in range(3):
+            mid = x + slot*20
+            pixels[y-6:y+7, mid-4:mid+5] = 220
+        first = dict(slot=0, id="A", center=[x,y], error=10, margin=15, counter_overlap=True)
+        for last, expected in [("C", ["A","B","C"]), ("B", ["A"]), (None, ["A"])]:
+            def match(pixels, mid, cy, *args, **kwargs):
+                label = {x:"A", x+20:"B", x+40:last}.get(mid)
+                return dict(id=label, error=10, margin=15) if label else None
+
+            row = dict(owner="enemy", anchor=[600,300], quiet_slots=[3], matches=[first])
+            with self.subTest(last=last), patch.object(icons, "_match", side_effect=match):
+                icons._realign_strip(row, {1:(pixels, pixels)}, Image.new("RGB",(960,540)), {}, 900, 1)
+                self.assertEqual([hit["id"] for hit in row["matches"]], expected)
+
+    def test_group_note_requires_matching_number_of_icons_and_visible_counts(self):
+        from guanyi.vision.sts2_icons import clear_resolved_status_notes
+        statuses = [dict(name="甲",amount=80),dict(name="乙",amount=4),dict(name="丙",amount=1)]
+        hits = [dict(name=s["name"],slot=i,applied=True) for i,s in enumerate(statuses)]
+        note = "敌人血条下三个状态图标的具体名称无法从画面确认，仅记录可见数值"
+        obs = dict(enemies=[dict(statuses=statuses)], uncertainties=[note+"80、4、1", note+"80、4、2",
+                  "敌人血条下两个状态图标名称未显示，无法确认", "敌人增益意图的具体效果未知"])
+        clear_resolved_status_notes(obs, dict(rows=[dict(owner="enemy",matches=hits)]))
+        self.assertEqual(len(obs["uncertainties"]), 3)
+        self.assertNotIn(note+"80、4、1", obs["uncertainties"])
+
     def test_local_counter_crop_uses_per_row_pitch_but_shield_keeps_bar_scale(self):
         from guanyi.vision.status_counters import _panel
         row = dict(owner="player", index=0, anchor=[200,310], icon_scale=1.2)
         hit = dict(center=[229,326], slot=1, name="测试")
         shield = dict(center=[200,310], field="block", slot=None, name="格挡")
-        targets = [(row,hit,{}), (row,shield,{}), (dict(row,icon_scale=1),hit,{})]
+        targets = [(row,hit,{}), (row,shield,{}), (dict(row,icon_scale=1),hit,{}),
+                   (dict(row,icon_scale=1),dict(hit,counter_overlap=True),{})]
         _, _, regions = _panel(self.base, self.base.size, targets)
         self.assertEqual(regions["A"]["counter_box"], (231,326,246,338))
         self.assertEqual(regions["B"]["counter_box"], (185,300,207,320))
         self.assertEqual(regions["C"]["counter_box"], (231,326,249,341))
+        self.assertEqual(regions["D"]["counter_box"], (222,326,249,341))
 
     def test_cloud_and_local_share_level_bars_legacy_local_replay_opts_out(self):
         for x in (455, 547, 639):
@@ -236,6 +284,29 @@ class StatusGalleryTests(unittest.TestCase):
         self.assertEqual(len(images(cloud)), 2)
         self.assertEqual(images(cloud), [images(local)[0], images(local)[-1]])
         self.assertIn("ENERGY", json.dumps(cloud.messages[0]))
+
+    def test_pale_surfaces_do_not_create_extra_bars_or_hide_the_status_owner(self):
+        self.draw_row(570, 365, ["power_weak.webp"])
+        draw = ImageDraw.Draw(self.base)
+        # Bright centre and symmetric sides pass the colour and spacing tests.
+        # Even one solid side rules out two distinct strokes around a bar.
+        for y, solid in [(245, (0, 1)), (277, (0,)), (309, (1,))]:
+            for side, x in enumerate((594, 656)):
+                for dy in (0, 6):
+                    draw.line((x, y+dy, x+35, y+dy), fill="#a8d5ef")
+                if side in solid:
+                    draw.rectangle((x, y, x+35, y+6), fill="#a8d5ef")
+            draw.text((629, y-6), "3/9", fill="#fff6e2", font_size=13)
+        self.base.save(self.path)
+        for anchored in (False, True):
+            gallery = match_status_icons(prepare_image(self.path), align_rows=True, anchored=anchored)
+            self.assertEqual([(r["owner"], r["blue_rim"]) for r in gallery["rows"]], [("enemy", False)])
+            obs = valid_observation()
+            obs["enemies"][0]["statuses"] = [{"name": "虚弱", "amount": 1}]
+            apply_icon_matches(obs, gallery)
+            self.assertNotIn("enemy_alignment", gallery)
+            status = obs["enemies"][0]["statuses"][0]
+            self.assertEqual((status["rule_id"], status["amount"]), ("WEAK", 1))
 
     def test_blue_rim_requires_two_edges_and_label_and_binds_block_to_the_correct_owner(self):
         self.draw_shield_fixture()
@@ -390,6 +461,33 @@ class StatusGalleryTests(unittest.TestCase):
                     patch.object(icons, "_score_template", side_effect=score):
                 self.assertEqual(icons._refine_alignment(source, (64,64), 32, 32, scores, candidate=1), expected)
                 self.assertEqual(scores[0][2], "floor")
+
+    def test_wide_red_counter_may_mask_lower_half_but_cannot_break_a_foreground_tie(self):
+        from guanyi.vision import sts2_icons as icons
+        source = Image.new("RGB", (128, 128), "#302818")
+        y, x = np.mgrid[-4:4, -3:3].reshape(2, -1)
+        ring = np.array([-7, 7])
+        templates = {str(i): (str(i), [(y, x, np.full((len(y), 3), i), np.ones((len(y), 1)), ring, ring)])
+                     for i in range(3)}
+        for width, rival, accept in [(11, 28, True), (4, 28, False), (11, 14, False)]:
+            pixels = np.zeros((64, 64, 3), dtype=np.int16)
+            pixels[33:40, 28:28+width, 0] = 180
+
+            def score(tile, samples):
+                fg, _, colors, _ = samples[0]
+                candidate = int(colors[0, 0, 0])
+                if len(fg) == len(y):
+                    return [(21, -5), (24, 60), (32, 55)][candidate]
+                self.assertEqual(len(fg), 18)
+                return [(22, -5), (10, 60), (rival, 55)][candidate]
+
+            with self.subTest(width=width, rival=rival), patch.object(icons, "_score_template", side_effect=score):
+                hit = icons._match(pixels, 32, 32, templates, source=source)
+                if accept:
+                    self.assertEqual(hit["id"], "1")
+                    self.assertTrue(hit["counter_overlap"])
+                else:
+                    self.assertIsNone(hit)
 
     def test_resampling_skips_ties_weak_contrast_and_native_scale(self):
         from guanyi.vision import sts2_icons as icons
@@ -611,6 +709,23 @@ class StatusGalleryTests(unittest.TestCase):
                 tile = self._digit_tile(text, (255, colour, colour))
                 region = {"counter_box": (0, 0, *tile.size), "first_pass_amount": amount}
                 self.assertFalse(_confirms_digit(tile, region))
+
+    def test_clipped_tens_digit_requires_both_shapes_and_initial_reading(self):
+        from guanyi.vision.status_counters import _confirms_cropped_pair, _digit_templates
+        region = dict(field="amount", counter_box=[60, 40, 112, 83], first_pass_amount=10)
+        pixels = np.zeros((120, 160), np.uint8)
+        for x, n in [(54, 1), (65, 0)]:
+            pixels[39:55, x:x+8] = (cv2.resize(_digit_templates()[0, n], (8, 16)) > .36) * 255
+        source = Image.fromarray(pixels).convert("RGB")
+        self.assertTrue(_confirms_cropped_pair(source, region, 0))
+        self.assertIn("verification_box", region)
+        for value in (1, 10, None, -1):
+            self.assertFalse(_confirms_cropped_pair(source, region, value))
+        for change in [dict(first_pass_amount=20), dict(first_pass_amount=0),
+                       dict(first_pass_amount=-10), dict(field="block")]:
+            self.assertFalse(_confirms_cropped_pair(source, dict(region, **change), 0))
+        pixels[:, :63] = 0
+        self.assertFalse(_confirms_cropped_pair(Image.fromarray(pixels).convert("RGB"), region, 0))
 
     def test_no_secondary_request_for_cancel_timeout_or_unmatched_rows(self):
         self.draw_row(160,295, ["power_pyre.webp"])

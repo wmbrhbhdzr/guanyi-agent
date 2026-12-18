@@ -1,0 +1,155 @@
+"""Small, non-modal companion window. All actions use the main panel's task lifecycle."""
+
+import sys
+import tkinter as tk
+
+from .theme import COLORS
+
+
+class AdviceOverlay(tk.Toplevel):
+    WIDTH = 374
+
+    def __init__(self, panel):
+        super().__init__(panel)
+        self.withdraw()
+        self.panel = panel
+        self.overrideredirect(True)
+        self.attributes("-topmost", True)
+        self.attributes("-alpha", .92)
+        self.title("观弈 · 战斗建议")
+        self.configure(bg=COLORS["border"], padx=1, pady=1)
+        self.folded = False
+        self._drag = None
+        self.header = tk.Frame(self, bg="#354D38", padx=10, pady=5)
+        self.header.pack(fill="x")
+        self.brand = tk.Label(self.header, text="观弈", font=("Microsoft YaHei UI", -15, "bold"),
+                              fg="#FFFBEE", bg="#354D38")
+        self.brand.pack(side="left")
+        self.phase = tk.Label(self.header, font=("Microsoft YaHei UI", -13), fg="#E3EBD8", bg="#354D38")
+        for widget in (self.header, self.brand, self.phase):
+            widget.configure(cursor="fleur")
+            widget.bind("<Button-1>", self._grab)
+            widget.bind("<B1-Motion>", self._move)
+        self.close_button = self._header_button("关闭", self.close)
+        self.fold_button = self._header_button("收起", self.toggle)
+        self.main_button = self._header_button("主窗", self.restore)
+        # Reserve the controls first so a long card name cannot push them off screen.
+        self.phase.pack(side="left", padx=8)
+        self.content = tk.Frame(self, bg=COLORS["surface"], padx=14, pady=10)
+        self.content.pack(fill="x")
+        self.meta = self._label(13, "muted")
+        self.headline = self._label(18, "accent", bold=True)
+        self.reason = self._label(14, "ink")
+        self.route = self._label(13, "clay")
+        self.bar = tk.Frame(self, bg=COLORS["background"], padx=8, pady=8)
+        self.bar.pack(fill="x")
+        self.once = self._action("看本回合", panel.advise_once, primary=True)
+        self.loop = self._action("连续建议", panel.advise_continuously)
+        self.new_battle = self._action("新战斗", panel.new_battle)
+        self.stop = self._action("停止", panel.stop_continuous)
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.bind("<Escape>", lambda _: self.close())
+        self.geometry("+%d+64" % max(0, self.winfo_screenwidth()-self.WIDTH-32))
+        self.refresh()
+        self.deiconify()
+        if sys.platform == "win32":
+            # Only change our own top-level window. Clicking an overlay action
+            # should not take the foreground away from the game.
+            import ctypes
+            from ctypes import wintypes
+            user = ctypes.WinDLL("user32", use_last_error=True)
+            user.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+            user.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
+            hwnd = int(self.wm_frame(), 16)
+            extended_style, no_activate = -20, 0x08000000
+            style = user.GetWindowLongW(hwnd, extended_style)
+            user.SetWindowLongW(hwnd, extended_style, style | no_activate)
+
+    def _header_button(self, text, command):
+        button = tk.Button(self.header, text=text, command=command, relief="flat", bd=0, padx=6,
+                           bg="#354D38", fg="#FFFBEE", activebackground="#49634C", activeforeground="white",
+                           font=("Microsoft YaHei UI", -13), cursor="hand2")
+        button.pack(side="right")
+        return button
+
+    def _label(self, size, color, bold=False):
+        label = tk.Label(self.content, anchor="w", justify="left", wraplength=self.WIDTH-36,
+                         fg=COLORS[color], bg=COLORS["surface"],
+                         font=("Microsoft YaHei UI", -size, "bold" if bold else "normal"))
+        label.pack(fill="x", pady=2)
+        return label
+
+    def _action(self, text, command, primary=False):
+        button = tk.Button(self.bar, text=text, command=command, font=("Microsoft YaHei UI", -14),
+                           relief="flat", bd=0, padx=4, pady=6,
+                           bg=COLORS["accent" if primary else "surface"],
+                           fg=COLORS["surface" if primary else "ink"], activebackground=COLORS["soft"],
+                           disabledforeground=COLORS["disabled"], cursor="hand2")
+        button.pack(side="left", expand=True, fill="x", padx=3)
+        return button
+
+    def _grab(self, event):
+        self._drag = event.x_root - self.winfo_x(), event.y_root - self.winfo_y()
+
+    def _move(self, event):
+        if self._drag:
+            x, y = event.x_root - self._drag[0], event.y_root - self._drag[1]
+            self.geometry(f"+{x}+{y}")
+
+    def toggle(self):
+        self.folded = not self.folded
+        if self.folded:
+            self.content.pack_forget()
+            self.bar.pack_forget()
+        else:
+            self.content.pack(fill="x")
+            self.bar.pack(fill="x")
+        self.fold_button.configure(text="展开" if self.folded else "收起")
+        self.refresh()
+
+    def _resize(self):
+        self.update_idletasks()
+        self.geometry(f"{self.WIDTH}x{self.winfo_reqheight()}")
+
+    def refresh(self):
+        panel = self.panel
+        tip = panel.tip
+        active = panel.continuous or panel.busy or panel.analysis_busy
+        enabled = bool(panel.selected_window and not active and not panel.editor.editing)
+        continuous_advice = panel.continuous and panel._auto_loop
+        refresh = continuous_advice and not (panel.busy or panel.analysis_busy or panel.editor.editing)
+        self.once.configure(text="重新识图" if continuous_advice else "看本回合",
+                            state="normal" if enabled or refresh else "disabled")
+        self.loop.configure(state="normal" if enabled else "disabled")
+        self.new_battle.configure(state="normal" if panel.can_start_battle() else "disabled")
+        self.stop.configure(state="normal" if active else "disabled")
+        phase = "连续" if panel.continuous else "单次"
+        if self.folded and tip.kind == "between":
+            phase = tip.title
+        if tip.kind == "suggestion":
+            phase += " · 采集 " + tip.captured_at if tip.captured_at else " · 建议就绪"
+            if self.folded:
+                phase = "未核对 " + tip.compact if "未核对" in panel.tip_basis else tip.compact
+        self.phase.configure(text=phase)
+        self.meta.configure(text=tip.context or "请在出牌前采集，最小化会停止采集")
+        self.headline.configure(text=tip.title, fg=COLORS["clay" if tip.kind == "error" else "accent"])
+        self.reason.configure(text=tip.detail[:105] + ("…" if len(tip.detail) > 105 else ""))
+        backend = panel.vision_backend.get() + " → " + panel.analysis_panel.backend_var.get() + "分析"
+        self.route.configure(text=backend + "   ·   " + panel.tip_basis)
+        self._resize()
+
+    def restore(self):
+        root = self.panel.winfo_toplevel()
+        root.deiconify()
+        root.lift()
+        self.panel.master.select(self.panel)
+        if self.panel.editor.editing:
+            self.panel.tabs.select(self.panel.editor)
+        elif self.panel.analysis_panel.analysis_id:
+            self.panel.tabs.select(self.panel.analysis_panel)
+
+    def close(self):
+        if self.panel.continuous or self.panel.busy or self.panel.analysis_busy:
+            self.panel.stop_continuous()
+        self.panel.overlay = None
+        self.destroy()

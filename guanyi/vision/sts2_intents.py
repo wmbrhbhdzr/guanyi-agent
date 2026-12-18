@@ -5,11 +5,12 @@ import re
 # Names used by the local icon reader. Keep its original spelling in the audit log.
 ICON_LABELS = {
     "attack": "攻击", "buff": "增益", "defend": "防守", "card_debuff": "卡牌减益",
-    "debuff": "减益", "escape": "逃跑", "stun": "眩晕", "sleep": "睡眠",
+    "debuff": "减益", "escape": "逃跑", "stun": "眩晕", "sleep": "睡眠", "summon": "召唤",
 }
 _LABELS = {**ICON_LABELS, "defend": "防御", "status_card": "添加状态牌"}
 _KINDS = {label: kind for kind, label in ICON_LABELS.items()}
 _KINDS["防御"] = "defend"
+_KINDS["沉睡"] = "sleep"
 # A shape alone is NOT its meaning. Require the accompanying explicit label.
 _DESCRIPTIONS = {("蓝色向上箭头", "增益"), ("红色向下箭头", "减益"),
                  ("盾牌", "防守"), ("盾牌", "防御")}

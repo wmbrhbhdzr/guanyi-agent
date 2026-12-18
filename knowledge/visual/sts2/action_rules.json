@@ -236,5 +236,19 @@
     "target": "AnyEnemy",
     "unplayable": false,
     "source": "https://spire-codex.com/api/cards?lang=zhs#NEUTRALIZE"
+  },
+  {
+    "id": "ASHEN_STRIKE",
+    "name": "灰烬打击",
+    "target": "AnyEnemy",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#ASHEN_STRIKE"
+  },
+  {
+    "id": "THRASH",
+    "name": "痛殴",
+    "target": "AnyEnemy",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#THRASH"
   }
 ]

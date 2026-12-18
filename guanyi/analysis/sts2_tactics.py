@@ -71,27 +71,32 @@ def check_payment(proposal, payload, tactics, errors, warnings):
     if payment_balance(payload["player"], card) != 0:
         return
     if card["cost"] > 0:
-        warnings.append("仅按确认费用支付后，当前能量用尽；未计回能或其他效果。")
+        warnings.append("按牌面费用支付后，当前能量用尽，未计回能或其他效果。")
     # A second playable free card is a real choice, not evidence of energy left.
     balances = tactics.get("仅付费后余能量（按手牌索引）", [])
     free = any(i != index and other.get("cost") == 0 and balance is not None
                for i, (other, balance) in enumerate(zip(payload["hand"], balances)))
     if _claims(proposal, _RESERVE) or (not free and _claims(proposal, _FOLLOW_UP)):
-        errors.append("仅按确认费用支付后能量为零，现有依据不支持保留能量或继续出牌的说法")
+        errors.append("按当前费用支付后能量为零，现有依据不支持保留能量或继续出牌的说法")
+
+
+def effect_text(card, text):
+    """Use only the visible upgrade version of the retrieved card."""
+    upgraded = card.get("upgraded")
+    if type(upgraded) is not bool or (not upgraded and (card.get("name") or "").endswith(("+", "＋"))):
+        return ""
+    prefix = "- 升级后：" if upgraded else "- 效果："
+    return next((line[len(prefix):] for line in text.splitlines() if line.startswith(prefix)), "")
 
 
 def card_effects(payload, sources, rules):
-    """Use just the selected upgrade line, not a keyword, power or base number."""
     texts = {s["id"]: s["text"] for s in sources if s.get("section") == CARD_SECTION}
     for card, rule in zip(payload["hand"] or [], rules):
-        upgraded = card.get("upgraded")
-        if (not rule["allowed_target_indices"] or type(upgraded) is not bool
-                or (not upgraded and card["name"].endswith(("+", "＋")))):
+        if not rule["allowed_target_indices"]:
             continue
-        prefix = "- 升级后：" if upgraded else "- 效果："
-        lines = texts.get(rule.get("card_source_id"), "").splitlines()
-        effect = next((line[len(prefix):] for line in lines if line.startswith(prefix)), "")
-        yield card, rule, effect
+        effect = effect_text(card, texts.get(rule.get("card_source_id"), ""))
+        if effect:
+            yield card, rule, effect
 
 
 def loss_context(player, effects, total):
