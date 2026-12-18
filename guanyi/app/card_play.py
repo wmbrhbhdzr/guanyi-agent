@@ -1,0 +1,218 @@
+"""Execute one checked segment of an automated battle."""
+
+from dataclasses import dataclass, field
+import json
+import time
+from uuid import uuid4
+
+from ..core.errors import GuanyiError
+from .observation_service import timestamp
+
+
+def supported(window):
+    return bool(window and window.profile == "sts2" and window.supported and
+                window.process.lower() in ("slaythespire2.exe", "sts2.exe"))
+
+
+def first_step(job):
+    steps = (job.get("turn_plan") or {}).get("steps")
+    return (steps[0] if steps else job.get("proposal")) or {}
+
+
+def _check_source(job, window, reading, run_id, backend):
+    source = job["input"]["source"]
+    capture = reading.get("capture") or {}
+    if (job.get("restored") or job["state"] != "succeeded" or job.get("game") != "sts2"
+            or (job.get("check") or {}).get("ok") is not True
+            or job["run_id"] != run_id or job["backend"] != backend):
+        raise ValueError("建议未通过检查或已失效，请重新获取。")
+    if (not supported(window) or source.get("kind") != "window"
+            or not reading.get("ok") or reading.get("game_profile") != "sts2"
+            or not reading.get("request_id") or source.get("request_id") != reading["request_id"]
+            or not reading.get("capture_hash") or capture.get("pixel_sha256") != reading["capture_hash"]
+            or source.get("capture") != capture
+            or (capture.get("hwnd"), capture.get("pid"), capture.get("process"))
+            != (window.hwnd, window.pid, window.process)):
+        raise ValueError("建议与当前游戏窗口或画面不符，请重新采集。")
+
+
+@dataclass(frozen=True)
+class Outcome:
+    verified: bool
+    message: str
+    dispatch_ms: float | None = None
+    played: int = 0
+    ended_turn: bool = False
+    finished: bool = False
+
+
+@dataclass
+class AutoTurn:
+    """Pin the window, models, run and encounter for the lifetime of the user's request."""
+
+    full: bool = False
+    session: str = field(default_factory=lambda: uuid4().hex)
+    scope: tuple | None = None
+    number: int | None = None
+    position: tuple | None = None
+    count: int = 0
+    turns: int = 0
+
+    def check(self, job, reading):
+        payload = job["input"]["payload"]
+        source = reading["capture"]
+        scope = (source["hwnd"], source["pid"], source["process"], tuple(source["size"]),
+                 job["run_id"], reading.get("backend"), reading.get("model"),
+                 job["backend"], job.get("settings", {}).get("model"),
+                 (reading.get("battle_memory") or {}).get("battle_id"))
+        if self.scope is None:
+            self.scope, self.number = scope, payload["turn"]
+        if self.scope != scope or self.number != payload["turn"]:
+            raise ValueError("窗口、模型、战斗或回合与预期不符，请核对。")
+        position = (payload["turn"], payload["hand"], payload["player"], payload["enemies"])
+        if self.position == position:
+            raise ValueError("结算后未识别到局面变化，已阻止重复出牌。")
+        self.position = position
+
+    def advance(self, outcome):
+        self.count += outcome.played
+        if outcome.ended_turn:
+            self.turns += 1
+            self.number += 1
+
+
+def _automatic(actions, payload, before, capture, cancel, auto, issue, record, progress):
+    from ..exec.sts2 import wait_ready
+
+    energy = payload["player"]["energy"]
+    batch = uuid4().hex
+    played = 0
+    ended = False
+
+    def command(action):
+        return issue(action, session=auto.session, batch=batch, offset=played, energy=energy,
+                     start=not (auto.count or auto.turns or played or ended))
+
+    def result(message, finished=False):
+        return Outcome(True, message, record.get("dispatch_ms"), played, ended, finished)
+
+    def done():
+        return result("战斗已结束，自动出牌已停止。", True)
+
+    for action in actions:
+        op = action["action"]
+        if op == "end_turn":
+            progress("正在结束回合")
+        status = command(action)
+        if status == "finished":
+            return done()
+        if status == "replan":
+            if not played:
+                raise ValueError("需要重新核对起始局面。")
+            break
+        if op == "end_turn":
+            ended = True
+            if command({"action": "ended"}) == "finished":
+                return done()
+            if not auto.full:
+                return result("本回合已结束。")
+            progress("本回合已结束，等待下一回合")
+            if command({"action": "next_turn"}) == "finished":
+                return done()
+            break
+        played += 1
+        record["played"] = played
+        energy = action.get("energy_after", energy - action["cost"])
+        progress(f"本次已出 {played} 张")
+
+    if not ended and command({"action": "settle"}) == "finished":
+        return done()
+    progress("等待新回合画面稳定" if ended else "等待出牌效果结算")
+    status = wait_ready(capture, before, cancel, next_turn=ended)
+    if status == "ended":
+        return done()
+    if status != "ready" or cancel.is_set():
+        raise ValueError("已停止。")
+    return result("正在识别新回合。" if ended else "结算完成，正在重新识图决策。")
+
+
+def play_segment(vision, analyses, analysis_id, window, reading, run_id, backend, cancel, *,
+                 auto, progress=lambda message: None):
+    """Consume a frame once. Only this worker may dispatch actions from the plan."""
+    from ..exec import sts2, bridge
+    from .play_plan import automatic_actions
+
+    mode = "full" if auto.full else "turn"
+    record = {"analysis_id": analysis_id, "mode": mode, "started_at": timestamp(),
+              "state": "rejected", "run_id": run_id, "capture_hash": reading.get("capture_hash"),
+              "commands": []}
+    path = analyses.out_dir.parent / "executions" / (analysis_id + ".json")
+    attempted = False
+    try:
+        with vision.consume_frame(window, reading) as original:
+            job = analyses.snapshot(analysis_id)
+            _check_source(job, window, reading, run_id, backend)
+            auto.check(job, reading)
+            actions = automatic_actions(job)
+            payload = job["input"]["payload"]
+            record.update(observation_id=job["observation_id"], revision=job["observation_revision"],
+                          hwnd=window.hwnd, pid=window.pid, backend=backend, turn=payload["turn"],
+                          model=job.get("model"), vision_model=reading.get("model"))
+
+            def capture():
+                frame, current = vision.backend.capture(window)
+                if ((current.hwnd, current.pid, current.process) != (window.hwnd, window.pid, window.process)
+                        or frame.size != original.size):
+                    raise ValueError("窗口或分辨率已变化。")
+                return frame
+
+            before = capture()
+            sts2.check_before(original, before, recognition=reading)
+            # Use the same frame for the entire prefix. Never relocate a card after the fan moves.
+            for index, action in enumerate(actions):
+                try:
+                    sts2.locate(before, payload, action, recognition=reading)
+                except ValueError as exc:
+                    if not index:
+                        raise
+                    record["interrupted_before"] = {"step": index + 1, "reason": str(exc)}
+                    actions = actions[:index]
+                    break
+
+            def issue(action, **context):
+                nonlocal attempted
+                op = action["action"]
+                control = op not in ("play_card", "end_turn")
+                if cancel.is_set() or (not control and analyses.snapshot(analysis_id)["state"] != "succeeded"):
+                    raise ValueError("已停止或局面已修改。")
+                attempted = True
+                event = dict(action=op, card_index=action.get("card_index"),
+                             target_index=action.get("target_index"), status="uncertain")
+                record["commands"].append(event)
+                start = time.monotonic()
+                status = bridge.send(window, before.size, payload, action, cancel, **context)
+                elapsed = round((time.monotonic() - start) * 1000, 1)
+                event.update(status=status, elapsed_ms=elapsed)
+                record.setdefault("dispatch_ms", elapsed)
+                return status
+
+            outcome = _automatic(actions, payload, before, capture, cancel, auto, issue, record, progress)
+            record.update(state="verified", played=outcome.played, ended_turn=outcome.ended_turn,
+                          finished=outcome.finished)
+    except Exception as exc:
+        if attempted:
+            record.update(state="uncertain")
+        reason = str(exc) if isinstance(exc, (GuanyiError, RuntimeError, ValueError, OSError)) else "后台操作异常。"
+        outcome = Outcome(False, reason + (" 请检查游戏，不会重试。" if attempted else ""),
+                          record.get("dispatch_ms"), record.get("played", 0))
+    record.update(finished_at=timestamp(), message=outcome.message)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("x", encoding="utf-8") as stream:
+            json.dump(record, stream, ensure_ascii=False, indent=2)
+    except FileExistsError:
+        # Another request for a consumed frame must not overwrite the first result.
+        pass
+    except OSError:
+        return Outcome(False, outcome.message + " 本地执行记录保存失败。", outcome.dispatch_ms, outcome.played)
+    return outcome

@@ -774,6 +774,7 @@ class TurnTests(unittest.TestCase):
     def test_draw_and_unresolved_choice_end_the_chain(self):
         for name in ("耸肩无视", "坚毅+"):
             turn = self.plan(card(name), card("打击"), target=None)
+            self.assertEqual(bool(turn["steps"][0].get("needs_choice")), name == "坚毅+")
             self.assertEqual(self.slots(turn), [0])
             self.assertTrue(turn["boundary"])
             self.assertNotIn("随机", turn["boundary"])

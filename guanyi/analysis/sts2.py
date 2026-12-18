@@ -89,11 +89,11 @@ def known_path(payload, path):
 
 
 class Sts2AnalysisAdapter:
-    def automatic_hold(self, payload):
+    def automatic_hold(self, payload, *, allow_empty=False):
         """Require a legible decision point, not a perfect reading of every field."""
         if payload.get("scene") != "combat":
             return "等待战斗画面"
-        if not payload.get("turn") or not payload.get("hand"):
+        if not payload.get("turn") or (not payload.get("hand") and not (allow_empty and payload.get("hand") == [])):
             return "等待玩家回合和手牌就绪"
         player = payload["player"]
         if not player.get("hp") or player.get("energy") is None or player.get("block") is None:

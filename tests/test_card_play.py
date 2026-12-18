@@ -1,0 +1,546 @@
+"""The UI tests use simulated model clients and a fake window. No real game input."""
+
+from copy import deepcopy
+from dataclasses import replace
+import json
+import threading
+import unittest
+from unittest.mock import patch
+
+from guanyi.app.card_play import AutoTurn, Outcome, _check_source, play_segment
+from guanyi.app.play_plan import automatic_actions
+from guanyi.exec import bridge
+import test_advice_overlay as fixtures
+
+
+class PlayTests(unittest.TestCase):
+    setUp = fixtures.OverlayTests.setUp
+    tearDown = fixtures.OverlayTests.tearDown
+    wait = fixtures.OverlayTests.wait
+
+    advance = fixtures.OverlayTests.advance
+
+    def connect(self, cards=1):
+        self.enterContext(patch("guanyi.exec.bridge.available", return_value=True))
+        self.enterContext(patch("guanyi.ui.play_controls.StopKey.start", return_value=True))
+        self.enterContext(patch("guanyi.exec.sts2.check_before"))
+        self.enterContext(patch("guanyi.exec.sts2.locate"))
+        self.wait_ready = self.enterContext(patch("guanyi.exec.sts2.wait_ready", return_value="ready"))
+        self.send = self.enterContext(patch("guanyi.exec.bridge.send", return_value="accepted"))
+        self.panel.analysis_service.retriever = None
+        self.reader.obs["enemies"][0]["statuses"] = []
+        self.reader.obs["hand"] *= cards
+        self.panel._controls()
+
+    def prepare(self, cards=1, *, continuous=False):
+        self.connect(cards)
+        (self.overlay.loop if continuous else self.overlay.once).invoke()
+        self.wait()
+        self.assertTrue(self.panel.play.ready)
+        self.assertFalse(self.send.called)
+        p = self.panel
+        self.job = p.analysis_service.snapshot(p.play.offer)
+        self.args = (p.window_service, p.analysis_service, p.play.offer, p.selected_window, p.result,
+                     p.context_provider(), "local", threading.Event())
+
+    def test_turn_consumes_one_frame_and_records_separately(self):
+        self.prepare(2)
+        self.overlay.auto.invoke()
+        self.panel.play.auto.invoke()
+        self.wait(lambda: not self.panel.play.active)
+        self.assertEqual(self.reader.calls, 1)
+        self.assertFalse(self.panel.play.ready)
+        self.assertFalse(play_segment(*self.args, auto=AutoTurn()).verified)
+        self.assertEqual(self.commands(), ["play_card", "play_card", "end_turn", "ended"])
+        path = self.panel.analysis_service.out_dir.parent / "executions" / (self.job["analysis_id"] + ".json")
+        record = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual((record["state"], record["mode"]), ("verified", "turn"))
+        self.assertNotIn("payload", record)
+
+    def test_reject_wrong_window_source_backend_choice_and_unchecked_actions(self):
+        self.prepare()
+        _, _, _, window, reading, run_id, backend, _ = self.args
+        def check(job, w=window, r=reading):
+            _check_source(job, w, r, run_id, backend)
+            return automatic_actions(job)[0]
+        action = check(self.job)
+        self.assertEqual(action["action"], "play_card")
+        for change in (dict(restored=True), dict(backend="cloud"), dict(state="stale"),
+                       dict(check={"ok": False}), dict(run_id="unrelated"),
+                       dict(model_sequence={"settlement": "choice"})):
+            with self.assertRaises(ValueError):
+                check(dict(self.job, **change))
+        for fields in (dict(action="end_turn"), dict(card_index=False), dict(target_index=None),
+                       dict(target_index=4), dict(needs_choice=True), dict(upgrade_index=1)):
+            with self.assertRaises(ValueError):
+                check(dict(self.job, turn_plan={"steps": [dict(action, **fields)]}))
+        for other in (replace(window, pid=999), replace(window, process="lookalike.exe")):
+            with self.assertRaises(ValueError):
+                check(self.job, w=other)
+        with self.assertRaises(ValueError):
+            check(self.job, r=dict(reading, request_id="old"))
+        changed = deepcopy(self.job)
+        changed["input"]["payload"]["player"]["energy"] = 0
+        with self.assertRaises(ValueError):
+            check(changed)
+        self.send.assert_not_called()
+
+    def test_expired_frame_and_changed_revision_cannot_execute(self):
+        self.prepare()
+        self.assertFalse(play_segment(*self.args[:4], deepcopy(self.args[4]), *self.args[5:], auto=AutoTurn()).verified)
+        with patch.object(self.panel.analysis_service, "snapshot",
+                          side_effect=[self.job, dict(self.job, state="stale")]):
+            self.assertFalse(play_segment(*self.args, auto=AutoTurn()).verified)
+        self.send.assert_not_called()
+
+    def test_backend_change_and_restore_invalidate_offer(self):
+        self.prepare()
+        self.panel.analysis_panel.restore_button.invoke()
+        self.assertFalse(self.panel.play.ready)
+        self.panel.vision_backend.set("云端识图")
+        self.panel.play.present(self.job)
+        self.assertIsNone(self.panel.play.offer)
+        self.send.assert_not_called()
+
+    def commands(self):
+        return [call.args[3]["action"] for call in self.send.call_args_list]
+
+    def test_prearm_waits_through_preview_and_starts_on_plain_recognition(self):
+        self.connect(2)
+        self.send.side_effect = ["accepted", "finished"]
+        p = self.panel
+        self.overlay.full.invoke()
+        self.assertTrue(p.play.waiting)
+        self.assertTrue(p.play.full_var.get())
+        self.assertFalse(p.play.running)
+        self.assertFalse(p.auto_var.get())
+        self.assertIn("等待识图", self.overlay.phase.cget("text"))
+        self.assertFalse(p.busy)
+        self.assertEqual(self.reader.calls, 0)
+        p.capture_button.invoke()
+        self.wait()
+        self.assertTrue(p.play.waiting)
+        self.assertEqual(self.reader.calls, 0)
+        self.send.assert_not_called()
+        p.capture_run_button.invoke()
+        self.wait(lambda: not p.play.active)
+        self.assertEqual(self.commands(), ["play_card", "play_card"])
+        self.assertFalse(p.auto_var.get())
+        self.assertFalse(p.play.full_var.get())
+        self.assertEqual((self.reader.calls, len(self.client.messages)), (1, 1))
+
+    def test_prearm_then_continuous_button_uses_one_driver(self):
+        self.connect()
+        p = self.panel
+        p.play.full.invoke()
+        self.send.return_value = "finished"
+        self.overlay.loop.invoke()
+        self.assertFalse(p.continuous)
+        self.assertIsNone(p._cycle_id)
+        self.wait(lambda: not p.play.active)
+        self.assertEqual(self.commands(), ["play_card"])
+        self.assertFalse(p.play.full_var.get())
+
+    def test_pending_switch_off_f8_and_close_do_not_play_later(self):
+        self.connect()
+        p = self.panel
+        p.play.full.invoke()
+        self.overlay.full.invoke()
+        self.assertFalse(p.play.active)
+        p.play.full.invoke()
+        p.play.cancel.set()
+        self.wait(lambda: not p.play.active)
+        self.assertFalse(p.play.full_var.get())
+        self.overlay.full.invoke()
+        self.overlay.close()
+        self.assertFalse(p.play.active)
+        self.assertFalse(p.play.full_var.get())
+        p.advise_once()
+        self.wait()
+        self.assertTrue(p.play.ready)
+        self.send.assert_not_called()
+
+    def test_take_over_continuous_with_unchanged_pixels(self):
+        self.prepare(2, continuous=True)
+        self.assertTrue(self.panel.continuous)
+        self.advance()
+        p = self.panel
+        self.assertEqual(p.result["status"], "unchanged")
+        self.assertIsNotNone(p._cycle_id)
+        self.assertTrue(p.play.ready)
+        self.overlay.auto.invoke()
+        self.assertFalse(p.continuous)
+        self.assertIsNone(p._cycle_id)
+        self.wait(lambda: not p.play.active)
+        self.assertEqual(self.commands(), ["play_card", "play_card", "end_turn", "ended"])
+        self.assertEqual((self.reader.calls, len(self.client.messages)), (1, 1))
+        self.assertIsNone(p._cycle_id)
+
+    def test_full_takes_over_reused_decision_on_new_frame_then_unchanged(self):
+        self.prepare(2, continuous=True)
+        p = self.panel
+        first = p.play.offer
+        self.window.picture.putpixel((5, 10), (100, 20, 30))
+        self.advance()
+        self.assertEqual(p.play.offer, first)
+        self.assertEqual(self.reader.calls, 2)
+        latest_request = p.result["request_id"]
+        self.advance()
+        self.assertEqual(p.result["status"], "unchanged")
+        self.assertTrue(p.play.ready)
+        self.send.side_effect = ["accepted", "finished"]
+        self.overlay.full.invoke()
+        self.assertFalse(p.continuous)
+        self.wait(lambda: not p.play.active)
+        self.assertEqual(self.commands(), ["play_card", "play_card"])
+        self.assertEqual((self.reader.calls, len(self.client.messages)), (2, 2))
+        executions = list((p.analysis_service.out_dir.parent / "executions").glob("*.json"))
+        self.assertEqual(len(executions), 1)
+        self.assertNotEqual(executions[0].stem, first)
+        job = p.analysis_service.snapshot(executions[0].stem)
+        self.assertEqual(job["input"]["source"]["request_id"], latest_request)
+        self.assertIsNone(p._cycle_id)
+
+    def test_full_during_analysis_joins_current_job_and_can_switch_off(self):
+        self.connect()
+        p = self.panel
+        release = threading.Event()
+        self.addCleanup(release.set)
+        self.client.callback = lambda: release.wait(4)
+        self.overlay.loop.invoke()
+        self.wait(lambda: p.analysis_busy)
+        self.overlay.full.invoke()
+        self.assertFalse(p.continuous)
+        self.assertTrue(p.play.running)
+        self.assertTrue(p.play.full_var.get())
+        p.play.full.invoke()
+        release.set()
+        self.wait(lambda: not p.play.active and not p.analysis_busy)
+        self.assertFalse(p.play.full_var.get())
+        self.assertIsNone(p._cycle_id)
+        self.send.assert_not_called()
+
+    def test_turn_can_join_first_inflight_continuous_advice(self):
+        self.connect()
+        p = self.panel
+        release = threading.Event()
+        self.addCleanup(release.set)
+        self.client.callback = lambda: release.wait(4)
+        self.overlay.loop.invoke()
+        self.wait(lambda: p.analysis_busy)
+        self.overlay.auto.invoke()
+        self.assertFalse(p.continuous)
+        self.assertTrue(p.play.running)
+        release.set()
+        self.wait(lambda: not p.play.active)
+        self.assertEqual(self.commands(), ["play_card", "end_turn", "ended"])
+        self.assertEqual((self.reader.calls, len(self.client.messages)), (1, 1))
+
+    def test_full_during_capture_does_not_start_second_capture(self):
+        self.connect()
+        p = self.panel
+        release = threading.Event()
+        self.addCleanup(release.set)
+        read = self.reader.recognize
+
+        def delayed(*args, **kwargs):
+            release.wait(4)
+            return read(*args, **kwargs)
+
+        self.reader.recognize = delayed
+        self.send.return_value = "finished"
+        p.capture_run_button.invoke()
+        self.assertTrue(p.busy)
+        p.play.full.invoke()
+        release.set()
+        self.wait(lambda: not p.play.active)
+        self.assertEqual((self.reader.calls, len(self.client.messages)), (1, 1))
+        self.assertEqual(self.commands(), ["play_card"])
+
+    def test_joining_duplicate_raw_recognition_gets_one_fresh_decision(self):
+        self.connect()
+        p = self.panel
+        self.send.return_value = "finished"
+        p.start_button.invoke()
+        self.wait()
+        self.assertFalse(p._auto_loop)
+        p.after_cancel(p._cycle_id)
+        p._next_cycle()
+        self.assertTrue(p.busy)
+        self.overlay.full.invoke()
+        self.wait(lambda: not p.play.active)
+        self.assertEqual(self.commands(), ["play_card"])
+        self.assertFalse(p.continuous)
+        self.assertIsNone(p._cycle_id)
+        self.assertEqual((self.reader.calls, len(self.client.messages)), (2, 1))
+
+    def test_turning_off_full_during_enemy_phase_cancels_without_next_capture(self):
+        self.prepare()
+        p = self.panel
+        started = threading.Event()
+
+        def game(window, size, payload, action, cancel, **kw):
+            if action["action"] == "next_turn":
+                started.set()
+                cancel.wait(4)
+                raise ValueError("已停止。")
+            return "accepted"
+
+        self.send.side_effect = game
+        p.play.full.invoke()
+        self.wait(started.is_set)
+        self.assertEqual(self.overlay.full.cget("state"), "normal")
+        self.overlay.full.invoke()
+        self.wait(lambda: not p.play.active)
+        self.assertEqual(self.commands(), ["play_card", "end_turn", "ended", "next_turn"])
+        self.assertFalse(p.play.full_var.get())
+        self.assertEqual(self.reader.calls, 1)
+
+    def test_full_memory_survives_turn_change_and_clears_on_victory(self):
+        self.reader.geometry = dict(image={"submitted_size": [400, 240]},
+                                    monster_gallery={"rows": [dict(index=0, anchor=[260, 140], span=[260, 320])]})
+        self.panel.memory_switch.invoke()
+        self.prepare(1, continuous=True)
+        battle = self.panel.memory.battle_id
+        self.assertIsNotNone(battle)
+        seen = []
+
+        def game(window, size, payload, action, cancel, **kw):
+            if action["action"] == "next_turn":
+                self.reader.obs = deepcopy(self.reader.obs)
+                self.reader.obs["turn"] += 1
+                self.window.picture.putpixel((5, 10), (100, 20, 30))
+            if action["action"] == "play_card":
+                seen.append((payload["turn"], self.panel.memory.battle_id))
+            if payload["turn"] == 3:
+                return "finished"
+            return "accepted"
+
+        self.send.side_effect = game
+        self.panel.play.full.invoke()
+        self.wait(lambda: not self.panel.play.active)
+        self.assertEqual(seen, [(2, battle), (3, battle)])
+        self.assertTrue(self.panel.memory.enabled)
+        self.assertIsNone(self.panel.memory.battle_id)
+        self.assertFalse(self.panel.play.full_var.get())
+
+    def test_turn_handoff_does_not_pause_or_clear_memory(self):
+        self.panel.memory_switch.invoke()
+        self.prepare(2, continuous=True)
+        battle = self.panel.memory.battle_id
+        self.assertIsNotNone(battle)
+        with patch.object(self.panel.memory, "pause") as pause:
+            self.panel.play.auto.invoke()
+            self.wait(lambda: not self.panel.play.active)
+            pause.assert_not_called()
+        self.assertEqual(self.panel.memory.battle_id, battle)
+        self.assertEqual(self.commands(), ["play_card", "play_card", "end_turn", "ended"])
+
+    def test_turn_chains_original_cards_and_passes_once_then_stops(self):
+        self.prepare(3)
+        self.overlay.auto.invoke()
+        self.wait(lambda: not self.panel.play.running)
+        self.assertEqual(self.commands(), ["play_card"] * 3 + ["end_turn", "ended"])
+        calls = self.send.call_args_list
+        self.assertEqual([c.kwargs["offset"] for c in calls], [0, 1, 2, 3, 3])
+        self.assertEqual([c.kwargs["energy"] for c in calls], [3, 2, 1, 0, 0])
+        self.assertEqual([c.kwargs["start"] for c in calls], [True, False, False, False, False])
+        self.assertEqual(len({c.kwargs["batch"] for c in calls}), 1)
+        self.assertEqual((self.reader.calls, len(self.client.messages)), (1, 1))
+        self.wait_ready.assert_not_called()
+        self.assertIn("已出 3 张", self.panel.tip.detail)
+        self.assertFalse(self.panel.play.ready)
+
+    def test_full_stays_in_same_session_until_combat_finishes(self):
+        self.prepare(3)
+
+        def game(window, size, payload, action, cancel, **kw):
+            if action["action"] == "next_turn":
+                self.reader.obs["turn"] += 1
+            if payload["turn"] == 3 and kw["offset"] == 1:
+                return "finished"
+            return "accepted"
+
+        self.send.side_effect = game
+        self.overlay.full.invoke()
+        self.wait(lambda: not self.panel.play.running)
+        self.assertEqual(self.commands(), ["play_card"] * 3 + ["end_turn", "ended", "next_turn"] + ["play_card"] * 2)
+        self.assertEqual(self.reader.calls, 2)
+        self.assertTrue(self.wait_ready.call_args.kwargs["next_turn"])
+        self.assertEqual(len({c.kwargs["session"] for c in self.send.call_args_list}), 1)
+        self.assertEqual(len({c.kwargs["batch"] for c in self.send.call_args_list}), 2)
+        self.assertEqual(self.panel.tip.title, "战斗结束")
+        self.assertIn("已出 4 张", self.panel.tip.detail)
+
+    def test_full_does_not_play_if_next_reading_still_shows_previous_turn(self):
+        self.prepare(2)
+        self.panel.play.full.invoke()
+        self.wait(lambda: not self.panel.play.running)
+        self.assertEqual(self.reader.calls, 2)
+        self.assertEqual(self.commands(), ["play_card", "play_card", "end_turn", "ended", "next_turn"])
+        self.assertIn("与预期不符", self.panel.tip.detail)
+
+    def test_new_reading_when_effect_changes_remaining_hand(self):
+        self.prepare(3)
+
+        def game(window, size, payload, action, cancel, **kw):
+            if kw["offset"] == 1 and action["action"] == "play_card":
+                self.reader.obs["hand"] = []
+                return "replan"
+            return "accepted"
+
+        self.send.side_effect = game
+        self.panel.play.auto.invoke()
+        self.wait(lambda: not self.panel.play.running)
+        self.assertEqual(self.commands(), ["play_card", "play_card", "settle", "end_turn", "ended"])
+        self.assertEqual((self.reader.calls, len(self.client.messages)), (2, 1))
+        self.assertFalse(self.wait_ready.call_args.kwargs["next_turn"])
+
+    def test_empty_hand_only_offers_automatic_pass(self):
+        self.prepare(0)
+        self.assertFalse(hasattr(self.overlay, "step"))
+        self.assertFalse(hasattr(self.panel.play, "step"))
+        self.assertEqual(self.client.messages, [])
+        self.panel.play.auto.invoke()
+        self.wait(lambda: not self.panel.play.running)
+        self.assertEqual(self.commands(), ["end_turn", "ended"])
+
+    def test_unresolved_suffix_waits_for_recognition_and_discards_old_plan(self):
+        self.prepare(3)
+        # The bridge accepts the first card. The vision fixture deliberately
+        # returns the exact same position, so the app must not submit it twice.
+        locate_count = 0
+
+        def uncertain(*args, **kwargs):
+            nonlocal locate_count
+            locate_count += 1
+            if locate_count == 2:
+                raise ValueError("目标不清")
+
+        with patch("guanyi.exec.sts2.locate", side_effect=uncertain):
+            self.overlay.full.invoke()
+            self.wait(lambda: not self.panel.play.running)
+        self.assertEqual(self.commands(), ["play_card", "settle"])
+        self.assertEqual((self.reader.calls, len(self.client.messages)), (2, 2))
+        self.assertIn("重复出牌", self.panel.tip.detail)
+
+    def test_cancel_while_settling_stops_before_next_card(self):
+        self.prepare(3)
+
+        def game(window, size, payload, action, cancel, **kw):
+            cancel.set()
+            return "accepted"
+
+        self.send.side_effect = game
+        self.panel.play.full.invoke()
+        self.wait(lambda: not self.panel.play.running)
+        self.assertEqual(self.commands(), ["play_card"])
+        self.assertIn("已出 1 张", self.panel.tip.detail)
+        self.assertEqual(self.reader.calls, 1)
+
+    def test_failed_or_uncertain_input_is_not_retried(self):
+        self.prepare(3)
+        self.send.side_effect = RuntimeError("游戏未及时确认指令。")
+        self.overlay.auto.invoke()
+        self.wait()
+        self.send.assert_called_once()
+        self.assertEqual(self.reader.calls, 1)
+        self.assertIn("不会重试", self.panel.tip.detail)
+        self.assertFalse(self.panel.play.running)
+
+    def test_stop_while_waiting_for_capture_discards_late_advice(self):
+        self.prepare(3)
+        entered, release = threading.Event(), threading.Event()
+        read = self.reader.recognize
+        def delayed(*args, **kwargs):
+            entered.set()
+            release.wait(3)
+            return read(*args, **kwargs)
+        self.reader.recognize = delayed
+        self.send.side_effect = ["accepted", "replan", "accepted"]
+        self.panel.play.auto.invoke()
+        try:
+            self.wait(entered.is_set)
+            self.assertEqual(self.overlay.stop.cget("state"), "normal")
+            self.overlay.close()
+            self.assertFalse(self.panel.play.running)
+        finally:
+            release.set()
+        self.wait(lambda: not self.panel.window_service.busy)
+        self.assertEqual(self.commands(), ["play_card", "play_card", "settle"])
+        self.assertEqual(len(self.client.messages), 1)
+
+    def test_f8_cancels_before_dispatch(self):
+        self.prepare()
+        with patch("guanyi.exec.sts2.locate", side_effect=lambda *a, **kw: self.panel.play.cancel.set()):
+            self.overlay.auto.invoke()
+            self.wait(lambda: not self.panel.play.running)
+        self.send.assert_not_called()
+
+    def test_hotkey_conflict_never_arms(self):
+        self.prepare()
+        with patch("guanyi.ui.play_controls.StopKey.start", return_value=False):
+            self.overlay.auto.invoke()
+        self.assertIn("F8", self.panel.tip.detail)
+        self.assertFalse(self.panel.play.running)
+        self.send.assert_not_called()
+
+    def test_local_protocol_contains_only_one_action_and_guards(self):
+        self.prepare()
+        packet = bridge.encode(self.job["input"]["payload"], self.job["turn_plan"]["steps"][0])
+        self.assertEqual(int.from_bytes(packet[:2], "little"), len(packet)-2)
+        msg = json.loads(packet[2:])
+        self.assertEqual((msg["card"], msg["target"], msg["enemy"]), ("打击", 0, "敌人"))
+        self.assertEqual(set(msg), {"session", "batch", "offset", "energy", "start",
+                                    "card", "upgraded", "cost", "target", "index", "enemy",
+                                    "action", "issued", "turn", "count", "enemies"})
+
+    def test_auto_scope_pins_session_models_and_expected_turn(self):
+        self.prepare(3)
+        turn = AutoTurn(full=True)
+        turn.check(self.job, self.panel.result)
+        turn.advance(Outcome(True, "", played=2))
+        with self.assertRaisesRegex(ValueError, "重复出牌"):
+            turn.check(self.job, self.panel.result)
+        self.job = deepcopy(self.job)
+        self.job["input"]["payload"]["hand"] = self.job["input"]["payload"]["hand"][2:]
+        turn.check(self.job, self.panel.result)
+        for field in ("turn", "run", "model"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                bad = deepcopy(self.job)
+                if field == "turn":
+                    bad["input"]["payload"]["turn"] += 1
+                elif field == "run":
+                    bad["run_id"] = "other"
+                else:
+                    bad["settings"]["model"] = "other"
+                turn.check(bad, self.panel.result)
+        turn.advance(Outcome(True, "", played=1, ended_turn=True))
+        self.job["input"]["payload"]["turn"] += 1
+        turn.check(self.job, self.panel.result)
+        self.assertEqual((turn.count, turn.turns), (3, 1))
+
+
+class BridgeTests(unittest.TestCase):
+    def test_only_busy_is_polled_never_retry_uncertain(self):
+        cancel = threading.Event()
+        with patch.object(bridge, "_request", side_effect=[10, 0]) as send:
+            self.assertEqual(bridge.send(None, None, {}, {"action": "play_card"}, cancel), "accepted")
+            self.assertEqual(send.call_count, 2)
+        for status in (8, 9, 1, TimeoutError("timeout")):
+            with patch.object(bridge, "_request", side_effect=[status, 0]) as send:
+                with self.assertRaises((RuntimeError, TimeoutError)):
+                    bridge.send(None, None, {}, {"action": "end_turn"}, cancel)
+                send.assert_called_once()
+
+    def test_wait_for_turn_cancel_is_immediate(self):
+        cancel = threading.Event()
+
+        def busy(*args):
+            cancel.set()
+            return 10
+
+        with patch.object(bridge, "_request", side_effect=busy) as send:
+            with self.assertRaisesRegex(ValueError, "停止"):
+                bridge.send(None, None, {}, {"action": "next_turn"}, cancel)
+            send.assert_called_once()

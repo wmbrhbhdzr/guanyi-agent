@@ -162,7 +162,7 @@ class WindowAdvice:
         self.limited_turn = None
         self.observations.end_automatic()
 
-    def prepare(self, job, backend, *, continuous=False):
+    def prepare(self, job, backend, *, continuous=False, allow_empty=False):
         if job["kind"] != "window_recognition" or job["state"] != "succeeded" or not job["adopted"]:
             raise ValidationError("当前没有可用的窗口识别结果")
         result = job["output"]
@@ -178,7 +178,7 @@ class WindowAdvice:
         if boundary(None, payload) == "exit":
             self.reset()
             return "skip", between_battles(continuous)
-        hold = self.adapter.automatic_hold(payload)
+        hold = self.adapter.automatic_hold(payload, allow_empty=allow_empty)
         if ((result.get("monster_gallery") or {}).get("alignment") == "ambiguous"
                 or (result.get("icon_gallery") or {}).get("enemy_alignment") == "ambiguous"):
             hold = hold or "敌人和血条无法对应，请重新采集"

@@ -5,6 +5,7 @@ import json
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 from ..capture import CaptureError, WindowsCapture
@@ -80,6 +81,22 @@ class WindowVisionService:
             picture, _ = self.backend.capture(window)
             return not (hand_changed(previous, picture) or raised_card(picture)
                         or (reading.get("after_effect") and bars_changed(previous, picture, reading)))
+
+    @contextmanager
+    def consume_frame(self, window, result):
+        """Only the live result owns this frame. Never replay an attempt, even after a timeout."""
+        if not self._lock.acquire(blocking=False):
+            raise ValueError("窗口正在采集，请稍后重新获取建议。")
+        try:
+            if not self._reference:
+                raise ValueError("没有可执行的新画面，请重新采集。")
+            scope, original, reading = self._reference
+            if reading is not result or scope[:3] != (window.hwnd, window.pid, window.process):
+                raise ValueError("窗口或采集任务已变化，请重新采集。")
+            self._reference = None
+            yield original
+        finally:
+            self._lock.release()
 
     def run_once(self, window, game="auto", recognize=True, previous_hash=None, cancel=None, backend="cloud", *,
                  local_review=None, compare_combat=False, stabilize=False, waiting_for_battle=False,

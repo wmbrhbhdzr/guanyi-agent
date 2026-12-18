@@ -187,7 +187,7 @@ class SettingsPanel(ttk.Frame):
         self._status("")
 
     def save(self):
-        if self.panel.busy or self.panel.analysis_busy or self.panel.continuous:
+        if self.panel.busy or self.panel.analysis_busy or self.panel.continuous or self.panel.play.running:
             self._status("请先停止连续采集，等当前任务结束后再保存。", True)
             return
         try:

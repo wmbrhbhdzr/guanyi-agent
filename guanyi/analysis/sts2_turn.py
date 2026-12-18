@@ -37,6 +37,7 @@ class Effect:
     grants_random_block: bool = False
     random_exhaust: bool = False
     unresolved: bool = False
+    needs_choice: bool = False
     copy_to_discard: bool = False
     copy_gain: int = 0
 
@@ -91,9 +92,9 @@ def _effect(card, rule, text):
     if rule.get("target") == "Self" and (match := re.fullmatch(r"获得(\d+)点格挡。升级你手牌中的(一张|所有)牌。", line)):
         return Effect(block=int(match[1]), upgrade="all" if match[2] == "所有" else "one")
     if match := re.fullmatch(r"获得(\d+)点格挡。消耗\d+张牌。", line):
-        return Effect(block=int(match[1]), boundary="需选择消耗的牌")
+        return Effect(block=int(match[1]), boundary="需选择消耗的牌", needs_choice=True)
     if re.search(r"消耗\d+张|升级你手牌|选择|弃牌堆中", line):
-        return Effect(boundary="需要另选卡牌或更新手牌")
+        return Effect(boundary="需要另选卡牌或更新手牌", needs_choice=True)
     if match := re.fullmatch(r"(?:(?:获得(\d+)点格挡|造成(\d+)点伤害)。)?抽\d+张牌。", line):
         return Effect(block=int(match[1] or 0), damage=int(match[2] or 0),
                       draw=True, boundary="会抽牌")
@@ -281,6 +282,8 @@ class _Turn:
         step = dict(action="play_card", card_index=slot, target_index=target, cost=cost,
                     hand_position=self.left.index(slot)+1, source_id=rule["card_source_id"])
         self.steps.append(step)
+        if effect.needs_choice or effect.upgrade == "one":
+            step["needs_choice"] = True
         if self.hand_reordered:
             # A selected upgrade can return on the other side of the hand.
             step["play_by_name"] = self.cards[slot]["name"]

@@ -1,0 +1,12 @@
+{
+  "id": "GuanyiPlay",
+  "name": "观弈 · 后台出牌",
+  "author": "GuanYi",
+  "description": "供观弈在单人战斗中执行出牌和结束回合指令。需从观弈桌面应用主动开启。",
+  "version": "0.2.0",
+  "has_pck": false,
+  "has_dll": true,
+  "affects_gameplay": true,
+  "min_game_version": "0.115.0",
+  "dependencies": []
+}

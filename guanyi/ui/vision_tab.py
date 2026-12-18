@@ -25,6 +25,7 @@ from .decision_record_panel import DecisionRecordPanel
 from ..app.task_service import TaskService
 from ..app.window_advice import WindowAdvice, Tip, between_battles, job_tip, position_label
 from .advice_overlay import AdviceOverlay
+from .play_controls import PlayControls
 from ..core.errors import GuanyiError
 
 
@@ -60,6 +61,7 @@ class VisionPanel(ttk.Frame):
         self._cancel = threading.Event()
         self._last_hash = None
         self._last_window_result = None
+        self._last_window_task_id = None
         self._last_window_preview = None
         self.path = None
         self.result = None
@@ -97,8 +99,9 @@ class VisionPanel(ttk.Frame):
         self.tabs = ttk.Notebook(results, style="Shell.TNotebook")
         self.tabs.pack(fill="both", expand=True)
         self.summary_text = self._text_tab("局面概览")
+        self.play = PlayControls(self)
         self.editor = ObservationEditor(self.tabs, self.observation_service, on_state=self._review_changed,
-                                        can_open=lambda: not self.busy and not self.analysis_busy)
+                                        can_open=lambda: not (self.busy or self.analysis_busy or self.play.running))
         self.tabs.add(self.editor, text="核对编辑")
         self.analysis_panel = AnalysisPanel(self.tabs, self.analysis_service, on_busy=self._analysis_changed,
                                             can_start=lambda: not self.busy and not self.editor.editing)
@@ -220,7 +223,7 @@ class VisionPanel(ttk.Frame):
         self.analyze_button = ttk.Button(self.review_bar, text="分析已确认局面", command=self.open_analysis,
                                          style="Primary.TButton")
         self.analyze_button.pack(side="right")
-        self.review_stop = ttk.Button(self.review_bar, text="停止采集", command=self.stop_continuous,
+        self.review_stop = ttk.Button(self.review_bar, text="停止", command=self.stop_continuous,
                                       style="Stop.TButton")
         self.analysis_notice = ttk.Label(left, text="云端分析会发送局面，可能附图并产生费用。",
                                          style="Hint.TLabel", foreground=COLORS["clay"], padding=8)
@@ -307,15 +310,19 @@ class VisionPanel(ttk.Frame):
             self.overlay.refresh()
 
     def _auto_changed(self):
+        self.play.stop()
         result = self._review_result()
         self._reset_capture_hash()
         self.advice.reset()
         if result and result.get("observation") and self._auto_request:
             self._show_recognition(result)
         self._set_tip(Tip("等待新画面", "点“看本回合”或“连续建议”，无需人工确认。"))
+        self.play.refresh()
 
     def _backend_changed(self, *_):
         self._cloud_warning()
+        if self.play.running:
+            self.stop_continuous()
         if not self.busy and not self.analysis_busy:
             self._auto_changed()
 
@@ -381,7 +388,7 @@ class VisionPanel(ttk.Frame):
     def _controls(self):
         reviewing = self.editor.editing
         self._cloud_warning()
-        if self._compact and (self.continuous or self.busy):
+        if self._compact and (self.continuous or self.busy or self.play.active):
             self.review_stop.pack(side="left", padx=6)
         else:
             self.review_stop.pack_forget()
@@ -398,7 +405,7 @@ class VisionPanel(ttk.Frame):
             self.empty_detail.set("点「识别导入图片」读取这张截图。" if self.path else
                                   "点「采集并识别」读取手牌、能量和敌人意图。" if self.selected_window else
                                   "连接游戏后点「采集并识别」，或导入一张截图。")
-        idle = not self.busy and not self.continuous and not reviewing and not self.analysis_busy
+        idle = not (self.busy or self.continuous or reviewing or self.analysis_busy or self.play.running)
         for button in (self.connect_button, self.refresh_button, self.choose_button):
             button.configure(state="normal" if idle else "disabled")
         self.empty_manual.configure(state="normal" if idle else "disabled")
@@ -409,23 +416,26 @@ class VisionPanel(ttk.Frame):
         for button in (self.capture_button, self.capture_run_button, self.start_button):
             button.configure(state="normal" if idle and self.selected_window else "disabled")
         self.run_button.configure(state="normal" if idle and self.path else "disabled")
-        self.stop_button.configure(state="normal" if self.continuous or self.busy or self.analysis_busy else "disabled")
+        active = self.continuous or self.busy or self.analysis_busy or self.play.running
+        self.stop_button.configure(state="normal" if active or self.play.waiting else "disabled")
         self.auto_switch.configure(state="normal" if idle and not self.path else "disabled")
         self.memory_switch.configure(state="normal" if idle else "disabled")
         self.reset_button.configure(state="normal" if self.can_start_battle() else "disabled")
         if hasattr(self, "review_button"):
             result = self._review_result()
-            self.review_button.configure(state="normal" if not self.busy and not self.analysis_busy and not reviewing and result and result.get("ok") and result.get("observation") else "disabled")
-            self.manual_button.configure(state="normal" if not self.busy and not self.analysis_busy and not reviewing else "disabled")
+            can_edit = not (self.busy or self.analysis_busy or reviewing or self.play.running)
+            self.review_button.configure(state="normal" if can_edit and result and result.get("ok") and result.get("observation") else "disabled")
+            self.manual_button.configure(state="normal" if can_edit else "disabled")
             confirmed=bool(self.editor.task and self.editor.task["state"]=="confirmed")
             if confirmed and result and self._in_capture():
                 if result.get("battle_memory"):
                     confirmed = self.editor.task["task_id"] == self.memory.review_for(result)
                 elif result.get("capture"):
                     confirmed = self.editor.task["source"].get("image_path") == result.get("capture_path")
-            self.analyze_button.configure(state="normal" if confirmed and not self.busy and not self.analysis_busy else "disabled")
+            self.analyze_button.configure(state="normal" if confirmed and can_edit else "disabled")
             for box in (self.analysis_backend, self.analysis_panel.backend_box):
-                box.configure(state="disabled" if self.busy or self.analysis_busy or self.continuous else "readonly")
+                box.configure(state="disabled" if active else "readonly")
+        self.play.refresh()
         if self.overlay:
             self.overlay.refresh()
 
@@ -441,6 +451,7 @@ class VisionPanel(ttk.Frame):
         self._last_hash = None
         self._last_auto_tip = None
         self._last_window_result = None
+        self._last_window_task_id = None
         self._last_window_preview = None
 
     def _review_result(self):
@@ -449,7 +460,7 @@ class VisionPanel(ttk.Frame):
         return self.result
 
     def can_start_battle(self):
-        return bool(self.selected_window and self.game_var.get() != "通用识别" and not self.editor.editing
+        return bool(not self.play.running and self.selected_window and self.game_var.get() != "通用识别" and not self.editor.editing
                     and (not self.busy or self._auto_request)
                     and (not self.analysis_busy or self.analysis_panel.automatic))
 
@@ -478,6 +489,7 @@ class VisionPanel(ttk.Frame):
             self._schedule_next(150)
 
     def reset_memory(self):
+        self.play.stop()
         if self.analysis_busy or self.continuous:
             self.stop_continuous()
         if self.busy and self.task_id and self.tasks.snapshot(self.task_id)["kind"] == "window_recognition":
@@ -509,6 +521,7 @@ class VisionPanel(ttk.Frame):
 
     def _analysis_changed(self):
         panel = self.analysis_panel
+        self.play.offer = None
         if panel.restoring:
             self._set_tip(Tip("查看历史分析", "点击“看本回合”重新采集，不沿用历史建议。"))
             self._sync_record()
@@ -526,7 +539,9 @@ class VisionPanel(ttk.Frame):
             self.status_var.set("正在分析已确认的局面，采集暂停；可在操作分析页取消。")
         elif panel.analysis_id:
             self.status_var.set("操作分析已结束：%s；采集不会自动恢复。" % self.analysis_panel.status_var.get())
-            self._set_tip(job_tip(self.analysis_service.snapshot(panel.analysis_id)), "玩家已确认")
+            job = self.analysis_service.snapshot(panel.analysis_id)
+            self._set_tip(job_tip(job), "玩家已确认")
+            self.play.present(job)
         else:
             self.continuous = False
             self._set_tip(Tip("局面已变化", "请重新采集或核对后分析。"))
@@ -565,7 +580,8 @@ class VisionPanel(ttk.Frame):
     def _start_automatic(self, task_id):
         try:
             mode, value = self.advice.prepare(self.tasks.snapshot(task_id), self._decision_backend,
-                                              continuous=self.continuous)
+                                              continuous=self.continuous,
+                                              allow_empty=self.play.connected and not self.continuous)
             if mode == "skip":
                 self.tasks.note_advice(task_id, mode, reason=value.detail)
                 self._present_auto(value)
@@ -575,13 +591,15 @@ class VisionPanel(ttk.Frame):
                 self.analysis_panel.show_live(value)
                 self.tasks.note_advice(task_id, mode, analysis_id=value["analysis_id"])
                 self._present_auto(job_tip(value, continuous=self.continuous), reused=True)
+                self.play.present(value, reused=True)
                 self.status_var.set("可见局面未变，沿用上次自动建议，未再次分析。")
                 return
             self._draft_id = value["task_id"]
             self.editor.show_task(value)
             check = None
-            if isinstance(self.window_service, WindowVisionService) and self.result.get("stability_checks"):
-                check = partial(self.window_service.check_hand, self.selected_window, self.result["capture_hash"])
+            reading = self._review_result()
+            if isinstance(self.window_service, WindowVisionService) and reading.get("stability_checks"):
+                check = partial(self.window_service.check_hand, self.selected_window, reading["capture_hash"])
             if not self.analysis_panel.start(automatic=True, backend=self._decision_backend, current_check=check,
                                              pending_plan=self.advice.pending_plan):
                 raise ValueError(self.analysis_panel.status_var.get())
@@ -624,6 +642,7 @@ class VisionPanel(ttk.Frame):
                                    f"{stage} {job['elapsed_ms'] / 1000:.2f} 秒")
             self.status_var.set(self._advice_timing + "  ·  " + panel.outcome)
         self._present_auto(job_tip(job, continuous=self.continuous))
+        self.play.present(job)
         if job["state"] in ("failed", "timeout", "interrupted", "cancelled", "stale"):
             self.continuous = False
             self._reset_capture_hash()
@@ -705,7 +724,7 @@ class VisionPanel(ttk.Frame):
             if self.tip.title == "正在核对":
                 self._set_tip(Tip("已退出核对", "点“看本回合”获取新画面的建议。"))
             label = {"review": "草稿已保存", "confirmed": "局面已确认", "discarded": "局面已放弃"}
-            self.status_var.set(label[self.editor.task["state"]] + "  ·  观弈只提供建议，不操作游戏。")
+            self.status_var.set(label[self.editor.task["state"]] + "  ·  保存记录不会操作游戏。")
         if self.editor.task and (self.editor.editing or not self._in_capture()):
             source = self.editor.task["source"]
             image_path = source.get("image_path")
@@ -786,10 +805,16 @@ class VisionPanel(ttk.Frame):
             self.status_var.set("已选择 %s  ·  窗口最小化会停止采集。" % self.selected_window.title)
         self._controls()
 
-    def capture_window(self, recognize=True, *, automatic=None, refresh=False):
+    def capture_window(self, recognize=True, *, automatic=None, refresh=False, play_cancel=None):
         if self.busy or self.analysis_busy or self.selected_window is None or self.editor.editing:
             return
-        self._cancel = threading.Event()
+        if self.play.running and play_cancel is not self.play.cancel:
+            return
+        if recognize and self.play.waiting:
+            self.play.begin_full()
+            return
+        self.play.offer = None
+        self._cancel = play_cancel if play_cancel is not None else threading.Event()
         self._auto_request = recognize and (self.auto_var.get() if automatic is None else automatic)
         self._decision_backend = "cloud" if self.analysis_panel.backend_var.get() == "云端" else "local"
         if self.analysis_panel.automatic and not self._auto_request:
@@ -836,6 +861,9 @@ class VisionPanel(ttk.Frame):
     def start_continuous(self, *, automatic=None):
         if self.busy or self.analysis_busy or self.continuous or not self.selected_window or self.editor.editing:
             return
+        if self.play.waiting:
+            self.play.begin_full()
+            return
         try:
             interval = float(self.interval_var.get())
             if not math.isfinite(interval) or not 1 <= interval <= 300:
@@ -851,8 +879,22 @@ class VisionPanel(ttk.Frame):
         self.continuous = True
         self.capture_window(True, automatic=self._auto_loop)
 
-    def stop_continuous(self):
+    def detach_continuous(self):
+        """Stop timer-driven captures, preserving the latest frame and current analysis."""
+        # A manual new-battle reset can resume the same kind of loop afterwards.
         self.continuous = False
+        if self._cycle_id is not None:
+            self.after_cancel(self._cycle_id)
+            self._cycle_id = None
+
+    def stop_continuous(self):
+        was_playing = self.play.active
+        self.play.stop()
+        if self.play.running:
+            self.status_var.set("正在停止出牌，请核对已发出的操作。")
+            self._controls()
+            return
+        self.detach_continuous()
         if self.analysis_busy:
             self.analysis_panel.cancel()
         self._cancel.set()
@@ -864,9 +906,6 @@ class VisionPanel(ttk.Frame):
             if self._poll_id is not None:self.after_cancel(self._poll_id);self._poll_id=None
             self._set_text(self.summary_text,"本次任务已取消，未采用结果。可重新识别或转手工录入；远端请求仍可能产生用量。")
             self._set_text(self.json_text,"")
-        if self._cycle_id is not None:
-            self.after_cancel(self._cycle_id)
-            self._cycle_id = None
         if self._auto_request:
             self._last_auto_tip = None
             self.advice.reset()
@@ -874,6 +913,8 @@ class VisionPanel(ttk.Frame):
             if result and result.get("observation"):
                 self._show_recognition(result)
         self.status_var.set("已停止采用结果；已发出的模型请求无法保证取消" if was_busy else "连续采集已停止，可重新开始")
+        if was_playing:
+            self.status_var.set("已停止自动出牌。已发出的操作无法撤回，模型请求可能仍在处理。")
         self._set_tip(Tip("已停止", "点击“看本回合”重新采集。"))
         self._controls()
 
@@ -1113,6 +1154,7 @@ class VisionPanel(ttk.Frame):
                         self.tasks.note_advice(task_id, "reuse", analysis_id=job["analysis_id"])
                         self.analysis_panel.show_live(job)
                         self._present_auto(job_tip(job, continuous=self.continuous), reused=True)
+                        self.play.present(job, reused=True)
                     else:
                         self._present_auto(self._last_auto_tip)
                 else:
@@ -1129,6 +1171,7 @@ class VisionPanel(ttk.Frame):
                 and result.get("review_run_id") == self.context_provider()):
             self._last_hash = result["capture_hash"]
             self._last_window_result = result
+            self._last_window_task_id = task_id
             self._last_window_preview = self._source_preview
         if not result.get("ok"):
             self.continuous = False  # Do not repeatedly upload a failing frame.
@@ -1169,7 +1212,7 @@ class VisionPanel(ttk.Frame):
         self.saved_var.set("运行记录：%s" % result["saved_path"] if result.get("saved_path")
                            else "本次结果未保存到文件")
         if result.get("ok"):
-            if self._auto_request and result.get("review_run_id") == self.context_provider():
+            if self._auto_request and not self._cancel.is_set() and result.get("review_run_id") == self.context_provider():
                 self._start_automatic(task_id)
             else:
                 self._set_tip(Tip("识别完成", "请手动核对，或点“看本回合”直接获取建议。",
@@ -1198,6 +1241,7 @@ class VisionPanel(ttk.Frame):
         self._set_text(self.json_text, json.dumps(result["observation"], ensure_ascii=False, indent=2))
 
     def destroy(self):
+        self.play.stop()
         if self.busy and self.task_id:self.tasks.cancel(self.task_id)
         self.continuous = False
         if self.overlay:

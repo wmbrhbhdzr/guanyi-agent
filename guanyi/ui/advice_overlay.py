@@ -53,6 +53,10 @@ class AdviceOverlay(tk.Toplevel):
         self.loop = self._action("连续建议", panel.advise_continuously)
         self.new_battle = self._action("新战斗", panel.new_battle)
         self.stop = self._action("停止", panel.stop_continuous)
+        self.play_bar = tk.Frame(self, bg=COLORS["background"], padx=8, pady=5)
+        self.auto = self._action("本回合自动出牌", panel.play.automatic, parent=self.play_bar)
+        self.full = panel.play.full_switch(self.play_bar)
+        self.full.pack(side="left", expand=True, fill="x", padx=3)
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.bind("<Escape>", lambda _: self.close())
         self.geometry("+%d+64" % max(0, self.winfo_screenwidth()-self.WIDTH-32))
@@ -132,8 +136,8 @@ class AdviceOverlay(tk.Toplevel):
         label.pack(fill="x", pady=2)
         return label
 
-    def _action(self, text, command, primary=False):
-        button = tk.Button(self.bar, text=text, command=command, font=("Microsoft YaHei UI", -14),
+    def _action(self, text, command, primary=False, parent=None):
+        button = tk.Button(parent or self.bar, text=text, command=command, font=("Microsoft YaHei UI", -14),
                            relief="flat", bd=0, padx=4, pady=6,
                            bg=COLORS["accent" if primary else "surface"],
                            fg=COLORS["surface" if primary else "ink"], activebackground=COLORS["soft"],
@@ -171,7 +175,7 @@ class AdviceOverlay(tk.Toplevel):
     def refresh(self):
         panel = self.panel
         tip = panel.tip
-        active = panel.continuous or panel.busy or panel.analysis_busy
+        active = panel.continuous or panel.busy or panel.analysis_busy or panel.play.running
         enabled = bool(panel.selected_window and not active and not panel.editor.editing)
         continuous_advice = panel.continuous and panel._auto_loop
         refresh = continuous_advice and not (panel.busy or panel.analysis_busy or panel.editor.editing)
@@ -179,7 +183,13 @@ class AdviceOverlay(tk.Toplevel):
                             state="normal" if enabled or refresh else "disabled")
         self.loop.configure(state="normal" if enabled else "disabled")
         self.new_battle.configure(state="normal" if panel.can_start_battle() else "disabled")
-        self.stop.configure(state="normal" if active else "disabled")
+        self.stop.configure(state="normal" if active or panel.play.waiting else "disabled")
+        if not self.folded and panel.play.visible and panel.play.connected:
+            self.play_bar.pack(fill="x")
+            self.auto.configure(state="normal" if panel.play.can_turn else "disabled")
+            self.full.configure(state="normal" if panel.play.can_toggle else "disabled")
+        else:
+            self.play_bar.pack_forget()
         phase = "连续" if panel.continuous else "单次"
         if self.folded and tip.kind == "between":
             phase = tip.title
@@ -187,12 +197,19 @@ class AdviceOverlay(tk.Toplevel):
             phase += " · 采集 " + tip.captured_at if tip.captured_at else " · 建议就绪"
             if self.folded:
                 phase = "未核对 " + tip.compact if "未核对" in panel.tip_basis else tip.compact
+        if panel.play.waiting:
+            phase = "全自动 · 等待识图"
+        elif panel.play.turn:
+            phase = ("全自动" if panel.play.turn.full else "本回合") + " · F8 停止"
         self.phase.configure(text=phase)
         self.meta.configure(text=tip.context or "请在出牌前采集，最小化会停止采集")
         self.headline.configure(text=tip.title, fg=COLORS["clay" if tip.kind == "error" else "accent"])
         self.reason.configure(text=tip.detail[:105] + ("…" if len(tip.detail) > 105 else ""))
         backend = panel.vision_backend.get() + " → " + panel.analysis_panel.backend_var.get() + "分析"
-        self.route.configure(text=backend + "   ·   " + panel.tip_basis)
+        cost = "  ·  自动出牌可能多次计费" if panel.play.visible and panel.play.connected and "云端" in backend else ""
+        basis = ("启动识图后自动出牌" if panel.play.waiting else
+                 panel.play.mode_label if panel.play.running else panel.tip_basis)
+        self.route.configure(text=backend + "   ·   " + basis + cost)
         self._resize()
 
     def restore(self):
@@ -207,7 +224,7 @@ class AdviceOverlay(tk.Toplevel):
 
     def close(self):
         self._save_transparency()
-        if self.panel.continuous or self.panel.busy or self.panel.analysis_busy:
+        if self.panel.continuous or self.panel.busy or self.panel.analysis_busy or self.panel.play.active:
             self.panel.stop_continuous()
         self.panel.overlay = None
         self.destroy()
