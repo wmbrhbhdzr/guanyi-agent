@@ -88,3 +88,29 @@ class AnalysisUITests(unittest.TestCase):
         for button in (self.view.start_button,self.view.cancel_button):
             self.assertTrue(button.winfo_ismapped())
             self.assertLessEqual(button.winfo_rooty()+button.winfo_height(),self.app.winfo_rooty()+self.app.winfo_height())
+
+    def test_blocked_explanation_is_labeled_only_in_analysis_and_preserved_in_history(self):
+        self.client.value.update(reason="打击造成99点伤害。", cautions=["必定击杀"])
+        self.panel.open_analysis()
+        self.pump()
+        job = self.service.snapshot(self.view.analysis_id)
+        self.assertEqual(job["state"], "blocked")
+        self.assertIsNone(job["proposal"])
+        self.assertNotIn("99", job["summary"])
+        self.assertNotIn("99", self.panel.tip.detail)
+        self.assertNotEqual(self.panel.tip.kind, "suggestion")
+        for restored in (False, True):
+            if restored:
+                self.view.restore_button.invoke()
+            content = self.view.text.get("1.0", "end")
+            self.assertIn("模型原话（未采用）\n打击造成99点伤害。", content)
+            self.assertIn("模型提醒（未采用）\n必定击杀", content)
+            self.assertIn("理由未通过核对", content)
+            self.assertIn("已引用", content)
+            self.assertTrue(self.view.text.tag_ranges("unaccepted"))
+            self.assertIsNone(self.panel.play.offer)
+        self.client.value.update(reason="优先处理低血量目标。", cautions=[])
+        self.panel.open_analysis()
+        self.pump()
+        self.assertNotIn("模型原话", self.view.text.get("1.0", "end"))
+        self.assertFalse(self.view.text.tag_ranges("unaccepted"))

@@ -5,7 +5,8 @@ import time
 import cv2
 import numpy as np
 
-from ..vision.hand_geometry import red_badge_centers
+from ..core.errors import UnreadFrame
+from ..vision.hand_geometry import gray_badge_centers, red_badge_centers
 from ..vision.sts2_icons import HEIGHT
 from ..vision.sts2_idle import (_bar_layout, _moving_bar, choosing_card, covered_by_tooltip,
                                 hand_changed, normal_layout, raised_card)
@@ -23,7 +24,7 @@ def _button(image):
     area = _region(image, (.845, .78, .935, .833))
     red, _, blue = area.astype(np.int16).transpose(2, 0, 1)
     if (area.min(2) > 135).mean() < .01 or (blue > red + 14).mean() < .05:
-        raise ValueError("没有看清回合按钮，请等待发牌或选择结束。")
+        raise UnreadFrame("没有看清回合按钮，请等待发牌或选择结束。")
     return area
 
 
@@ -44,13 +45,17 @@ def _slots(picture, hand):
     # Match every priced slot, preserving the indices of unmarked curse cards.
     marks = red_badge_centers(picture, allow_orange=True)
     paid = [i for i, card in enumerate(hand) if type(card.get("cost")) is int]
+    if len(marks) < len(paid):
+        marks = sorted(marks + gray_badge_centers(picture))
     if not hand and not marks:
         return {}
-    if (len(hand) > 7 or len(paid) != len(marks) or not marks
+    if len(hand) > 7:
+        raise ValueError("超过 7 张手牌，暂时无法核对牌位。")
+    if (len(paid) != len(marks) or not marks
             or (len(hand) > 1 and len(marks) < 2)
             or any(i not in paid and c.get("playable") is not False and c.get("cost_marked") is not False
                    for i, c in enumerate(hand))):
-        raise ValueError("费用标与手牌数量不符，无法确定牌位。")
+        raise UnreadFrame("费用标与手牌数量不符，无法确定牌位。")
     w, h = picture.size
     xs, ys = zip(*marks)
     pitch = (xs[-1] - xs[0]) / (paid[-1] - paid[0]) if len(marks) > 1 else .16*h
@@ -58,7 +63,7 @@ def _slots(picture, hand):
     if (not .11*h <= pitch <= .19*h or abs(middle + .09*h - w/2) > .015*h
             or min(ys) < .75*h or max(ys) > .90*h or max(ys)-min(ys) > .11*h
             or any(abs(x - xs[0] - (i-paid[0])*pitch) > .012*h for i, x in zip(paid, xs))):
-        raise ValueError("手牌没有排齐，请移开鼠标并等待动画结束。")
+        raise UnreadFrame("手牌没有排齐，请移开鼠标并等待动画结束。")
     return dict(zip(paid, marks))
 
 
@@ -88,8 +93,10 @@ def check_before(reference, current, *, recognition=None):
         raise ValueError("窗口尺寸不支持或已变化，请重新采集。")
     if not _same_turn(reference, current) or hand_changed(reference, current):
         raise ValueError("回合、手牌或能量已变化，请重新识图。")
-    if choosing_card(reference, current) or covered_by_tooltip(reference, current):
-        raise ValueError("正在选牌或有提示遮挡，请先处理游戏画面。")
+    if choosing_card(reference, current):
+        raise ValueError("正在选牌，请先处理游戏画面。")
+    if covered_by_tooltip(reference, current):
+        raise UnreadFrame("提示挡住了局面，请移开鼠标。")
     if recognition is None:
         return
     obs = recognition.get("observation") or {}
@@ -99,12 +106,12 @@ def check_before(reference, current, *, recognition=None):
             or not obs.get("enemies") or len(rows) != 1 + len(obs["enemies"])
             or sum(row.get("owner") == "player" for row in rows) != 1
             or sum(row.get("owner") == "enemy" for row in rows) != len(obs["enemies"])):
-        raise ValueError("无法核对战斗双方的血条，请重新识图。")
+        raise UnreadFrame("无法核对战斗双方的血条，请重新识图。")
     sx, sy = _scale(current, recognition)
     pad = round(.012 * current.height)
     for row in rows:
         if len(row.get("anchor") or []) != 2 or len(row.get("span") or []) != 2:
-            raise ValueError("缺少血条定位信息。")
+            raise UnreadFrame("缺少血条定位信息。")
         y = round(row["anchor"][1] * sy)
         left, right = (round(x * sx) for x in row["span"])
         if not (0 < left < right < current.width and pad < y < current.height - 4*pad):
@@ -118,20 +125,21 @@ def check_before(reference, current, *, recognition=None):
 def _target(enemies, target, reading):
     gallery = reading.get("monster_gallery") or {}
     rows = gallery.get("rows") or []
-    if (type(target) is not int or not 0 <= target < len(enemies) or len(rows) != len(enemies)
-            or gallery.get("alignment") == "ambiguous" or (enemies[target].get("hp") or 0) <= 0):
+    if type(target) is not int or not 0 <= target < len(enemies) or (enemies[target].get("hp") or 0) <= 0:
         raise ValueError("目标与当前敌人不符。")
+    if len(rows) != len(enemies) or gallery.get("alignment") == "ambiguous":
+        raise UnreadFrame("敌人顺序或血条位置不明确。")
     previous = 0
     for i, row in enumerate(rows):
         span = row.get("span")
         if (row.get("index") != i or row.get("conflict") or not span or len(span) != 2
                 or not previous < span[0] < span[1]):
-            raise ValueError("敌人顺序或血条位置不明确。")
+            raise UnreadFrame("敌人顺序或血条位置不明确。")
         previous = span[1]
     row = rows[target]
     hit = row.get("candidate") or {}
     if not row.get("applied") or not hit.get("name") or hit["name"] != enemies[target].get("name"):
-        raise ValueError("无法确认目标身份，请手动出牌。")
+        raise UnreadFrame("无法确认目标身份，请手动出牌。")
 
 
 def locate(picture, payload, action, *, recognition=None):
@@ -150,7 +158,7 @@ def locate(picture, payload, action, *, recognition=None):
     card = hand[index]
     xy = _slots(picture, hand).get(index)
     if not xy or card.get("playable") is False or not _visible_edge(picture, xy):
-        raise ValueError("未看清这张牌的可用亮边，请手动检查。")
+        raise UnreadFrame("未看清这张牌的可用亮边，请手动检查。")
     if target is not None:
         _target(payload.get("enemies") or [], target, recognition or {})
 

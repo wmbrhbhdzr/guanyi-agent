@@ -638,6 +638,8 @@ class VisionPanel(ttk.Frame):
             vision = "云端" if result.get("backend") == "cloud" else "本地"
             analysis = "云端" if job["backend"] == "cloud" else "本地"
             stage = "核对剩余步骤" if job.get("continued_from") else analysis + "决策"
+            if (job.get("check") or {}).get("scope") in ("empty_hand", "no_payable_cards"):
+                stage = "本机核对手牌"
             self._advice_timing = (f"采集及{vision}识图 {elapsed / 1000:.2f} 秒  ·  "
                                    f"{stage} {job['elapsed_ms'] / 1000:.2f} 秒")
             self.status_var.set(self._advice_timing + "  ·  " + panel.outcome)
@@ -835,9 +837,11 @@ class VisionPanel(ttk.Frame):
         if previous and self._auto_request and self._last_auto_tip and self.advice.analysis_id:
             vision_options["compare_combat"] = True
         run_id = self.context_provider()  # Snapshot context before async work.
-        task_id=self.tasks.start("window_recognition" if recognize else "window_preview",
-                                 {"run_id":run_id,"window":window.to_dict(),"game":game,
-                                  "auto_backend":self._decision_backend if self._auto_request else None})["task_id"]
+        context = {"run_id": run_id, "window": window.to_dict(), "game": game,
+                   "auto_backend": self._decision_backend if self._auto_request else None}
+        if self.play.turn and self.play.turn.vision_retries:
+            context["vision_retry"] = self.play.turn.vision_retries
+        task_id = self.tasks.start("window_recognition" if recognize else "window_preview", context)["task_id"]
         self.task_id=task_id
         self.result=None
         self._set_text(self.summary_text,"");self._set_text(self.json_text,"")
@@ -1104,6 +1108,12 @@ class VisionPanel(ttk.Frame):
             self.status_var.set("已停止，未采用停止后返回的结果；可重新开始")
             self._controls()
             return
+        # A partial retry must not replace the last reliable turn in battle memory.
+        obs = result.get("observation")
+        if (self.play.turn and self.play.turn.full and self.memory.enabled and result.get("ok")
+                and result.get("game_profile") == "sts2" and obs and obs.get("scene") in ("unknown", "combat")
+                and self.advice.reading_hold(result, obs, allow_empty=True)):
+            self.memory.skip(task_id)
         memory = self.tasks.adopted(task_id)
         if memory:
             result["battle_memory"] = memory
@@ -1122,7 +1132,8 @@ class VisionPanel(ttk.Frame):
             self.status_var.set(reason + "，本次未请求模型。")
             self._set_text(self.summary_text, self.status_var.get())
             if not self.continuous:
-                self._set_tip(Tip(reason, "请等手牌就位后再点“看本回合”。"))
+                self._set_tip(Tip(reason, "请等手牌就位后再点“看本回合”。",
+                                  retry_vision=not waiting and not result.get("choosing_card")))
             self._controls()
             self._schedule_next(None if waiting else 350)
             return
@@ -1131,7 +1142,7 @@ class VisionPanel(ttk.Frame):
             self.status_var.set("悬停遮挡战斗画面，本次未请求模型。请移开鼠标。")
             self._set_text(self.summary_text, self.status_var.get())
             if not self.continuous or not self._last_auto_tip:
-                self._set_tip(Tip("请移开鼠标", "悬停的手牌或提示挡住了局面。"))
+                self._set_tip(Tip("请移开鼠标", "悬停的手牌或提示挡住了局面。", retry_vision=True))
             self._controls()
             self._schedule_next()
             return
@@ -1208,7 +1219,8 @@ class VisionPanel(ttk.Frame):
                 "raw_response": result.get("raw_response"), "request_settings": result.get("request_settings")}, ensure_ascii=False, indent=2))
             stage = "采集" if capture_failed else "识别"
             self.status_var.set(f"{stage}未完成：{text}（{code}）")
-            self._set_tip(Tip(stage + "未完成", text, kind="error"))
+            self._set_tip(Tip(stage + "未完成", text, kind="error",
+                              retry_vision=not capture_failed and code == "invalid_observation"))
         self.saved_var.set("运行记录：%s" % result["saved_path"] if result.get("saved_path")
                            else "本次结果未保存到文件")
         if result.get("ok"):

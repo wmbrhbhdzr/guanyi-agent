@@ -36,6 +36,22 @@ def _cost_error(card, energy):
     return None
 
 
+def _no_payable_cards(payload, rules):
+    """Use explicit play restrictions and current prices, not missing targets or references."""
+    hand, energy = payload.get("hand"), payload["player"].get("energy")
+    if not isinstance(hand, list) or len(hand) != len(rules) or type(energy) is not int or energy < 0:
+        return False
+    for card, rule in zip(hand, rules):
+        if not card.get("name"):
+            return False
+        if rule["unplayable"]:
+            continue
+        cost = card.get("cost")
+        if card.get("cost_marked") is False or type(cost) is not int or cost <= energy:
+            return False
+    return True
+
+
 def _source_name(source):
     return source["title"].removeprefix("【").split("】", 1)[0]
 
@@ -89,6 +105,9 @@ def known_path(payload, path):
 
 
 class Sts2AnalysisAdapter:
+    def no_payable_cards(self, payload):
+        return _no_payable_cards(payload, self.context(payload))
+
     def automatic_hold(self, payload, *, allow_empty=False):
         """Require a legible decision point, not a perfect reading of every field."""
         if payload.get("scene") != "combat":
@@ -96,8 +115,10 @@ class Sts2AnalysisAdapter:
         if not payload.get("turn") or (not payload.get("hand") and not (allow_empty and payload.get("hand") == [])):
             return "等待玩家回合和手牌就绪"
         player = payload["player"]
-        if not player.get("hp") or player.get("energy") is None or player.get("block") is None:
-            return "玩家血量、能量或格挡不清，请重新采集"
+        if not player.get("hp") or player.get("energy") is None:
+            return "玩家血量或能量不清，请重新采集"
+        if player.get("block") is None and not self.no_payable_cards(payload):
+            return "玩家格挡未读清，仍可能有牌可打，请重新识图"
         unclear = []
         for index, card in enumerate(payload["hand"], 1):
             if not card.get("name"):
@@ -234,11 +255,7 @@ class Sts2AnalysisAdapter:
             focus["手牌限制"] = "忽略费用不明的牌位，不推断费用，也不能据此结束回合。"
         if not any(rule["allowed_target_indices"] for rule in rules):
             # Missing rules or an unread cost are not proof that a turn is over.
-            energy = player.get("energy")
-            exhausted = (type(energy) is int and payload["hand"] is not None and all(
-                rule["unplayable"] or (type(card.get("cost")) is int and card["cost"] > energy)
-                for card, rule in zip(payload["hand"], rules)
-            ))
+            exhausted = _no_payable_cards(payload, rules)
             focus["allowed_actions"] = ["end_turn", "abstain"] if exhausted else ["abstain"]
             focus["手牌限制"] = ("若结束回合，reason只写：当前没有能在现有能量内打出的手牌。不要添加后续效果。" if exhausted
                                  else "没有依据充分的可选牌，仅暂缓建议，不能据此断定需要结束回合。")
@@ -397,8 +414,10 @@ class Sts2AnalysisAdapter:
             check_loss(proposal, tactics, reason_errors)
             ref = _card_source_id(rule, sources)
             if proposal["target_index"] is not None:
-                hit = estimate_hit(payload, index, proposal["target_index"], rule, sources) if ref else None
-                errors, checked_reason = check_hit_reason(proposal, hit, payload["hand"][index]["name"])
+                target = proposal["target_index"]
+                hit = estimate_hit(payload, index, target, rule, sources) if ref else None
+                errors, checked_reason = check_hit_reason(
+                    proposal, hit, payload["hand"][index]["name"], payload["enemies"][target])
                 reason_errors.extend(errors)
                 status = "conditional_estimate" if hit else "unavailable"
                 if not hit:

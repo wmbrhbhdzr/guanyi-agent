@@ -295,13 +295,17 @@ class AnalysisService:
             if missing:
                 return self._finish(analysis_id,"insufficient",started,summary="暂不分析，请补充："+"、".join(missing),missing=missing)
             automatic = bool(job.get("automatic"))
-            if automatic and payload["hand"] == []:
-                # A visible empty hand needs no model or card references. Before an
-                # actual pass, the Mod independently requires exactly zero cards.
+            if automatic and adapter.no_payable_cards(payload):
+                # No tactical choice remains. Still recheck the current frame and
+                # publish a version-bound decision just like a model suggestion.
+                empty = not payload["hand"]
                 proposal = dict(action="end_turn", card_index=None, target_index=None,
-                                reason="画面中手牌已空。", evidence=["payload.hand"], citations=[], cautions=[])
+                                reason="画面中手牌已空。" if empty else "当前能量下没有可打出的手牌。",
+                                evidence=["payload.hand"] if empty else ["payload.hand", "payload.player.energy"],
+                                citations=[], cautions=[])
                 return self._publish(analysis_id, started, current_check, proposal=proposal, plan=None,
-                                     check={"ok": True, "scope": "empty_hand"}, attempts=0, model=None,
+                                     check={"ok": True, "scope": "empty_hand" if empty else "no_payable_cards"},
+                                     attempts=0, model=None,
                                      summary=proposal_summary(proposal, payload))
             context, gaps = self._decision_context(confirmed, adapter, automatic=automatic)
             payload, sources = context["visual_observation"], context["knowledge"]

@@ -27,7 +27,7 @@ public static class Bridge
 {
     private static int started;
     private static long lastIssued;
-    private static readonly string PipeName = "GuanyiPlay.v2." + System.Environment.ProcessId;
+    private static readonly string PipeName = "GuanyiPlay.v3." + System.Environment.ProcessId;
 
     public static void Initialize()
     {
@@ -97,6 +97,26 @@ public static class Bridge
 
     private static Batch? current;
     private const byte Busy = 10, Finished = 11, Replan = 12;
+
+    private static bool MatchesEnemies(Creature[] original, NCombatRoom room, JsonElement alive)
+    {
+        // The formation may shift after a kill. Match the original objects, even
+        // when two enemies have the same name or a summon replaces a dead one.
+        if (alive.ValueKind != JsonValueKind.Array || alive.GetArrayLength() != original.Length)
+            return false;
+        var visible = new HashSet<Creature>(ReferenceEqualityComparer.Instance);
+        foreach (var node in room.CreatureNodes)
+            if (node.IsVisibleInTree() && node.Entity.IsEnemy && node.Entity.IsAlive)
+                visible.Add(node.Entity);
+        if (visible.Count == 0) return false;
+        for (int i = 0; i < original.Length; i++)
+        {
+            bool expected = alive[i].GetBoolean();
+            if (original[i].IsAlive != expected || visible.Remove(original[i]) != expected)
+                return false;
+        }
+        return visible.Count == 0;
+    }
 
     private static byte Play(JsonElement cmd)
     {
@@ -173,9 +193,7 @@ public static class Bridge
             state.Hand.Cards.Count != batch!.Cards.Length - offset ||
             batch.Cards.Where((_, i) => !batch.Played.Contains(i))
                 .Any(c => !state.Hand.Cards.Any(live => ReferenceEquals(c, live))) ||
-            batch.Enemies.Any(e => !e.IsAlive) ||
-            room.CreatureNodes.Count(n => n.IsVisibleInTree() && n.Entity.IsEnemy && n.Entity.IsAlive)
-                != batch.Enemies.Length)
+            !MatchesEnemies(batch.Enemies, room, cmd.GetProperty("alive")))
             return first ? (byte)5 : Replan;
         if (op == "end_turn")
         {
@@ -211,8 +229,7 @@ public static class Bridge
         {
             if (target < 0 || target >= batch.Enemies.Length) return 6;
             enemy = batch.Enemies[target];
-            if (enemy.Name != cmd.GetProperty("enemy").GetString() ||
-                !room.CreatureNodes.Any(n => n.IsVisibleInTree() && ReferenceEquals(n.Entity, enemy))) return 6;
+            if (!enemy.IsAlive || enemy.Name != cmd.GetProperty("enemy").GetString()) return 6;
         }
         else if (target != -1 || card.TargetType is not (TargetType.Self or TargetType.AllEnemies
                                                        or TargetType.RandomEnemy or TargetType.None))

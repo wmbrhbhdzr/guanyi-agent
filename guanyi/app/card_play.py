@@ -5,7 +5,7 @@ import json
 import time
 from uuid import uuid4
 
-from ..core.errors import GuanyiError
+from ..core.errors import GuanyiError, UnreadFrame
 from .observation_service import timestamp
 
 
@@ -44,6 +44,7 @@ class Outcome:
     played: int = 0
     ended_turn: bool = False
     finished: bool = False
+    retry_vision: bool = False
 
 
 @dataclass
@@ -57,6 +58,7 @@ class AutoTurn:
     position: tuple | None = None
     count: int = 0
     turns: int = 0
+    vision_retries: int = 0
 
     def check(self, job, reading):
         payload = job["input"]["payload"]
@@ -76,6 +78,8 @@ class AutoTurn:
 
     def advance(self, outcome):
         self.count += outcome.played
+        if outcome.played or outcome.ended_turn:
+            self.vision_retries = 0
         if outcome.ended_turn:
             self.turns += 1
             self.number += 1
@@ -148,6 +152,7 @@ def play_segment(vision, analyses, analysis_id, window, reading, run_id, backend
               "commands": []}
     path = analyses.out_dir.parent / "executions" / (analysis_id + ".json")
     attempted = False
+    previous_position = auto.position
     try:
         with vision.consume_frame(window, reading) as original:
             job = analyses.snapshot(analysis_id)
@@ -200,11 +205,16 @@ def play_segment(vision, analyses, analysis_id, window, reading, run_id, backend
             record.update(state="verified", played=outcome.played, ended_turn=outcome.ended_turn,
                           finished=outcome.finished)
     except Exception as exc:
+        retry_vision = auto.full and not attempted and isinstance(exc, UnreadFrame)
+        if retry_vision:
+            # No command left the desktop. Keep the guard for the previous
+            # played position, but allow a clearer view of this unread one.
+            auto.position = previous_position
         if attempted:
             record.update(state="uncertain")
         reason = str(exc) if isinstance(exc, (GuanyiError, RuntimeError, ValueError, OSError)) else "后台操作异常。"
         outcome = Outcome(False, reason + (" 请检查游戏，不会重试。" if attempted else ""),
-                          record.get("dispatch_ms"), record.get("played", 0))
+                          record.get("dispatch_ms"), record.get("played", 0), retry_vision=retry_vision)
     record.update(finished_at=timestamp(), message=outcome.message)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)

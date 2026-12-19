@@ -2,7 +2,7 @@
 
 import re
 
-from .sts2_tactics import effect_text
+from .sts2_tactics import attacking, effect_text
 
 
 # Only these effects have been checked for a fixed, single hit with no other
@@ -147,7 +147,48 @@ def check_untargeted_reason(proposal):
     return []
 
 
-def check_hit_reason(proposal, hit, card_name):
+# One short, positive conclusion about the selected target. Do not strip a
+# keyword out of a longer claim about a second hit, a trigger or another target.
+_LOW_HP = r"(?:残血|(?:血量|生命值?)(?:极|较|最|很)?低|(?:极|较|最|很)?低(?:血量|生命值?))"
+_FOCUS = re.compile(rf"(?:优先)?(?:针对|瞄准|攻击|集火|处理)(?:{_LOW_HP}的?)?"
+                    rf"([^，,。]{{1,120}}?)(?:的?{_LOW_HP})?(?:施压)?(?:[，,]|$)")
+_FINISH = re.compile(
+    r"(?:可以|可|能够|能|预计|有望|尝试|争取|优先)?(?:直接|快速|立即)?"
+    r"(?:完成|实现|造成)?(?:直接|快速|立即)?(?:击杀|斩杀)"
+    rf"(?:(?P<attacking>正在攻击的)?(?:{_LOW_HP}的?)?(?P<label>[^，,。！.!]{{1,120}}))?[。！.!]?$")
+_HEALTH = re.compile(r"(?:目标|敌人|其)?(?:仅剩|只剩|剩余|当前|现有|剩下|仅有|有)?"
+                     r"(\d+)点?(?:血量|血|生命值?|HP)(?:特性)?", re.I)
+
+
+def _matches_target(label, name):
+    if label == name or re.fullmatch(r"(?:该|此|当前|这个)?(?:目标|敌人|敌方)", label):
+        return True
+    # Size-qualified shorthand, e.g. 大 + a suffix of the name marked （大）.
+    size = re.fullmatch(r"(.+)[（(]([大中小])[）)]", name or "")
+    return bool(size and len(label) >= 3 and label[0] == size[2] and size[1].endswith(label[1:]))
+
+
+def _finish_claim(reason, hit, card_name, enemy):
+    """Verify only a single finishing intent and optional current HP, never free-form arithmetic."""
+    match = _FINISH.search(reason)
+    if not match or (match["attacking"] and not attacking(enemy)):
+        return False
+    if match["label"] and not _matches_target(match["label"], enemy.get("name")):
+        return False
+    prefix = reason[:match.start()].rstrip(" ，,")
+    # Only allow a simple tactical preface. Any other number, effect or
+    # damage claim must go through the ordinary, stricter outcome check.
+    if focus := _FOCUS.match(prefix):
+        if not _matches_target(focus[1], enemy.get("name")):
+            return False
+        prefix = prefix[focus.end():]
+    if not prefix or prefix in (card_name, f"【{card_name}】", f"「{card_name}」"):
+        return True
+    health = _HEALTH.fullmatch(prefix.removeprefix("利用"))
+    return bool(health and health[1] == str(hit["hp_before"]))
+
+
+def check_hit_reason(proposal, hit, card_name, enemy=None):
     errors = []
     reason = proposal["reason"].strip()
     checked_reason = None
@@ -164,10 +205,20 @@ def check_hit_reason(proposal, hit, card_name):
             if match[1] == str(hit["damage"]) and (not prefix or prefix.endswith(card_name)):
                 reason = prefix
                 checked_reason = f"按可见状态估算，{card_name}造成{hit['damage']}点伤害。"
-        elif hit["hp_after"] == 0:
-            # A tactical goal is reasonable here, not a guarantee of a kill.
-            reason = re.sub(r"(?:优先|尝试|争取|有望)(?:击杀|斩杀)", "", reason)
-    if any(_OUTCOME.search(text) for text in [reason, *proposal["cautions"]]):
-        errors.append("理由含无法核对的伤害或斩杀推断，请以分步估算为准" if hit else
-                      "升级、状态、格挡或规则依据不足，不能确认伤害或斩杀")
+        elif hit["hp_after"] == 0 and _finish_claim(reason, hit, card_name, enemy or {}):
+            reason = ""
+            checked_reason = (f"按可见状态估算，{card_name}可造成 {hit['damage']} 点伤害，"
+                              f"足以耗尽目标当前的 {hit['hp_before']} 点生命。")
+    if _OUTCOME.search(reason):
+        if not hit:
+            errors.append("升级、状态、格挡或规则依据不足，不能确认伤害或斩杀")
+        elif re.search(_LETHAL, reason, re.I):
+            if hit["hp_after"]:
+                errors.append(f"按本次伤害估算，敌人 {hit['target_index']+1} 剩余 {hit['hp_after']} 点生命，无法确认击杀")
+            else:
+                errors.append("预计目标生命可降至零，但无法核对理由中的血量、目标或其他结算描述")
+        else:
+            errors.append(f"无法核对理由中的伤害描述，本次单击预计造成 {hit['damage']} 点伤害")
+    if any(_OUTCOME.search(text) for text in proposal["cautions"]):
+        errors.append("提醒中含未经核对的伤害或斩杀推断")
     return errors, checked_reason

@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from pathlib import Path
+import sys
 import tempfile
 import threading
 import time
@@ -233,6 +234,47 @@ class OverlayTests(unittest.TestCase):
         self.assertEqual(len(self.client.messages), 2)
         self.assertIsNone(self.panel._cycle_id)
 
+    def assert_background_alpha(self, overlay, expected):
+        self.assertEqual(float(overlay.attributes("-alpha")), 1)
+        if sys.platform == "win32":
+            self.assertAlmostEqual(float(overlay.backdrop.attributes("-alpha")), expected, delta=.01)
+            self.assertEqual(overlay.attributes("-transparentcolor"), overlay.CLEAR)
+            self.assertEqual(overlay.headline.cget("bg"), overlay.CLEAR)
+
+    @unittest.skipUnless(sys.platform == "win32", "需要 Windows 分层窗口")
+    def test_backdrop_follows_drag_resize_fold_and_close(self):
+        import ctypes
+        from ctypes import wintypes
+        user = ctypes.WinDLL("user32")
+        user.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        overlay = self.overlay
+        background = overlay.backdrop
+
+        def aligned():
+            self.app.update()
+            self.assertTrue(background.winfo_ismapped())
+            self.assertEqual(overlay.winfo_geometry(), background.winfo_geometry())
+            self.assert_background_alpha(overlay, .92)
+            for layer in (background, overlay):
+                self.assertTrue(user.GetWindowLongW(int(layer.wm_frame(), 16), -20) & 0x08000000)
+
+        aligned()
+        overlay.header.event_generate("<Button-1>", x=3, y=4)
+        overlay.header.event_generate("<B1-Motion>", x=-100, y=50)
+        aligned()
+        overlay.transparency_button.invoke()
+        aligned()
+        self.assertEqual(overlay._content_bg.winfo_y(), overlay.content.winfo_y())
+        overlay.toggle()
+        aligned()
+        self.assertFalse(overlay._content_bg.winfo_ismapped())
+        overlay.toggle()
+        self.app.iconify()
+        aligned()
+        self.assertTrue(overlay._content_bg.winfo_ismapped())
+        overlay.close()
+        self.assertFalse(background.winfo_exists())
+
     def test_transparency_preview_save_reopen_fold_and_reset(self):
         overlay = self.overlay
         self.assertFalse(overlay.transparency_bar.winfo_ismapped())
@@ -246,7 +288,7 @@ class OverlayTests(unittest.TestCase):
         self.assertGreaterEqual(overlay.phase.winfo_width(), overlay.phase.winfo_reqwidth())
         overlay.slider.set(43)
         self.app.update()
-        self.assertAlmostEqual(float(overlay.attributes("-alpha")), .57, delta=.01)
+        self.assert_background_alpha(overlay, .57)
         self.assertIn("43%", overlay.percent.cget("text"))
         overlay.slider.event_generate("<ButtonRelease-1>")
         self.assertEqual(self.app.store.load_transparency(), 43)
@@ -263,20 +305,20 @@ class OverlayTests(unittest.TestCase):
         overlay.close()
         self.panel.show_overlay()
         reopened = self.panel.overlay
-        self.assertAlmostEqual(float(reopened.attributes("-alpha")), .57, delta=.01)
+        self.assert_background_alpha(reopened, .57)
         reopened.transparency_button.invoke()
         reopened.slider.set(100)
-        self.assertAlmostEqual(float(reopened.attributes("-alpha")), .25, delta=.01)
+        self.assert_background_alpha(reopened, .25)
         reopened.slider.set(0)
-        self.assertAlmostEqual(float(reopened.attributes("-alpha")), 1, delta=.01)
+        self.assert_background_alpha(reopened, 1)
         reopened.reset_button.invoke()
-        self.assertAlmostEqual(float(reopened.attributes("-alpha")), .92, delta=.01)
+        self.assert_background_alpha(reopened, .92)
         self.assertEqual(self.app.store.load_transparency(), 8)
         self.assertEqual(self.reader.calls, 0)
         self.assertFalse(self.client.messages or self.cloud.messages)
 
     def test_new_battle_preserves_loop_and_refreshes_even_an_identical_first_hand(self):
-        self.assertAlmostEqual(float(self.overlay.attributes("-alpha")), .92, delta=.01)
+        self.assert_background_alpha(self.overlay, .92)
         self.assertTrue(self.overlay.new_battle.winfo_ismapped())
         self.assertLessEqual(self.overlay.stop.winfo_x() + self.overlay.stop.winfo_reqwidth(),
                              self.overlay.bar.winfo_width())

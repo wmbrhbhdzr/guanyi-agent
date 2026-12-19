@@ -4,6 +4,8 @@ import threading
 import tkinter as tk
 from tkinter import ttk
 
+from .theme import COLORS
+
 
 class AnalysisPanel(ttk.Frame):
     def __init__(self,parent,service,on_busy=None,can_start=None):
@@ -25,7 +27,9 @@ class AnalysisPanel(ttk.Frame):
         self.restore_button=ttk.Button(bar,text="查看上次分析",command=self.restore);self.restore_button.pack(side="left",padx=(0,6))
 
         body=ttk.Frame(self);body.pack(fill="both",expand=True)
-        self.text=tk.Text(body,wrap="word",state="disabled",height=8,width=45,font=("Microsoft YaHei UI",-14))
+        self.text=tk.Text(body,wrap="char",state="disabled",height=8,width=45,font=("Microsoft YaHei UI",-14))
+        self.text.tag_configure("unaccepted", background=COLORS["soft"], foreground=COLORS["clay"],
+                                lmargin1=8, lmargin2=8, rmargin=8, spacing1=5, spacing3=5)
         scroll=ttk.Scrollbar(body,command=self.text.yview);self.text.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right",fill="y");self.text.pack(fill="both",expand=True)
         self.controls()
@@ -121,6 +125,9 @@ class AnalysisPanel(ttk.Frame):
         if job.get("continued_from") and job["state"] == "succeeded":
             self.outcome = "已核对剩余步骤 · 未再请求决策模型"
             backend, model = "本机核对", ""
+        elif (job.get("check") or {}).get("scope") in ("empty_hand", "no_payable_cards") and job["state"] == "succeeded":
+            self.outcome = "当前无可用手牌 · 未请求决策模型"
+            backend, model = "本机核对", ""
         if job.get("automatic"):
             self.outcome = "自动建议 · 未经核对 · " + self.outcome
         status = "%s · %s %s · %.2f秒"%(self.outcome, backend, model, job["elapsed_ms"]/1000)
@@ -129,16 +136,29 @@ class AnalysisPanel(ttk.Frame):
         text=job["summary"]
         if job.get("error",{}):text+="\n\n错误："+job["error"]["code"]
         proposal=job.get("proposal")
+        # Keep rejected text out of live tips, summaries and the executable proposal.
+        # If the planner changed the opener, the initial candidate wasn't the one rejected.
+        rejected = (job.get("candidate") if job["state"] == "blocked" and (job.get("check") or {}).get("basic_ok")
+                    and not job.get("candidate_check") else None)
         if proposal and proposal["evidence"]:text+="\n\n观察依据：\n"+"\n".join(proposal["evidence"])
         if job["sources"]:
-            cited=set(proposal["citations"] if proposal else [])
-            text+="\n\n本次检索资料（标注已引用的条目是当前首步的依据）：\n"
+            cited=set((proposal or rejected or {}).get("citations", []))
+            text += "\n\n本次检索资料" + ("（按模型原话标注引用）" if rejected else "") + "\n"
             for source in job["sources"]:
                 text+="[%s] %s%s\n%s\n%s\n\n"%(source["id"],source["title"]," · 已引用" if source["id"] in cited else "",source["source"],source["text"])
         if job.get("storage_warning"):text+="\n"+job["storage_warning"]
         text+="\n任务：%s\n局面版本：%s / %s"%(job["analysis_id"],job["observation_id"],job["observation_revision"])
         if job.get("saved_path"):text+="\n记录："+job["saved_path"]
         self.set_text(text)
+        if rejected:
+            lines = ["模型原话（未采用）", " ".join(rejected["reason"].split())]
+            if rejected.get("cautions"):
+                lines.append("模型提醒（未采用）")
+                lines.extend(" ".join(c.split()) for c in rejected["cautions"])
+            self.text.configure(state="normal")
+            self.text.insert("1.0", "\n".join(lines) + "\n", "unaccepted")
+            self.text.configure(state="disabled")
+            self.text.yview_moveto(0)
 
     def cancel(self):
         if not self.busy or not self.analysis_id:return

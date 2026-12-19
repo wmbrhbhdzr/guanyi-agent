@@ -43,11 +43,13 @@ def _located_bars(observation, gallery):
             yield row, enemies[row["index"]]
 
 
-def block_warnings(observation, gallery):
+def block_warnings(observation, gallery, *, require_player_block=True):
     """A missing blue rim is not proof that an unobscured shield slot was empty."""
     for row, entity in _located_bars(observation, gallery):
         owner = "玩家" if row["owner"] == "player" else f"敌人{row['index'] + 1}"
         if entity.get("block") is None:
+            if row["owner"] == "player" and not require_player_block:
+                continue
             yield f"{owner}格挡未读清，请核对血条左端；遮挡时保留未知。"
         elif row["blue_rim"] and entity["block"] == 0:
             yield f"{owner}血条疑似有蓝框，但格挡读为 0，请核对盾牌内的数字。"

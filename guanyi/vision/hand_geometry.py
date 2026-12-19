@@ -7,10 +7,40 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 
-def red_badge_centers(image, *, allow_orange=False):
+def _badge_region(image):
     width, height = image.size
     left, top = round(width * .15), round(height * .745)
     rgb = np.asarray(image.crop((left, top, width - left, round(height * .955))), dtype=np.int16)
+    return left, top, rgb
+
+
+def gray_badge_centers(image):
+    """Locate neutral fee discs with a cream numeral and a dark warm outline.
+
+    Only used to check reported, priced slots. Never add cards to recognition
+    or infer costs from gray scenery, an empty gap or the colour of a card.
+    """
+    left, top, rgb = _badge_region(image)
+    r, g, b = rgb.transpose(2, 0, 1)
+    gray = (abs(r-g) < 10) & (abs(b-g) < 10) & (abs(r-b) < 10) & (g > 120) & (g < 230)
+    _, _, boxes, _ = cv2.connectedComponentsWithStats(gray.astype(np.uint8))
+    centers = []
+    for x, y, w, h, area in boxes[1:]:
+        if not (.032 * image.height <= w <= .046 * image.height and .9*w <= h <= 1.1*w
+                and .46*w*h <= area <= .78*w*h):
+            continue
+        mid = rgb[y+h//4:y+3*h//4, x+w//4:x+3*w//4]
+        red, green, blue = mid.transpose(2, 0, 1)
+        light = (red > 215) & (blue > 160) & (red-blue > 15) & (green > blue)
+        dark = (red > 55) & (red < 130) & (red-blue > 16) & (green > blue)
+        if light.mean() >= .04 and dark.mean() >= .10:
+            centers.append((int(left + x + w/2), int(top + y + h/2)))
+    return sorted(centers)
+
+
+def red_badge_centers(image, *, allow_orange=False):
+    height = image.height
+    left, top, rgb = _badge_region(image)
     r, g, b = rgb.transpose(2, 0, 1)
     red = (r > 160) & (r - g > 65) & (r - b > 70)
     _, _, boxes, _ = cv2.connectedComponentsWithStats(red.astype(np.uint8))

@@ -48,6 +48,31 @@ class PlayPlanTests(unittest.TestCase):
         job["turn_plan"]["steps"][1]["target_index"] = 0
         self.assertEqual(self.line(job), [0])
 
+    def test_projected_kills_keep_original_slots_through_the_pass(self):
+        self.enemy.update(hp=4)
+        self.payload["enemies"].extend([dict(self.enemy, hp=3), dict(self.enemy, hp=24)])
+        job = self.job(card("打击"), card("打击"), card("打击"))
+        # The execution check derives its own prediction, even for identical enemies.
+        job["turn_plan"]["steps"][1]["expected_alive"] = [True, False, True]
+        self.assertEqual(self.line(job), [0, 1, 2, "end"])
+        actions = automatic_actions(job)
+        self.assertEqual([s["target_index"] for s in actions[:-1]], [0, 1, 2])
+        self.assertEqual([s.get("expected_alive") for s in actions],
+                         [None, [False, True, True], [False, False, True], [False, False, True]])
+        job["turn_plan"]["steps"].pop()
+        self.assertEqual(automatic_actions(job), actions)
+
+    def test_area_attack_and_draw_after_kill(self):
+        self.enemy.update(hp=3)
+        self.payload["enemies"].extend([dict(self.enemy, hp=3), dict(self.enemy, hp=24)])
+        job = self.job(card("踩踏+", 3), target=None)
+        self.assertEqual(automatic_actions(job)[1], {"action": "end_turn", "expected_alive": [False, False, True]})
+        job = self.job(card("打击"), card("耸肩无视"))
+        self.assertEqual(self.line(job), [0, 1])
+        draw = automatic_actions(job)[1]
+        self.assertEqual(draw["expected_alive"], [False, True, True])
+        self.assertEqual(draw["wait_for"], "draw")
+
     def test_discounts_do_not_create_free_energy(self):
         job = self.job(card("打击"), card("踩踏+", 3))
         self.assertEqual(self.line(job), [0, 1, "end"])
@@ -102,6 +127,21 @@ class PlayPlanTests(unittest.TestCase):
         job = self.job(card("打击"))
         self.assertEqual(self.line(job), [0])
         self.assertEqual(automatic_actions(job)[0]["wait_for"], "effect")
+
+    def test_pass_after_draw_rechecks_hand_and_cannot_authorize_another_action(self):
+        self.player.update(energy=0, block=None)
+        job = self.job(card("防御"), first=None)
+        job.update(turn_plan=None, check={"ok": True, "scope": "no_payable_cards"})
+        self.assertTrue(automatic_actions(job)[0]["require_unplayable"])
+        for cost in (0, "X", None):
+            changed = deepcopy(job)
+            changed["input"]["payload"]["hand"][0]["cost"] = cost
+            with self.assertRaises(ValueError):
+                automatic_actions(changed)
+        for changed in (dict(job, check={"ok": True}), dict(job, proposal=proposal()),
+                        dict(job, turn_plan={"steps": [job["proposal"]]})):
+            with self.assertRaises(ValueError):
+                automatic_actions(changed)
 
     def test_ringing_limit_stops_after_one_but_cannot_skip_pending_effects(self):
         self.player["statuses"] = [dict(name="昏眩", amount=None)]

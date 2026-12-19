@@ -16,6 +16,9 @@ from .theme import COLORS
 
 
 class PlayControls(ttk.Frame):
+    MAX_VISION_RETRIES = 5
+    RETRY_DELAY_MS = 400
+
     def __init__(self, panel):
         super().__init__(panel, padding=(12, 5), style="Surface.TFrame")
         self.panel = panel
@@ -111,7 +114,8 @@ class PlayControls(ttk.Frame):
                                text="重新识图" if p.continuous and p._auto_loop else "看本回合")
         cloud = p.vision_backend.get() == "云端识图" or p.analysis_panel.backend_var.get() == "云端"
         if self.running:
-            text = f"{self.mode_label}  ·  已出 {self.turn.count} 张  ·  F8 停止"
+            progress = p.tip.title if p.tip.kind == "retry" else f"已出 {self.turn.count} 张"
+            text = f"{self.mode_label}  ·  {progress}  ·  F8 停止"
         elif self.waiting:
             text = "全自动已开启，启动识图后开始出牌  ·  F8 取消"
         elif not self.connected:
@@ -205,8 +209,38 @@ class PlayControls(ttk.Frame):
             self._capture()
 
     def _capture(self):
+        if self.cancel.is_set():
+            self.panel.stop_continuous()
+            return
         self.panel.capture_window(True, automatic=True, refresh=True, play_cancel=self.cancel)
         self._watch_advice()
+
+    def _retry_vision(self, reason):
+        """Share one budget across unread results and pre-dispatch visual checks."""
+        p = self.panel
+        if self.cancel.is_set():
+            p.stop_continuous()
+            return
+        if self.turn.vision_retries >= self.MAX_VISION_RETRIES:
+            self._finish("自动出牌已停止", f"已重新识图 {self.MAX_VISION_RETRIES} 次。{reason}")
+            return
+        self.turn.vision_retries += 1
+        self.offer = self.recheck_task = None
+        p.advice.reset()
+        p._reset_capture_hash()
+        title = f"重新识图 {self.turn.vision_retries}/{self.MAX_VISION_RETRIES}"
+        p.status_var.set(f"{title}  ·  {reason}")
+        p._set_tip(Tip(title, reason, kind="retry"), self.mode_label + " · F8 停止")
+        p._controls()
+        self.poll_id = self.after(self.RETRY_DELAY_MS, self._retry_capture, p.task_id)
+
+    def _retry_capture(self, previous_task):
+        self.poll_id = None
+        p = self.panel
+        if p.task_id != previous_task or not self._idle() or not self.visible:
+            self._finish("自动出牌已停止", "窗口或采集任务已变化。")
+            return
+        self._capture()
 
     def _watch_advice(self):
         self.poll_id = self.after(40, self._wait_advice, self.panel.task_id)
@@ -273,7 +307,9 @@ class PlayControls(ttk.Frame):
             p.memory.reset()
             p.memory_status.set("战斗结束 · 已清空同场记忆" if p.memory.enabled else "")
             p.editor.refresh_memory()
-        if self.cancel.is_set() or not outcome.verified:
+        if self.turn.full and outcome.retry_vision:
+            self._retry_vision(outcome.message)
+        elif self.cancel.is_set() or not outcome.verified:
             self._finish("已停止" if self.cancel.is_set() else "出牌已暂停", outcome.message)
         elif outcome.finished or (outcome.ended_turn and not self.turn.full):
             self._finish("战斗结束" if outcome.finished else "本回合完成", outcome.message)
@@ -290,6 +326,8 @@ class PlayControls(ttk.Frame):
             self.poll_id = self.after(40, self._wait_advice, task_id)
         elif p.tip.kind == "between":
             self._finish("战斗结束", "自动出牌已停止。")
+        elif self.turn.full and not self.offer and p.tip.retry_vision:
+            self._retry_vision(p.tip.detail or p.tip.title)
         elif not self.offer and (p.result or {}).get("status") == "unchanged" and not p._last_auto_tip:
             # Joining a recognition-only loop can give us just a duplicate hash.
             # Start one uncached pass so a decision has an actual source frame.

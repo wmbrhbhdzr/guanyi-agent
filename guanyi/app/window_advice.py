@@ -20,6 +20,7 @@ class Tip:
     captured_at: str = ""
     compact: str = ""
     wait_for: str = ""
+    retry_vision: bool = False
 
 
 def position_label(payload):
@@ -142,7 +143,8 @@ def _limited_play_seen(before, now):
     if before["turn"] != now["turn"] or before["hand"] == now["hand"]:
         return False
     old, new = before["player"], now["player"]
-    if new["energy"] < old["energy"] or new["block"] > old["block"]:
+    if (new["energy"] < old["energy"]
+            or old["block"] is not None and new["block"] is not None and new["block"] > old["block"]):
         return True
     targets = [(e.get("hp"), e.get("block")) for e in before["enemies"]]
     return targets != [(e.get("hp"), e.get("block")) for e in now["enemies"]]
@@ -162,6 +164,19 @@ class WindowAdvice:
         self.limited_turn = None
         self.observations.end_automatic()
 
+    def reading_hold(self, result, payload, *, allow_empty):
+        """Only gaps that block this decision matter, not every recognition warning."""
+        hold = self.adapter.automatic_hold(payload, allow_empty=allow_empty)
+        gallery = result.get("icon_gallery") or {}
+        if ((result.get("monster_gallery") or {}).get("alignment") == "ambiguous"
+                or gallery.get("enemy_alignment") == "ambiguous"):
+            return hold or "敌人和血条无法对应，请重新采集"
+        if not hold and gallery.get("rows"):
+            # automatic_hold already checked whether a missing player block matters.
+            # Leave the original uncertainty and all shield contradictions intact.
+            hold = next(block_warnings(payload, gallery, require_player_block=False), None)
+        return hold
+
     def prepare(self, job, backend, *, continuous=False, allow_empty=False):
         if job["kind"] != "window_recognition" or job["state"] != "succeeded" or not job["adopted"]:
             raise ValidationError("当前没有可用的窗口识别结果")
@@ -178,16 +193,12 @@ class WindowAdvice:
         if boundary(None, payload) == "exit":
             self.reset()
             return "skip", between_battles(continuous)
-        hold = self.adapter.automatic_hold(payload, allow_empty=allow_empty)
-        if ((result.get("monster_gallery") or {}).get("alignment") == "ambiguous"
-                or (result.get("icon_gallery") or {}).get("enemy_alignment") == "ambiguous"):
-            hold = hold or "敌人和血条无法对应，请重新采集"
-        gallery = result.get("icon_gallery") or {}
-        if not hold and gallery.get("rows"):
-            hold = next(block_warnings(payload, gallery), None)
+        hold = self.reading_hold(result, payload, allow_empty=allow_empty)
         if hold:
             self.reset()
-            return "skip", Tip("暂不分析", hold, position_label(payload))
+            enemies = payload.get("enemies")
+            defeated = payload["player"].get("hp") == 0 or (enemies and all(e.get("hp") == 0 for e in enemies))
+            return "skip", Tip("暂不分析", hold, position_label(payload), retry_vision=not defeated)
 
         # Only variations in pixels/recognition notes can be ignored. Preserve slot order,
         # all dynamic fields, source backend and selected decision backend.

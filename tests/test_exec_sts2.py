@@ -5,7 +5,9 @@ from unittest.mock import Mock, patch
 
 from PIL import Image, ImageDraw
 
+from guanyi.core.errors import UnreadFrame
 from guanyi.exec.sts2 import check_before, locate, wait_ready
+from guanyi.vision.hand_geometry import gray_badge_centers, red_badge_centers
 
 
 def battle(cards="abc", energy=3, *, glow=True):
@@ -70,6 +72,36 @@ class CombatControlTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             locate(battle("ac"), self.payload, action)
 
+    def test_mixed_gray_and_red_badges_preserve_the_original_slots(self):
+        for slot in range(3):
+            picture = battle()
+            x = 575 + (slot-1)*116
+            draw = ImageDraw.Draw(picture)
+            draw.ellipse((x-15, 565, x+15, 595), fill="#191928")
+            draw.ellipse((x-13, 567, x+13, 593), fill="#989898")
+            draw.rectangle((x-4, 573, x+4, 587), fill="#5c5440")
+            draw.rectangle((x-1, 575, x+1, 585), fill="#fff6e2")
+            self.assertEqual(gray_badge_centers(picture), [(x, 580)])
+            self.assertEqual(len(red_badge_centers(picture)), 2)
+            for index in range(3):
+                locate(picture, self.payload, dict(self.action, card_index=index), recognition=self.reading)
+            draw.line((x+15, 572, x+72, 572), fill="#191928", width=5)
+            with self.assertRaisesRegex(UnreadFrame, "亮边"):
+                locate(picture, self.payload, dict(self.action, card_index=slot), recognition=self.reading)
+
+    def test_gap_gray_scenery_or_off_center_badge_never_substitute_for_a_slot(self):
+        for x, digit, outline in [(575, None, True), (575, "white", True), (575, "#fff6e2", False),
+                                  (605, "#fff6e2", True)]:
+            picture = battle("a_c")
+            draw = ImageDraw.Draw(picture)
+            draw.ellipse((x-13, 567, x+13, 593), fill="#989898")
+            if outline:
+                draw.rectangle((x-4, 573, x+4, 587), fill="#5c5440")
+            if digit:
+                draw.rectangle((x-1, 575, x+1, 585), fill=digit)
+            with self.assertRaises(ValueError):
+                locate(picture, self.payload, dict(self.action, card_index=2), recognition=self.reading)
+
     def test_missing_glow_wrong_action_or_overlay_refuses_play(self):
         for image, payload, action in [
             (battle(glow=False), self.payload, self.action),
@@ -87,7 +119,7 @@ class CombatControlTests(unittest.TestCase):
                           dict(applied=False), dict(candidate=dict(name="乙"))]:
             row = dict(self.monster, **overrides)
             reading = dict(self.reading, monster_gallery=dict(rows=[row]))
-            with self.assertRaises(ValueError):
+            with self.assertRaises(UnreadFrame):
                 locate(self.picture, self.payload, self.action, recognition=reading)
         self.reading["image"]["submitted_size"] = [400, 360]
         with self.assertRaises(ValueError):

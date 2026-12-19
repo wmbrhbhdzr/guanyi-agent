@@ -75,19 +75,25 @@ class BattleMemory:
             if self._scope != scope:
                 self._clear()
                 self._scope = scope
-            self._pending = (task_id, self.clock())
+            self._pending = (task_id, self.clock(), bool(context.get("vision_retry")))
 
     def cancel(self, task_id):
         with self.lock:
             if self._pending and self._pending[0] == task_id:
                 self.pause()
 
+    def skip(self, task_id):
+        """Discard an unread capture without counting it as another decision point."""
+        with self.lock:
+            if self._pending and self._pending[0] == task_id:
+                self._pending = None
+
     def accept(self, task_id, result):
         """A cancelled, superseded or replayed completion cannot consume a new ticket."""
         with self.lock:
             if not self._pending or self._pending[0] != task_id:
                 return None
-            _, captured = self._pending
+            _, captured, retry = self._pending
             self._pending = None
             if not result.get("ok") or result.get("status") == "stopped":
                 if (result.get("error") or {}).get("code") in ("window_closed", "window_changed"):
@@ -105,10 +111,18 @@ class BattleMemory:
                 self.reset()
                 return None
             digest = result.get("capture_hash") or result["capture"].get("pixel_sha256")
-            if not digest or digest == self._digest:
+            if not digest:
                 return None
             started = time.perf_counter()
             obs = result["observation"]
+            if digest == self._digest:
+                # A fresh recognition can recover an unread badge on identical pixels.
+                # Keep only encounter identity, never reuse a review or add a hand event.
+                if (retry and self._frame and captured - self._last_time <= self.MAX_GAP
+                        and obs.get("scene") == "combat" and obs.get("turn") == self._turn):
+                    return dict(battle_id=self.battle_id, frame_seq=self._seq, capture_task_id=task_id,
+                                rows=[], fusion_ms=0)
+                return None
             event = sts2_tracking.boundary(self._turn, obs)
             if event in ("exit", "uncertain"):
                 self._clear()

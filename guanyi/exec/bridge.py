@@ -24,7 +24,7 @@ ERRORS = {
 
 
 def _name(pid):
-    return rf"\\.\pipe\GuanyiPlay.v2.{pid}"
+    return rf"\\.\pipe\GuanyiPlay.v3.{pid}"
 
 
 def _kernel():
@@ -56,10 +56,14 @@ def encode(payload, action, *, session=None, batch=None, offset=0, energy=None, 
                    session=session or uuid4().hex, batch=batch or uuid4().hex, start=start,
                    offset=offset, count=len(payload["hand"]), enemies=len(enemies),
                    energy=payload["player"]["energy"] if energy is None else energy)
+    if op in ("play_card", "end_turn"):
+        message["alive"] = action.get("expected_alive", [True] * len(enemies))
     if op == "end_turn":
-        # A playable copy in a slot marked unusable must invalidate the pass.
+        # The Mod rejects any playable card in a slot sent as (None, None).
+        # This also catches an unexpected free play after a draw.
         message["hand"] = [
-            (None, None) if c.get("playable") is False or "不能被打出" in c.get("keywords", [])
+            (None, None) if (action.get("require_unplayable") or c.get("playable") is False
+                             or "不能被打出" in c.get("keywords", []))
             else (c["name"], c["cost"]) for c in payload["hand"]
         ]
     if op == "play_card":

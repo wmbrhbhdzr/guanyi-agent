@@ -2,6 +2,10 @@
 """统一业务异常。code 用于程序判断，中文 message 供玩家查看。"""
 
 
+class UnreadFrame(ValueError):
+    """A required detail was unreadable. Only a fresh frame can resolve it."""
+
+
 class GuanyiError(Exception):
     """业务异常基类。"""
 

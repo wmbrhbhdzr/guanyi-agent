@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from guanyi.app.card_play import AutoTurn, Outcome, _check_source, play_segment
 from guanyi.app.play_plan import automatic_actions
+from guanyi.core.errors import UnreadFrame
 from guanyi.exec import bridge
 import test_advice_overlay as fixtures
 
@@ -104,6 +105,170 @@ class PlayTests(unittest.TestCase):
 
     def commands(self):
         return [call.args[3]["action"] for call in self.send.call_args_list]
+
+    def test_full_uses_five_new_captures_on_same_pixels_then_stops_with_reason(self):
+        self.connect()
+        self.panel.play.RETRY_DELAY_MS = 5
+        self.reader.obs["player"]["energy"] = None
+        self.overlay.full.invoke()
+        self.overlay.once.invoke()
+        self.wait(lambda: not self.panel.play.active)
+        self.assertEqual(self.reader.calls, 6)
+        self.assertEqual(self.panel.tasks.snapshot(self.panel.task_id)["context"]["vision_retry"], 5)
+        self.assertIn("已重新识图 5 次", self.panel.tip.detail)
+        self.assertIn("能量", self.panel.tip.detail)
+        self.assertFalse(self.panel.play.full_var.get())
+        self.assertEqual(self.client.messages, [])
+        self.send.assert_not_called()
+
+    def test_f8_during_retry_delay_cancels_next_capture(self):
+        self.connect()
+        self.reader.obs["enemies"][0]["intent"] = None
+        self.overlay.full.invoke()
+        self.overlay.once.invoke()
+        self.wait(lambda: self.panel.tip.kind == "retry")
+        self.assertIn("1/5", self.overlay.headline.cget("text"))
+        self.assertIn("1/5", self.panel.play.label.cget("text"))
+        self.panel.play.cancel.set()
+        self.wait(lambda: not self.panel.play.active)
+        self.assertEqual(self.reader.calls, 1)
+        self.send.assert_not_called()
+
+    def test_retry_of_invalid_observation_can_be_switched_off_during_recognition(self):
+        self.connect()
+        self.panel.play.RETRY_DELAY_MS = 5
+        entered, release = threading.Event(), threading.Event()
+        read = self.reader.recognize
+
+        def recognize(*args, **kwargs):
+            result = read(*args, **kwargs)
+            if self.reader.calls == 1:
+                return dict(ok=False, error={"code": "invalid_observation", "message": "局面未读清"})
+            entered.set()
+            release.wait(3)
+            return result
+
+        self.reader.recognize = recognize
+        self.overlay.full.invoke()
+        self.overlay.once.invoke()
+        try:
+            self.wait(entered.is_set)
+            self.panel.play.full.invoke()
+            self.assertFalse(self.panel.play.active)
+        finally:
+            release.set()
+        self.wait(lambda: not self.panel.window_service.busy)
+        self.assertEqual(self.reader.calls, 2)
+        self.assertEqual(self.client.messages, [])
+        self.send.assert_not_called()
+
+    def test_full_recovers_on_last_retry_then_gets_a_new_budget_next_turn(self):
+        self.connect()
+        self.panel.play.RETRY_DELAY_MS = 5
+        self.panel.memory_switch.invoke()
+        self.reader.geometry = dict(image={"submitted_size": [400, 240]},
+                                    monster_gallery={"rows": [dict(index=0, anchor=[260, 140], span=[260, 320])]})
+        recognize = self.reader.recognize
+        def read(*args, **kw):
+            result = deepcopy(recognize(*args, **kw))
+            if self.reader.calls in (1, 2, 3, 4, 5, 8, 9, 10, 11):
+                result["observation"]["player"]["block"] = None
+            if self.reader.calls == 7:
+                result["observation"].update(scene="unknown", enemies=None)
+            return result
+
+        def game(window, size, payload, action, cancel, **kw):
+            if action["action"] == "next_turn":
+                self.reader.obs["turn"] += 1
+                self.window.picture.putpixel((5, 10), (100, 20, 30))
+            return "finished" if payload["turn"] == 3 else "accepted"
+
+        self.reader.recognize = read
+        self.send.side_effect = game
+        self.overlay.full.invoke()
+        self.overlay.once.invoke()
+        self.wait(lambda: self.reader.calls >= 6 or not self.panel.play.active)
+        self.wait(lambda: not self.panel.play.active)
+        self.assertEqual(self.commands(), ["play_card", "end_turn", "ended", "next_turn", "play_card"])
+        self.assertEqual((self.reader.calls, len(self.client.messages)), (12, 2))
+        self.assertEqual(len({c.kwargs["session"] for c in self.send.call_args_list}), 1)
+        self.assertEqual(self.panel.tip.title, "战斗结束")
+
+    def test_full_shares_budget_between_missing_information_and_unread_target(self):
+        self.connect()
+        self.panel.play.RETRY_DELAY_MS = 5
+        recognize = self.reader.recognize
+        def read(*args, **kw):
+            result = deepcopy(recognize(*args, **kw))
+            if self.reader.calls in (1, 3):
+                result["observation"]["turn"] = None
+            return result
+        self.reader.recognize = read
+        with patch("guanyi.exec.sts2.locate", side_effect=UnreadFrame("目标未读清")):
+            self.overlay.full.invoke()
+            self.overlay.once.invoke()
+            self.wait(lambda: not self.panel.play.active)
+        self.assertEqual((self.reader.calls, len(self.client.messages)), (6, 4))
+        self.assertIn("已重新识图 5 次", self.panel.tip.detail)
+        self.assertIn("目标未读清", self.panel.tip.detail)
+        self.send.assert_not_called()
+
+    def test_clearer_target_on_identical_pixels_keeps_battle_without_a_duplicate_hand(self):
+        self.panel.memory_switch.invoke()
+        self.panel.play.RETRY_DELAY_MS = 5
+        self.prepare()
+        first = self.panel.result["battle_memory"]
+        self.send.side_effect = ["accepted", "finished"]
+        with patch("guanyi.exec.sts2.locate", side_effect=[UnreadFrame("目标不清"), None, None]):
+            self.overlay.full.invoke()
+            self.wait(lambda: not self.panel.play.active)
+        self.assertEqual(self.commands(), ["play_card", "end_turn"])
+        self.assertEqual(self.reader.calls, 2)
+        reading = self.panel.tasks.snapshot(self.panel.task_id)["output"]
+        self.assertEqual(reading["battle_memory"]["battle_id"], first["battle_id"])
+        self.assertEqual(reading["battle_memory"]["frame_seq"], first["frame_seq"])
+        self.assertEqual(reading["battle_memory"]["rows"], [])
+
+    def test_full_does_not_retry_model_service_failure_reward_or_rejected_proposal(self):
+        self.connect()
+        self.panel.play.RETRY_DELAY_MS = 5
+        read = self.reader.recognize
+        for case in ("service", "reward", "bad_action"):
+            def recognize(*args, **kwargs):
+                result = deepcopy(read(*args, **kwargs))
+                if case == "service":
+                    result.update(ok=False, status="failed", error={"code": "network", "message": "未连接"})
+                elif case == "reward":
+                    result["observation"].update(scene="reward", enemies=[])
+                return result
+            self.reader.recognize = recognize
+            self.client.value["card_index"] = 6
+            previous = self.reader.calls
+            self.overlay.full.invoke()
+            self.overlay.once.invoke()
+            self.wait(lambda: not self.panel.play.active)
+            self.assertEqual(self.reader.calls, previous + 1, case)
+            self.send.assert_not_called()
+
+    def test_turn_only_stops_immediately_on_unread_followup(self):
+        self.prepare(2)
+        self.reader.obs = deepcopy(self.reader.obs)
+        self.reader.obs["player"]["energy"] = None
+        self.send.side_effect = ["accepted", "replan", "accepted"]
+        self.overlay.auto.invoke()
+        self.wait(lambda: not self.panel.play.active)
+        self.assertEqual(self.reader.calls, 2)
+        self.assertEqual(self.commands(), ["play_card", "play_card", "settle"])
+        self.assertIn("能量", self.panel.tip.detail)
+
+    def test_full_never_retries_an_operation_after_dispatch(self):
+        self.prepare(2)
+        self.send.side_effect = UnreadFrame("游戏未及时确认指令。")
+        self.overlay.full.invoke()
+        self.wait(lambda: not self.panel.play.active)
+        self.send.assert_called_once()
+        self.assertEqual(self.reader.calls, 1)
+        self.assertIn("不会重试", self.panel.tip.detail)
 
     def test_prearm_waits_through_preview_and_starts_on_plain_recognition(self):
         self.connect(2)
@@ -372,6 +537,23 @@ class PlayTests(unittest.TestCase):
         self.assertEqual(self.panel.tip.title, "战斗结束")
         self.assertIn("已出 4 张", self.panel.tip.detail)
 
+    def test_kill_on_second_attack_uses_the_same_decision_for_next_target_and_pass(self):
+        enemy = self.reader.obs["enemies"][0]
+        enemy.update(hp=7, statuses=[])
+        self.reader.obs["enemies"].append(dict(enemy, hp=24))
+        self.prepare(3)
+        self.overlay.auto.invoke()
+        self.wait(lambda: not self.panel.play.running)
+        self.assertEqual(self.commands(), ["play_card"] * 3 + ["end_turn", "ended"])
+        packets = [json.loads(bridge.encode(c.args[2], c.args[3], **c.kwargs)[2:])
+                   for c in self.send.call_args_list]
+        self.assertEqual([m["target"] for m in packets[:3]], [0, 0, 1])
+        self.assertEqual([m.get("alive") for m in packets],
+                         [[True, True], [True, True], [False, True], [False, True], None])
+        self.assertEqual(len({m["batch"] for m in packets}), 1)
+        self.assertEqual((self.reader.calls, len(self.client.messages)), (1, 1))
+        self.wait_ready.assert_not_called()
+
     def test_full_does_not_play_if_next_reading_still_shows_previous_turn(self):
         self.prepare(2)
         self.panel.play.full.invoke()
@@ -404,6 +586,36 @@ class PlayTests(unittest.TestCase):
         self.panel.play.auto.invoke()
         self.wait(lambda: not self.panel.play.running)
         self.assertEqual(self.commands(), ["end_turn", "ended"])
+
+    def test_full_after_draw_passes_with_unread_block_and_waits_for_the_next_turn(self):
+        obs = self.reader.obs
+        obs["hand"] = [dict(name="耸肩无视", cost=1, upgraded=False)]
+        obs["player"]["energy"] = 1
+        self.client.value["target_index"] = None
+        self.prepare()
+        self.assertEqual(self.job["turn_plan"]["steps"][-1]["wait_for"], "draw")
+
+        def game(window, size, payload, action, cancel, **kw):
+            if action["action"] == "settle":
+                after = self.reader.obs = deepcopy(obs)
+                after["hand"] = [dict(name="防御", cost=1, upgraded=False) for _ in range(3)]
+                after["player"].update(energy=0, block=None)
+                self.reader.geometry["icon_gallery"] = {"rows": [dict(owner="player", index=0, blue_rim=False)]}
+            if action["action"] == "next_turn":
+                return "finished"
+            return "accepted"
+
+        self.send.side_effect = game
+        self.overlay.full.invoke()
+        self.wait(lambda: not self.panel.play.running)
+        self.assertEqual(self.commands(), ["play_card", "settle", "end_turn", "ended", "next_turn"])
+        self.assertEqual((self.reader.calls, len(self.client.messages)), (2, 1))
+        call = self.send.call_args_list[2]
+        self.assertIsNone(call.args[2]["player"]["block"])
+        packet = json.loads(bridge.encode(call.args[2], call.args[3], **call.kwargs)[2:])
+        self.assertEqual(packet["hand"], [[None, None]] * 3)
+        self.assertEqual(packet["energy"], 0)
+        self.assertEqual(len({c.kwargs["session"] for c in self.send.call_args_list}), 1)
 
     def test_unresolved_suffix_waits_for_recognition_and_discards_old_plan(self):
         self.prepare(3)
@@ -493,7 +705,7 @@ class PlayTests(unittest.TestCase):
         self.assertEqual((msg["card"], msg["target"], msg["enemy"]), ("打击", 0, "敌人"))
         self.assertEqual(set(msg), {"session", "batch", "offset", "energy", "start",
                                     "card", "upgraded", "cost", "target", "index", "enemy",
-                                    "action", "issued", "turn", "count", "enemies"})
+                                    "action", "issued", "turn", "count", "enemies", "alive"})
 
     def test_auto_scope_pins_session_models_and_expected_turn(self):
         self.prepare(3)

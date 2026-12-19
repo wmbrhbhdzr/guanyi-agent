@@ -2,6 +2,7 @@
 
 from ..analysis.sts2 import Sts2AnalysisAdapter
 from ..analysis.sts2_turn import _Turn
+from ..core.errors import UnreadFrame
 
 
 def _choice_slots(job):
@@ -52,6 +53,8 @@ def _play(turn, step, choices):
             or target is not None and not (0 <= target < len(turn.health) and turn.health[target] > 0)):
         raise ValueError("无法核对牌面规则或敌方目标。")
     cost = turn.cost(i)
+    if cost is None or card.get("upgraded") is None:
+        raise UnreadFrame("这张牌的费用或升级状态未读清。")
     if (type(cost) is not int or not 0 <= cost <= turn.energy or type(card.get("upgraded")) is not bool
             or card.get("cost_marked") is False):
         raise ValueError("费用不足或牌面信息不明确。")
@@ -83,7 +86,7 @@ def automatic_actions(job):
     if (payload.get("scene") != "combat" or type(payload.get("turn")) is not int or payload["turn"] < 1
             or not isinstance(hand, list) or type(player.get("hp")) is not int or player["hp"] < 1
             or type(player.get("energy")) is not int or player["energy"] < 0
-            or type(player.get("block")) is not int or player["block"] < 0
+            or (player.get("block") is not None and (type(player["block"]) is not int or player["block"] < 0))
             or not any(e.get("hp") for e in payload.get("enemies") or [])):
         raise ValueError("当前战斗或手牌尚未确认。")
     adapter = Sts2AnalysisAdapter()
@@ -92,6 +95,15 @@ def automatic_actions(job):
 
     proposal = job.get("proposal")
     plan = job.get("turn_plan") or {}
+    if check.get("scope") in ("empty_hand", "no_payable_cards"):
+        expected_scope = "no_payable_cards" if hand else "empty_hand"
+        if (check["scope"] != expected_scope or plan or not proposal or proposal.get("action") != "end_turn"
+                or proposal.get("card_index") is not None or proposal.get("target_index") is not None
+                or not adapter.no_payable_cards(payload)):
+            raise ValueError("无法确认已无可用手牌，请核对局面。")
+        return [{"action": "end_turn", "require_unplayable": True}] if hand else [{"action": "end_turn"}]
+    if player.get("block") is None:
+        raise ValueError("玩家格挡未读清，请核对局面。")
     steps = plan.get("steps") if plan else [proposal]
     if not steps or not isinstance(steps, list) or not isinstance(steps[0], dict):
         raise ValueError("没有可执行的建议。")
@@ -111,11 +123,20 @@ def automatic_actions(job):
     choices = _choice_slots(job)
     limited = plan.get("play_limit") == 1 or tactics.get("本回合出牌上限") == 1 or "昏眩" in turn.statuses
     actions = []
+    # Keep the original enemy slots. Only a completed, deterministic projection
+    # can authorize missing enemies on the next card or the final pass.
+    expected_alive = [True] * len(turn.enemies)
+
+    def append(action):
+        if not all(expected_alive):
+            action = dict(action, expected_alive=expected_alive)
+        actions.append(action)
+
     for pos, step in enumerate(steps):
         if isinstance(step, dict) and step.get("action") == "end_turn":
             if (pos == len(steps) - 1 and not plan.get("boundary") and step.get("card_index") is None
                     and step.get("target_index") is None and _can_end(turn, explicit=True)):
-                actions.append({"action": "end_turn"})
+                append({"action": "end_turn"})
             break
         if not isinstance(step, dict) or step.get("action") != "play_card" or limited and actions:
             break
@@ -125,14 +146,15 @@ def automatic_actions(job):
             if not actions:
                 raise
             break
-        actions.append(play)
+        append(play)
         if play.get("wait_for"):
             break
+        expected_alive = [hp > 0 for hp in turn.health]
     else:
         # Only after consuming the entire approved line. A rejected suffix or
         # uncertain settlement must never become an implicit pass.
         if not plan.get("boundary") and _can_end(turn, explicit=False):
-            actions.append({"action": "end_turn"})
+            append({"action": "end_turn"})
     if not actions:
         raise ValueError("当前没有可安全执行的操作，请核对局面。")
     return actions

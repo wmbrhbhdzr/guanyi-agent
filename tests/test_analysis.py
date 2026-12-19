@@ -93,6 +93,38 @@ class SingleHitTests(unittest.TestCase):
         self.payload["enemies"][0]["block"] = 2
         self.assertFalse(self.check(reason=reason)["ok"])
 
+    def test_short_finish_claims_use_the_selected_hit_and_publish_only_an_estimate(self):
+        for reason in ("直接造成斩杀。", "可以直接击杀该目标。", "优先针对外骨骼虫的极低血量施压，直接造成斩杀。",
+                       "优先针对血量极低的目标施压，利用其4点血量特性实现快速击杀。",
+                       "目标只剩4点生命，可以击杀。", "优先击杀残血的外骨骼虫。", "愤怒+可直接斩杀。"):
+            with self.subTest(reason=reason):
+                result = self.check(reason=reason)
+                self.assertTrue(result["ok"], result["errors"])
+                checked = result["reason_check"]["checked_reason"]
+                self.assertIn("估算", checked)
+                self.assertIn("9 点伤害", checked)
+                self.assertIn("4 点生命", checked)
+                self.assertNotIn("击杀", checked)
+                self.assertNotIn("斩杀", checked)
+
+    def test_finish_is_not_permission_to_ignore_other_claims(self):
+        for reason in ("利用其9点血量特性实现快速击杀。", "目标只剩5点生命，可以击杀。",
+                       "直接击杀所有敌人。", "敌人直接击杀玩家。", "必定击杀。", "无法直接击杀。",
+                       "优先击杀其他敌人。", "优先击杀所有目标。", "打击可直接斩杀。", "优先击杀5血目标。",
+                       "优先针对其他敌人施压，直接造成斩杀。", "造成4点伤害，直接斩杀。",
+                       "造成九点伤害实现快速击杀。", "直接斩杀后抽一张牌。", "直接斩杀，再击杀。"):
+            with self.subTest(reason=reason):
+                result = self.check(reason=reason)
+                self.assertFalse(result["ok"])
+                self.assertIsNone(result["reason_check"]["checked_reason"])
+        for option in (dict(cautions=["可以击杀"]), dict(citations=self.refs[:-1]),
+                       dict(evidence=["payload.enemies[1].hp"]), dict(citations=["K999"])):
+            self.assertFalse(self.check(reason="可以直接击杀。", **option)["ok"])
+        self.payload["enemies"][0]["hp"] = 10
+        result = self.check(reason="直接造成斩杀。")
+        self.assertFalse(result["ok"])
+        self.assertIn("剩余 1 点生命", result["errors"][0])
+
     def test_cap_is_not_a_subtraction_and_cannot_raise_a_smaller_hit(self):
         enemy = self.payload["enemies"][0]
         enemy["hp"] = 19

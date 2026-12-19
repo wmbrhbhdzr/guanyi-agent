@@ -132,6 +132,42 @@ class WindowAdviceTests(unittest.TestCase):
         self.assertEqual(mode, "skip")
         self.assertIn("格挡", tip.detail)
 
+    def test_no_payable_cards_preserves_unknown_block_and_rechecks_frame_without_a_model(self):
+        for backend, current in (("local", True), ("cloud", True), ("local", False)):
+            payload = valid_observation()
+            payload["player"].update(energy=0, block=None)
+            payload["hand"] = [card("防御") for _ in range(3)]
+            frame = self.capture(payload, icon_gallery={"rows": [dict(owner="player", index=0, blue_rim=False)]})
+            mode, draft = self.advice.prepare(frame, backend, allow_empty=True)
+            self.assertEqual(mode, "ready")
+            job = self.service.start(draft["task_id"], backend=backend, automatic=True)
+            result = self.service.run(job["analysis_id"], current_check=lambda: current)
+            self.assertEqual(result["state"], "succeeded" if current else "stale")
+            self.assertIsNone(result["input"]["payload"]["player"]["block"])
+            if current:
+                self.assertEqual(result["proposal"]["action"], "end_turn")
+                self.assertEqual(result["check"]["scope"], "no_payable_cards")
+                self.assertEqual(result["attempts"], 0)
+            else:
+                self.assertIsNone(result["proposal"])
+        self.assertFalse(self.local.messages or self.cloud.messages)
+
+    def test_unknown_block_still_holds_if_a_card_may_be_playable(self):
+        for c in (card("愤怒", 0), card("打击", "X"), card("打击", None),
+                  dict(card("打击", None), cost_marked=False, upgraded=None), dict(card("打击"), name=None)):
+            with self.subTest(card=c):
+                payload = valid_observation()
+                payload["player"].update(energy=0, block=None)
+                payload["hand"] = [card("防御"), c]
+                mode, tip = self.advice.prepare(self.capture(payload), "local", allow_empty=True)
+                self.assertEqual(mode, "skip")
+        payload = valid_observation()
+        payload["player"].update(energy=0, block=0)
+        frame = self.capture(payload, icon_gallery={"rows": [dict(owner="player", index=0, blue_rim=True)]})
+        mode, tip = self.advice.prepare(frame, "local", allow_empty=True)
+        self.assertEqual(mode, "skip")
+        self.assertIn("蓝框", tip.detail)
+
     def test_dynamic_changes_must_not_reuse_old_advice(self):
         for changes in (dict(block=3), dict(hp=19), dict(intent_damage=9, intent="攻击"),
                         dict(statuses=[dict(name="力量", amount=2)])):
@@ -274,6 +310,32 @@ class WindowAdviceTests(unittest.TestCase):
         self.assertIn("重新识图", tip.detail)
         self.assertNotIn("99", tip.detail)
         self.assertEqual(len(self.local.messages), 1)
+
+    def test_estimated_finisher_keeps_original_slot_and_uses_checked_text(self):
+        self.service.retriever = None
+        payload = valid_observation()
+        payload["player"]["block"] = 0
+        payload["hand"] = [card("防御"), card("打击"), card("防御"), card("黏液"), card("打击")]
+        enemy = dict(name="树叶史莱姆（中）", hp=32, max_hp=32, statuses=[], block=0,
+                     intent="添加状态牌×2", intent_damage=None, intent_hits=None)
+        payload["enemies"] = [enemy, dict(enemy, hp=2, max_hp=14, name="树叶史莱姆（小）", intent="添加状态牌×1")]
+        for backend, client, reason in (
+            ("local", self.local, "优先针对血量极低的小史莱姆施压，利用其2点血量特性实现快速击杀。"),
+            ("cloud", self.cloud, "优先针对树叶史莱姆（小）的极低血量施压，直接造成斩杀。"),
+        ):
+            client.value.update(card_index=4, target_index=1, reason=reason, citations=["K2"],
+                                evidence=["payload.player.energy", "payload.hand[4].name", "payload.hand[4].cost"])
+            mode, task = self.advice.prepare(self.capture(payload), backend)
+            self.assertEqual(mode, "ready")
+            job = self.service.run(self.service.start(task["task_id"], backend=backend, automatic=True)["analysis_id"])
+            self.assertEqual(job["state"], "succeeded", job["summary"])
+            self.assertEqual(job["candidate"]["reason"], reason)
+            self.assertIn("估算", job["proposal"]["reason"])
+            self.assertNotIn(reason, job["summary"])
+            self.assertEqual(job_tip(job).kind, "suggestion")
+            self.assertEqual((job["proposal"]["card_index"], job["proposal"]["target_index"]), (4, 1))
+            self.assertEqual(job["turn_plan"]["steps"][-1]["wait_for"], "draw")
+            self.assertEqual(len(client.messages), 1)
 
     def test_superseded_running_job_is_stale_without_reclassifying_its_draft(self):
         self.local.callback = self.advice.reset
