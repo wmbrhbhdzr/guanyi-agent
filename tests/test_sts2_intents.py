@@ -23,6 +23,21 @@ class IntentTests(unittest.TestCase):
                 self.assertEqual(parts, expected)
                 self.assertEqual(intent_label(parts), "攻击、添加状态牌×3、增益、防御")
 
+    def test_purple_card_description_needs_an_explicit_adjacent_status_label(self):
+        payload = valid_observation()
+        enemy = payload["enemies"][0]
+        enemy.update(intent_damage=None, intent_hits=None, intent="蓝色向上箭头，增益+紫色竖卡片，添加状态牌×1")
+        self.assertEqual(intent_parts(enemy), [dict(kind="buff"), dict(kind="status_card", count=1)])
+        self.assertIsNone(Sts2AnalysisAdapter().automatic_hold(payload))
+        self.assertEqual(intent_parts(dict(intent="紫色卡牌形图标，添加2张状态牌+攻击",
+                                          intent_damage=6, intent_hits=1)),
+                         [dict(kind="status_card", count=2), dict(kind="attack", damage=6, hits=1)])
+        for word in ("紫色竖卡片", "紫色竖卡片，效果不明", "紫色竖卡片，减益",
+                     "紫色竖卡片，添加状态牌×0", "紫色竖卡片+添加状态牌×1", "紫色竖卡片，攻击"):
+            enemy.update(intent=word)
+            with self.subTest(word=word):
+                self.assertTrue(Sts2AnalysisAdapter().automatic_hold(payload))
+
     def test_shape_alone_negation_and_unknowns_are_not_interpreted(self):
         for text in ("蓝色向上箭头", "红色向下箭头", "盾牌", "不会攻击", "攻击力", "状态牌×0", "沙漏"):
             self.assertEqual(intent_parts(dict(intent=text)), [dict(kind="other", text=text)])

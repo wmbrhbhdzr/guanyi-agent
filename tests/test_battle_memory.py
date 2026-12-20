@@ -216,6 +216,63 @@ class BattleTests(unittest.TestCase):
         raw["observation"]["enemies"][0].update(statuses=[{"name":"埋地","amount":1}], hp=37)
         self.assertIsNone(self.candidate(self.finish(self.begin(), raw)))
 
+    def bar_frame(self, name="甲", *, turn=3, gap=False, x=700, player_x=180, maximum=80):
+        self.seq += 1
+        raw = reading(self.seq, (name, maximum, x), turn=turn)
+        raw["icon_gallery"] = dict(rows=[dict(owner="player", anchor=[player_x, 360],
+                                              span=[player_x, player_x+105])])
+        if gap:
+            raw["monster_gallery"] = dict(rows=[], alignment="ambiguous")
+        elif name:
+            raw["monster_gallery"]["rows"][0].update(applied=True, candidate={"name": name})
+        return self.finish(self.begin(), raw)
+
+    def test_repeated_missing_bars_suspend_the_track_until_strict_reacquisition(self):
+        source = self.confirm(self.bar_frame())
+        old = source["battle_memory"]
+        for _ in range(3):
+            gap = self.bar_frame(None, turn=4, gap=True)
+            self.assertEqual(gap["battle_memory"]["battle_id"], old["battle_id"])
+            self.assertIsNone(gap["battle_memory"]["rows"][0]["track_id"])
+            self.assertIsNone(self.candidate(gap))
+            self.assertIsNone(self.memory.hand_evidence(result=gap))
+            self.assertNotIn("battle_memory", self.observations.create(gap))
+        restored = self.bar_frame(None, turn=4)
+        row = restored["battle_memory"]["rows"][0]
+        self.assertEqual(row["track_id"], old["rows"][0]["track_id"])
+        self.assertEqual(row["candidate"], "甲")
+        self.assertEqual(row["source_task_id"], source["task_id"])
+        self.assertIsNone(restored["observation"]["enemies"][0]["name"])
+
+    def test_shape_history_is_display_only_and_requires_two_consistent_frames(self):
+        self.bar_frame()
+        once = self.bar_frame(None)
+        self.assertNotIn("甲", once["battle_memory"]["rows"][0]["reason"])
+        self.bar_frame()
+        self.bar_frame()
+        for gap in (True, False):
+            raw = self.bar_frame(None, gap=gap)
+            self.assertIn("甲", raw["battle_memory"]["rows"][0]["reason"])
+            self.assertIsNone(self.candidate(raw))
+            self.assertIsNone(raw["observation"]["enemies"][0]["name"])
+        self.assertNotIn("甲", self.bar_frame(None)["battle_memory"]["rows"][0]["reason"])
+
+    def test_gap_does_not_refresh_evidence_or_allow_movement_and_replacement(self):
+        for changes in (dict(x=718), dict(player_x=220), dict(maximum=85), dict(turn=3),
+                        dict(turn=5), dict(name="乙"), dict(name="甲", maximum=None), dict(expired=True)):
+            with self.subTest(changes=changes):
+                self.memory.reset()
+                self.now = 0
+                first = self.confirm(self.bar_frame())["battle_memory"]
+                self.now = 99
+                self.bar_frame(None, turn=4, gap=True)
+                self.now = 121 if changes.get("expired") else 100
+                args = dict(name=None, turn=4)
+                args.update((k,v) for k,v in changes.items() if k != "expired")
+                frame = self.bar_frame(**args)
+                self.assertNotEqual(frame["battle_memory"]["battle_id"], first["battle_id"])
+                self.assertIsNone(self.candidate(frame))
+
     def test_exit_and_uncertain_scene_cannot_resume(self):
         for scene in ("map", "reward", "menu", "unknown"):
             first = self.confirm(self.frame(KNOWN))

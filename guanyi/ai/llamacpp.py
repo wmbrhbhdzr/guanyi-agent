@@ -47,11 +47,6 @@ def request_format(messages):
         })
         schema["required"].extend(["settlement", "continuation"])
     slots = [r["card_index"] for r in rules if r["allowed_target_indices"]]
-    # When a direct alternative exists, the conservative local policy avoids
-    # high-risk life payments. Keep the original rules for checks and review.
-    if tactics.get("优先比较的其他牌位"):
-        risky = {r["card_index"] for r in tactics.get("自损牌", []) if r["高风险"]}
-        slots = [i for i in slots if i not in risky]
     limits = tactics.get("allowed_actions")
     if limits:
         schema["properties"]["action"]["enum"] = limits
@@ -61,16 +56,11 @@ def request_format(messages):
         schema["properties"]["card_index"] = {"enum": [*slots, None]}
     if slots and all(i in tactics.get("随机目标牌位", ()) for i in slots):
         schema["properties"]["target_index"] = {"type": "null"}
-        schema["properties"]["reason"] = {"type": "string", "enum": [
-            "让游戏随机选敌人。", "随机目标无法预先指定。"]}
     if tactics.get("可单击解围的牌位"):
         schema["properties"]["card_index"] = {"enum": [*tactics["可单击解围的牌位"], None]}
         schema["properties"]["target_index"] = {"enum": [0, None]}
     if slots and (tactics.get("费用不明的牌位") or tactics.get("可单击解围的牌位")):
         schema["properties"]["action"]["enum"] = ["play_card", "abstain"]
-    reasons = tactics.get("可选理由")
-    if reasons:
-        schema["properties"]["reason"] = {"type": "string", "enum": reasons}
     refs = [item["id"] for item in content.get("knowledge", [])]
     if refs:
         schema["properties"]["citations"]["items"] = {"type": "string", "enum": refs}
@@ -196,6 +186,10 @@ class LlamaCppTextClient:
                 content = "\n".join(p["text"] for p in content if p["type"] == "text")
             text_messages.append({"role": item["role"], "content": content})
         schema = request_format(text_messages)
+        # The local formatter appends an evidence instruction and constrains
+        # JSON output. Archive the actual post-format prompt, not a reconstruction.
+        if (trace := options.get("decision_trace")) is not None:
+            trace.update(system=text_messages[0]["content"], schema=schema)
         return _local_chat({
             "model": self.model, "messages": text_messages,
             "stream": False, "temperature": 0, "max_tokens": self.max_tokens,

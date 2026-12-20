@@ -92,6 +92,15 @@ class WindowAdviceTests(unittest.TestCase):
         self.assertFalse(self.obs.list_saved())
         self.assertEqual(self.local.messages, [])
 
+    def test_count_mismatch_reports_both_counts_without_starting_a_decision(self):
+        mode, tip = self.advice.prepare(self.capture(monster_gallery=dict(rows=[], alignment="ambiguous"),
+                                       icon_gallery=dict(rows=[dict(owner="player")])), "local")
+        self.assertEqual(mode, "skip")
+        self.assertIn("1 名敌人", tip.detail)
+        self.assertIn("0 条敌人血条", tip.detail)
+        self.assertTrue(tip.retry_vision)
+        self.assertFalse(self.local.messages)
+
     def test_unknown_name_is_not_an_implicit_acceptance_or_new_identity(self):
         first = self.capture()
         task = self.obs.create(first["output"], run_id="run-x")
@@ -287,6 +296,18 @@ class WindowAdviceTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             self.service.start(key, backend="local", automatic=True)
 
+    def test_punctuation_only_abstention_retries_once_locally(self):
+        for backend, reason, count in (("local", ",", 2), ("local", "手牌被遮挡", 1), ("cloud", ",", 1)):
+            client = self.local if backend == "local" else self.cloud
+            client.messages.clear()
+            client.value.update(action="abstain", card_index=None, target_index=None,
+                                reason=reason, evidence=[], citations=[])
+            _, job = self.run_advice(backend)
+            self.assertEqual(job["state"], "abstained")
+            self.assertEqual(len(client.messages), count)
+            self.assertEqual("empty_abstention" in job["decision_trace"], count == 2)
+            self.assertIn("模型", job_tip(job).title)
+
     def test_blocked_action_not_displayed(self):
         self.local.value["card_index"] = 20
         _, job = self.run_advice()
@@ -296,6 +317,7 @@ class WindowAdviceTests(unittest.TestCase):
         self.assertIn("动作", tip.title)
         self.assertIn("手牌索引越界", tip.detail)
         self.assertIn("看本回合", tip.detail)
+        self.assertNotIn("未采用 ·", tip.detail)
         self.assertNotIn(job["candidate"]["reason"], tip.detail)
 
     def test_blocked_reason_shows_only_the_check_and_reuses_the_failure(self):
@@ -306,6 +328,9 @@ class WindowAdviceTests(unittest.TestCase):
         self.assertEqual((mode, last["analysis_id"]), ("reuse", job["analysis_id"]))
         tip = job_tip(last, continuous=True)
         self.assertIn("理由", tip.title)
+        self.assertEqual(tip.kind, "error")
+        self.assertIn("未采用 · 第1张「打击」 → 敌人1「敌人」", tip.detail)
+        self.assertNotIn("第1张", job_tip(dict(last, candidate_check={"ok": True})).detail)
         self.assertIn(job["check"]["errors"][0], tip.detail)
         self.assertIn("重新识图", tip.detail)
         self.assertNotIn("99", tip.detail)

@@ -4,11 +4,12 @@ from dataclasses import dataclass
 
 from ..analysis.sts2 import Sts2AnalysisAdapter, proposal_summary
 from ..analysis.sts2_turn import turn_lines
-from ..core.errors import ValidationError
+from ..core.errors import UnreadFrame, ValidationError
 from ..observation.contracts import adapter_for, extract_payload
-from ..observation.sts2_tracking import boundary
+from ..observation.sts2_tracking import boundary, enemy_rows
 from ..vision.sts2_intents import intent_parts
 from ..vision.status_counters import block_warnings
+from .play_plan import automatic_actions, manual_choice
 
 
 @dataclass(frozen=True)
@@ -21,6 +22,7 @@ class Tip:
     compact: str = ""
     wait_for: str = ""
     retry_vision: bool = False
+    auto_hold: str = ""
 
 
 def position_label(payload):
@@ -37,8 +39,29 @@ def between_battles(continuous):
                "上场建议已清空  ·  最小化会停止采集", kind="between")
 
 
+def rejected_action(job):
+    """Label a checked slot for diagnosis without promoting rejected prose or a changed opener."""
+    if (job.get("state") != "blocked" or not (job.get("check") or {}).get("basic_ok")
+            or job.get("candidate_check")):
+        return ""
+    candidate = job.get("candidate") or {}
+    if candidate.get("action") == "end_turn":
+        return "未采用 · 结束回合"
+    payload = (job.get("input") or {}).get("payload") or {}
+    hand, enemies = payload.get("hand") or [], payload.get("enemies") or []
+    index, target = candidate.get("card_index"), candidate.get("target_index")
+    if candidate.get("action") != "play_card" or type(index) is not int or not 0 <= index < len(hand):
+        return ""
+    label = f'未采用 · 第{index+1}张「{hand[index].get("name") or "名称未知"}」'
+    if target is not None:
+        if type(target) is not int or not 0 <= target < len(enemies):
+            return ""
+        label += f' → 敌人{target+1}「{enemies[target].get("name") or "名称未知"}」'
+    return label
+
+
 def job_tip(job, *, continuous=False):
-    """Never expose a rejected candidate or present an archived result as live."""
+    """Keep rejected prose out of live tips and never present history as live."""
     if job.get("restored"):
         return Tip("历史分析", "请重新采集当前画面")
     state = job["state"]
@@ -77,8 +100,7 @@ def job_tip(job, *, continuous=False):
                     detail += " · 仍有致命风险"
                 if plan["boundary"]:
                     detail += " · " + plan["boundary"]
-                return Tip(action, detail, context, "suggestion", captured[11:19], compact, wait_for)
-            if wait_for:
+            elif wait_for:
                 follow = "结算后点“看本回合”" if job.get("automatic") else "结算后重新采集"
                 if continuous:
                     follow = "结算后自动续算"
@@ -87,6 +109,10 @@ def job_tip(job, *, continuous=False):
                 detail = "结算后自动续算。" if continuous else "先确认敌人已眩晕。"
             elif plan.get("order_check", {}).get("direct_clear") and proposal:
                 detail = proposal["reason"]
+            elif plan.get("manual_reason"):
+                detail = plan["manual_reason"] + "。"
+            elif plan["boundary"] == "目标可能已清空":
+                detail = "预计清场，等待游戏结算。"
             elif plan["boundary"]:
                 detail = plan["boundary"] + ("，结算后自动续算。" if continuous else "，请重新采集。")
             elif plan.get("note") or plan.get("order_check"):
@@ -102,16 +128,45 @@ def job_tip(job, *, continuous=False):
             detail += f'\n同场推测，{event["可能打出"]}可能消耗了{event["可能消耗"]}。'
         elif any((c.get("name") or "").rstrip("+＋") == "痛殴" for c in payload.get("hand") or []):
             detail += "\n缺少同场依据，痛殴当前伤害待核对。"
-        return Tip(action, detail.strip(), context, "suggestion", captured[11:19], compact, wait_for)
+        choice = manual_choice(job)
+        hold = ""
+        if choice:
+            count, instruction = choice
+            prefix = f"自动可先出 {count} 张。" if count else "首步需要选牌。"
+            detail = prefix + instruction + "，再点“看本回合”。" + ("升级后按牌名出牌。" if "升级" in instruction else "")
+            if not count:
+                hold = "需要手动选牌"
+        if (not hold and not job.get("restored") and job.get("game") == "sts2"
+                and job["input"]["source"].get("kind") == "window" and (job.get("check") or {}).get("ok")):
+            # Detect known refusals before enabling an action. A transient
+            # reading error can still use the automatic re-capture budget.
+            try:
+                automatic_actions(job)
+            except UnreadFrame:
+                pass
+            except ValueError as exc:
+                hold, detail = "需要手动核对", str(exc)
+        if not hold and (plan or {}).get("exhaust_preview"):
+            detail += "\n" + plan["exhaust_preview"]
+        if not hold and (plan or {}).get("power_preview"):
+            detail += "\n" + plan["power_preview"]
+        if (plan or {}).get("lethal_risk") and not plan.get("play_limit"):
+            detail = "仍有致命风险，请核对来袭和格挡。" + detail
+        return Tip(action, detail.strip(), context, "suggestion", captured[11:19], compact, wait_for,
+                   auto_hold=hold)
     if state == "blocked":
         check = job.get("check") or {}
         errors = check.get("errors") or []
         title = "建议理由未通过核对" if check.get("basic_ok") else "建议动作未通过核对"
         retry = "同一局面不重复分析，可点“重新识图”。" if continuous else "可点“看本回合”重试。"
-        detail = (errors[0] if errors else "可在主窗查看核对结果") + "\n" + retry
+        detail = "\n".join(filter(None, (rejected_action(job), errors[0] if errors else "可在主窗查看核对结果", retry)))
         return Tip(title, detail, context, "error")
+    if state == "abstained":
+        reason = (job.get("proposal") or {}).get("reason") or ""
+        return Tip("模型暂未给出动作", reason if any(c.isalnum() for c in reason)
+                   else "模型没有说明原因，可点“看本回合”重试。", context)
     labels = {"queued": "正在分析", "running": "正在分析", "cancelled": "分析已停止",
-              "insufficient": "信息不足", "abstained": "暂无确定操作",
+              "insufficient": "信息不足",
               "timeout": "分析超时", "failed": "分析失败", "stale": "局面已变化"}
     detail = (job.get("error") or {}).get("message") or job.get("summary", "").split("\n", 1)[0]
     return Tip(labels.get(state, "暂无法建议"), detail, context,
@@ -170,6 +225,10 @@ class WindowAdvice:
         gallery = result.get("icon_gallery") or {}
         if ((result.get("monster_gallery") or {}).get("alignment") == "ambiguous"
                 or gallery.get("enemy_alignment") == "ambiguous"):
+            expected = len(payload.get("enemies") or [])
+            located = len(enemy_rows(result))
+            if expected != located:
+                return hold or f"识图读到 {expected} 名敌人，定位到 {located} 条敌人血条，请重新采集"
             return hold or "敌人和血条无法对应，请重新采集"
         if not hold and gallery.get("rows"):
             # automatic_hold already checked whether a missing player block matters.
@@ -226,7 +285,7 @@ class WindowAdvice:
                             or (not evidence and not (last.get("tactics") or {}).get("同场推测", {}).get("痛殴"))):
                         return "reuse", last
                 steps = (last.get("turn_plan") or {}).get("steps", [])
-                if len(steps) > 1 and steps[-1].get("wait_for"):
+                if len(steps) > 1 and (steps[-1].get("wait_for") or steps[0].get("upgrade_all")):
                     pending = self.analysis_id
 
         self.reset()

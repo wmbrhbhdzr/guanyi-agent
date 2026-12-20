@@ -324,6 +324,37 @@ def _exclude_hand_badges(pixels, bars, shields):
         abs(y-cy) <= radius and cx-radius <= x <= end <= cx+radius for cx, cy in centers)]
 
 
+def _short_health_bars(pixels, red, anchors):
+    """Check tiny red caps separately so they cannot join or split normal bars."""
+    height, width = pixels.shape[:2]
+    top, bottom = int(height*.32), int(height*.79)
+    components = cv2.connectedComponentsWithStats(red[top:bottom].astype(np.uint8))[2]
+    for x, y, w, h, area in components[1:]:
+        if not (1 <= w <= 6 and 2 <= h <= 4 and area >= 4 and x > 10):
+            continue
+        x, y = int(x), int(y) + top + (int(h)-1)//2
+        if any(left-10 <= x < right and abs(by-y) < 20 for left, by, right in anchors):
+            continue
+        # An isolated red speck is not sufficient. Look for a centred HP
+        # label with room for the dark empty rail on both sides of it.
+        limit = min((left-4 for left, by, _ in anchors if left > x and abs(by-y) <= 6), default=width)
+        columns = _hp_label_columns(pixels[y-5:y+7, x:min(x+150, limit)], anchored=True)
+        if columns is None:
+            continue
+        gaps = np.flatnonzero(np.diff(columns) > 14)
+        last = int(columns[gaps[0]] if len(gaps) else columns[-1])
+        first = int(columns[0])
+        span = first + last
+        if not (7 <= last-first <= 44 and 54 <= span <= 220 and x+span <= limit):
+            continue
+        rail = pixels[y:y+2, x:x+span]
+        for side in (rail[:, 7:first-3], rail[:, last+4:span-6]):
+            if side.shape[1] < 6 or (np.max(np.abs(side - (16, 26, 16)), axis=2) <= 12).mean() < .8:
+                break
+        else:
+            yield x, y, x+span
+
+
 def _health_bars(pixels, *, anchored=False, shields=None):
     height, width = pixels.shape[:2]
     # The flat red fill is broken by the hp text. Merge collinear runs on either side.
@@ -377,6 +408,7 @@ def _health_bars(pixels, *, anchored=False, shields=None):
             bar_end = min(next_x, max(end, round(x + float(cluster[0] + cluster[-1]))))
             anchors.append((x, y, bar_end))
     if anchored:
+        anchors.extend(_short_health_bars(pixels, red, anchors))
         anchors = _exclude_hand_badges(pixels, anchors, blue)
     return sorted(anchors)
 
@@ -793,8 +825,13 @@ def _realign_strip(row, grids, image, templates, right, default):
         anchors = {0: hits[0]} if factor == default and hits and hits[0]["slot"] == 0 else {}
         if factor == default and not hits and dx:
             anchors[dx] = _match(pixels, cx+dx, cy, templates, px_f=px_f, source=image)
+        # A small pitch error can accumulate past the search radius at the
+        # final icon. Only respace an otherwise consecutive strip, and still
+        # require every identity to agree under the new grid.
+        prefix = (slots >= 3 and factor == default
+                  and [hit["slot"] for hit in hits] == list(range(slots-1)))
         for shift, first in anchors.items():
-            if first and first.get("counter_overlap"):
+            if first and (first.get("counter_overlap") or prefix):
                 end = cx + (slots-1)*SLOT_PITCH
                 half = SLOT_PITCH // 2
                 columns = np.nonzero(_foreground(pixels[cy-10:cy+9, end-half:end+half]))[1]
@@ -921,6 +958,14 @@ def apply_icon_matches(observation, gallery):
                     row["discarded_duplicate_slots"] = list(range(end, len(statuses)))
                     del statuses[end:]
         matched_slots = {hit["slot"] for hit in hits}
+        # Compare the raw names before clearing unmatched identities below.
+        # A trailing unknown icon need not erase the counts of a complete,
+        # explicitly named prefix. Never transfer a number between slots.
+        prefix_aligned = (len(statuses) > len(hits) >= 2
+                          and all(h["slot"] == i and statuses[i].get("name") == h["name"]
+                                  for i, h in enumerate(hits))
+                          and all(i not in row.get("quiet_slots", []) and s.get("name") is None
+                                  for i, s in enumerate(statuses[len(hits):], len(hits))))
         for slot, status in enumerate(owner.get("statuses") or []):
             if slot not in matched_slots and status.get("source") not in ("tooltip", "both"):
                 # A known icon transcribed in the wrong position must not leave
@@ -934,7 +979,7 @@ def apply_icon_matches(observation, gallery):
             continue
         statuses = owner.get("statuses") or []
         # A model can omit icons. Only carry over a count on compatible aligned rows.
-        aligned = len(statuses) == hits[-1]["slot"] + 1
+        aligned = prefix_aligned or len(statuses) == hits[-1]["slot"] + 1
         for hit in hits:
             slot, name = hit["slot"], hit["name"]
             if slot > len(statuses):
@@ -952,7 +997,18 @@ def apply_icon_matches(observation, gallery):
 
 
 def clear_resolved_status_notes(observation, gallery):
-    """Only discard an obsolete name warning for a single fully matched strip."""
+    """Only discard obsolete name warnings backed by the matching strip."""
+    player = [row for row in gallery["rows"] if row["owner"] == "player"]
+    if len(player) == 1 and not observation.get("tooltips"):
+        statuses = observation["player"].get("statuses") or []
+        hits = player[0].get("matches", [])
+        if hits and len(hits) == len(statuses) and all(hit.get("applied") and hit["slot"] == i
+                and hit["name"] == statuses[i].get("name") for i, hit in enumerate(hits)):
+            def resolved_player(note):
+                m = re.fullmatch(r"玩家血条下第([1-9]\d?)个图标名称未匹配，仅记录可见数值(-?\d+)。?", note)
+                return m and int(m[1]) <= len(hits) and statuses[int(m[1])-1].get("amount") == int(m[2])
+
+            observation["uncertainties"] = [n for n in observation.get("uncertainties", []) if not resolved_player(n)]
     enemies = observation.get("enemies") or []
     rows = [r for r in gallery["rows"] if r["owner"] == "enemy"]
     if (len(enemies) != 1 or len(rows) != 1 or observation.get("tooltips")
@@ -971,8 +1027,16 @@ def clear_resolved_status_notes(observation, gallery):
         if single:
             i = "一二三四五六七八九十".index(single[1])
             return i < len(statuses) and (not single[2] or str(statuses[i].get("amount")) == single[2])
+        if len(hits) == 2:
+            pair = re.fullmatch(r"敌人血条下[两二]个状态图标(?:的具体)?名称无法确[定认]；"
+                                r"左侧图标旁可见数字(-?\d+)，右侧图标旁可见数字(-?\d+)。?", note)
+            if pair:
+                return all(status.get("amount") == int(value) for status, value in zip(statuses, pair.groups()))
+            shape = r"为[红黄蓝绿紫白黑橙金]色[\u4e00-\u9fff]{1,8}图标"
+            if re.fullmatch(rf"敌人血条下[两二]个状态图标(?:的具体)?名称无法确[定认]；左侧{shape}，右侧{shape}。?", note):
+                return True
         group = re.fullmatch(r"敌人血条下([两二三四五六七八九十])个状态图标(?:的具体)?名称"
-                             r"(?:未显示，无法确认|无法从画面确认)(?:，仅记录可见数值([\d、]*))?。?", note)
+                             r"(?:未显示，无法确认|无法从画面确认|无法确[定认])(?:，仅记录可见数值([\d、]*))?。?", note)
         if group and "一二三四五六七八九十".index(group[1].replace("两", "二"))+1 == len(hits):
             return not group[2] or group[2] == "、".join(str(s.get("amount")) for s in statuses)
         return False

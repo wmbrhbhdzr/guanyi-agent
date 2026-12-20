@@ -32,12 +32,23 @@ def card_block(card):
     lines = ["## 【%s】%s" % (card.get("name", "?"), card.get("id", "")), ""]
     cost = "X" if card.get("is_x_cost") else card.get("cost")
     effect = clean_text(card.get("description"))
+    upgrade = clean_text(card.get("upgrade_description"))
+    # The pinned 198a4ea1 snapshot omits the prerequisite on both versions.
+    # Correct that wording only, including when rebuilding the bundled KB.
+    if card.get("id") == "FORGOTTEN_RITUAL":
+        condition = "如果你在本回合消耗过卡牌，则"
+        if re.fullmatch(r"获得\d+ ?点能量。", effect):
+            effect = condition + effect
+        if re.fullmatch(r"获得\d+ ?点能量。", upgrade):
+            upgrade = condition + upgrade
     if cost == -1:
         cost = None
     # CLUMSY's description is empty; its behaviour is in the two keywords.
     if card.get("id") == "CLUMSY" and {"不能被打出", "虚无"} <= set(card.get("keywords") or []):
         cost = None
         effect = "不能被打出。若回合结束时仍在手牌中，因虚无而消耗。"
+    elif not effect and "不能被打出" in (card.get("keywords") or []):
+        effect = "不能被打出。"
     tags = [
         "费用 %s" % (cost if cost is not None else "—"),
         "类型 %s" % (card.get("type") or "—"),
@@ -52,6 +63,8 @@ def card_block(card):
     for key, label in (("damage", "伤害"), ("block", "格挡"), ("hit_count", "段数"),
                        ("cards_draw", "抽牌"), ("energy_gain", "获得能量"), ("hp_loss", "失去生命"),
                        ("star_cost", "星费")):
+        if key == "energy_gain" and card.get("id") == "FORGOTTEN_RITUAL":
+            continue  # A standalone number would drop the condition again.
         if card.get(key):
             nums.append("%s %s" % (label, card[key]))
     if nums:
@@ -61,8 +74,8 @@ def card_block(card):
             "%s %s 层" % (p.get("power"), p.get("amount")) for p in card["powers_applied"]))
     if card.get("keywords"):
         lines.append("- 关键词：%s" % "、".join(card["keywords"]))
-    if card.get("upgrade_description"):
-        lines.append("- 升级后：%s" % clean_text(card["upgrade_description"]))
+    if upgrade:
+        lines.append("- 升级后：%s" % upgrade)
     elif card.get("upgrade"):
         lines.append("- 升级：%s" % json.dumps(card["upgrade"], ensure_ascii=False))
     lines.append("- 来源：spire-codex `/api/cards?lang=%s`（id=%s，版权 Mega Crit Games）"

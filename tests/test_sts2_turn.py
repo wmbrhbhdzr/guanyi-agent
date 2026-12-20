@@ -8,7 +8,8 @@ import unittest
 
 from guanyi.ai.llamacpp import request_format
 from guanyi.analysis.sts2 import Sts2AnalysisAdapter, parse_proposal
-from guanyi.analysis.sts2_turn import build_turn, remaining_turn, turn_lines
+from guanyi.analysis.sts2_turn import _Turn, build_turn, remaining_turn, turn_lines
+from guanyi.analysis.config import system_prompt
 from guanyi.app.analysis_service import AnalysisService
 from guanyi.app.observation_service import ObservationService
 from guanyi.app.window_advice import job_tip
@@ -59,6 +60,107 @@ class TurnTests(unittest.TestCase):
         self.assertEqual(turn["steps"][1]["hand_position"], 2)
         self.assertIn("第 2 张  打击+ → 敌人 2", turn_lines(turn, self.payload))
         self.assertIn("原第3张", turn_lines(turn, self.payload, details=True))
+
+    def test_effects_are_offered_without_ranking_or_steering_the_opener(self):
+        self.enemy.update(hp=90, max_hp=90, intent_damage=23)
+        self.player.update(block=0, statuses=[dict(name="敏捷", amount=1)])
+        ctx = self.context(card("防御"), card("邪眼"), card("非凡技艺"), card("坚毅"))
+        t = ctx["tactics"]
+        self.assertNotIn("建议先比较的牌位", t)
+        self.assertNotIn("首步参考", t)
+        self.assertEqual(t["分段决策"]["可确定效果的牌位"], [0, 1, 2])
+        self.assertEqual(t["分段决策"]["需要核对的牌位"], [])
+        rules = ctx["public_target_rules"]
+        self.assertEqual([r["本帧单牌估算"]["当前格挡收益下限"] for r in rules[:2]], [6, 9])
+        self.assertEqual(rules[2]["本帧单牌估算"], {"力量增加": 1, "敏捷增加": 1, "当前费用": 1})
+        prompt = system_prompt(t, automatic=True)
+        for text in ("优先考虑 card_index", "首步参考", "只要能量可用", "先选可考虑的格挡牌"):
+            self.assertNotIn(text, prompt)
+        self.assertEqual([r["allowed_target_indices"] for r in rules], [[None]]*4)
+
+    def test_power_changes_both_subsequent_effects_without_mutating_source_or_sibling(self):
+        self.player.update(block=0)
+        for suffix, gain in [("", 1), ("+", 2)]:
+            ctx = self.context(card("非凡技艺"+suffix), card("防御"), card("打击"))
+            before = copy.deepcopy(ctx)
+            turn = _Turn(ctx)
+            branch = turn._branch()
+            self.assertFalse(branch.advance(0, None))
+            self.assertFalse(branch.advance(1, None))
+            self.assertFalse(branch.advance(2, 0))
+            self.assertEqual((branch.strength, branch.dexterity), (gain, gain))
+            self.assertEqual((branch.block, branch.health), (5+gain, [17-gain]))
+            self.assertEqual((turn.block, turn.strength, turn.dexterity, turn.health), (0, 0, 0, [23]))
+            self.assertEqual(before, ctx)
+
+    def test_conditional_block_only_counts_exhaust_in_this_segment(self):
+        self.player.update(block=0)
+        for total in (0, 4, None):
+            self.player["exhaust_count"] = total
+            for suffix, base in [("", 8), ("+", 11)]:
+                ctx = self.context(card("战栗"), card("邪眼"+suffix))
+                initial = _Turn(ctx)
+                branch = initial._branch()
+                self.assertFalse(branch.advance(0, 0))
+                self.assertFalse(branch.advance(1, None))
+                self.assertEqual(branch.block, base * 2)
+                self.assertFalse(initial.advance(1, None))
+                self.assertEqual(initial.block, base)
+        self.player.update(statuses=[dict(name="脆弱", amount=1), dict(name="敏捷", amount=1)])
+        t = _Turn(self.context(card("邪眼")))
+        self.assertFalse(t.advance(0, None))
+        self.assertEqual(t.block, 6)
+        self.player.update(statuses=[dict(name="势不可当", amount=3)])
+        plan = self.plan(card("邪眼"), card("打击"), target=None)
+        self.assertEqual(self.slots(plan), [0])
+        self.assertEqual(plan["steps"][0]["wait_for"], "random")
+
+    def test_armaments_compares_conditional_block_and_reports_manual_choice(self):
+        self.player.update(block=0, exhaust_count=3, statuses=[dict(name="敏捷", amount=1), dict(name="力量", amount=1)])
+        self.enemy.update(hp=28, intent_damage=23, statuses=[dict(name="缓慢", amount=0)])
+        cards = [card("邪眼"), card("踩踏", 3), card("防御"), card("武装"), card("打击")]
+        for a, b in ((0, 2), (2, 0)):
+            cards[a], cards[b] = card("邪眼"), card("防御")
+            plan = self.plan(*cards, first=3, target=None)
+            self.assertEqual(plan["steps"][0]["upgrade_index"], a)
+            self.assertEqual(plan["steps"][1]["play_by_name"], "邪眼+")
+            tip = job_tip(dict(state="succeeded", input=dict(payload=self.payload, source={}),
+                               proposal=proposal(card_index=3, target_index=None), turn_plan=plan))
+            self.assertEqual(tip.auto_hold, "需要手动选牌")
+            self.assertIn("升级「邪眼」", tip.detail)
+        t = _Turn(self.context(card("武装+"), card("非凡技艺"), card("邪眼")))
+        self.assertFalse(t.advance(0, None))
+        self.assertEqual((t.effects[1].dexterity, t.effects[2].block), (2, 11))
+
+    def test_clear_condition_or_unknown_upgrade_is_not_invented(self):
+        self.player.update(block=0, energy=1, statuses=[dict(name="力量", amount=1)])
+        self.enemy.update(hp=8, intent="添加状态牌×2", intent_damage=None, intent_hits=None)
+        ctx = self.context(card("邪眼"), card("防御"), card("踩踏"))
+        self.assertTrue(ctx["tactics"]["当前没有攻击意图"])
+        self.assertNotIn("格挡", ctx["tactics"]["费用提醒"])
+        self.assertEqual(ctx["public_target_rules"][2]["本帧单牌估算"]["当前各目标伤害估计"], [13])
+        self.assertEqual(self.slots(build_turn(ctx, proposal(card_index=2, target_index=None))), [2])
+        ctx = self.context(dict(card("邪眼"), upgraded=None), card("非凡技艺"))
+        self.assertNotIn("本帧单牌估算", ctx["public_target_rules"][0])
+
+    def test_slow_enemy_setup_precedes_attack_and_unmodelled_card_has_useful_message(self):
+        self.enemy.update(intent="睡眠", intent_damage=None, intent_hits=None,
+                          statuses=[dict(name="缓慢", amount=0)], hp=90, max_hp=90)
+        self.player.update(block=0)
+        plan = self.plan(card("打击"), card("坚毅"), card("藏宝图"), card("防御"), card("非凡技艺"))
+        self.assertEqual(self.slots(plan), [4, 0, "end"])
+        self.assertEqual(plan["boundary"], "")
+        ctx = self.context(card("打击"), card("黑暗之拥", 2))
+        plan = build_turn(ctx, proposal())
+        j = dict(state="succeeded", input=dict(payload=self.payload, source={}), proposal=proposal(), turn_plan=plan)
+        self.assertIn("暂不能推算", job_tip(j).detail)
+        self.assertNotIn("重新采集", job_tip(j).detail)
+        self.assertNotIn("自动续算", job_tip(j, continuous=True).detail)
+        # Still allow a cited, affordable but unmodelled card at the very end.
+        plan = build_turn(ctx, proposal(settlement="fixed",
+                          continuation=[dict(card_index=1, target_index=None, settlement="unknown")]))
+        self.assertEqual(self.slots(plan), [0, 1])
+        self.assertEqual(plan["steps"][-1]["wait_for"], "effect")
 
     def test_pile_is_read_only_and_slow_tracks_already_resolved_cards(self):
         self.player.update(exhaust_count=0, statuses=[dict(name="荆棘", amount=2)])
@@ -188,6 +290,9 @@ class TurnTests(unittest.TestCase):
             plan = build_turn(ctx, model(*slots))
             self.assertEqual(self.slots(plan), [0, 1])
             self.assertEqual(plan["steps"][-1]["wait_for"], "random")
+            self.assertEqual(plan["continuation_check"]["first_unused"], 3 if slots[0] == 1 else 2)
+            self.assertTrue(plan["continuation_check"]["reason"])
+        self.assertIn("动作可用", build_turn(ctx, model(2, 3))["continuation_check"]["reason"])
         plan = build_turn(ctx, dict(model(2), card_index=1))
         self.assertEqual(self.slots(plan), [1])
         self.assertIn("随机", plan["boundary"])
@@ -313,6 +418,24 @@ class TurnTests(unittest.TestCase):
                 self.assertIn("第3张 打击", job_tip(job).compact)
                 self.assertIn("降费", job_tip(job).detail)
 
+    def test_discount_compares_targets_after_group_damage_not_just_the_easy_kill(self):
+        self.player.update(energy=3, block=0, statuses=[dict(name="力量", amount=1)])
+        self.enemy.update(hp=7, block=0, intent="增益", intent_damage=None, intent_hits=None)
+        danger = dict(self.enemy, name="甲", hp=18, intent="攻击", intent_damage=6, intent_hits=1)
+        other = dict(self.enemy, name="乙", hp=17)
+        hand = [card("打击"), card("踩踏", 3), card("防御")]
+        for enemies in ([self.enemy, other, danger], [other, danger, self.enemy],
+                        [dict(danger, name=None, hp=20), self.enemy, danger, other]):
+            self.payload["enemies"] = enemies
+            plan = self.plan(*hand, first=1, target=None)
+            self.assertEqual(self.slots(plan), [0, 1, "end"])
+            self.assertEqual(plan["steps"][0]["target_index"], enemies.index(danger))
+            self.assertEqual([step["cost"] for step in plan["steps"][:2]], [1, 2])
+            self.assertEqual(plan["order_check"]["after"]-plan["order_check"]["before"], 5)
+        # A trigger between these two cards cannot be treated as a known outcome.
+        self.payload["enemies"] = [self.enemy, dict(danger, statuses=[dict(name="寄生物", amount=1)])]
+        self.assertEqual(self.slots(self.plan(*hand, first=1, target=None)), [1, "end"])
+
     def test_discount_replacement_keeps_required_single_hit_modifiers(self):
         self.enemy.update(hp=70, max_hp=70, statuses=[dict(name="缓慢", amount=10)])
         self.player["statuses"] = [dict(name="力量", amount=2)]
@@ -355,6 +478,38 @@ class TurnTests(unittest.TestCase):
         self.player["hp"] = 18
         self.assertNotIn("alternative", build_turn(current, proposal(target_index=None)))
 
+    def test_free_hit_after_group_attack_can_fund_block_and_other_attacks(self):
+        self.enemy.update(hp=59, max_hp=59, block=0, intent_damage=7, intent_hits=1)
+        self.payload["enemies"].append(dict(self.enemy, hp=51, intent="增益", intent_damage=None, intent_hits=None))
+        self.player.update(energy=3, block=0)
+        hand = [card("打击"), card("愤怒", 0), card("邪眼"), card("踩踏", 3), card("打击")]
+        for cards in (hand, hand[::-1]):
+            area = cards.index(hand[3])
+            ctx = self.context(*cards)
+            plan = build_turn(ctx, proposal(card_index=area, target_index=None, settlement="fixed",
+                                           continuation=[dict(card_index=0, target_index=0, settlement="fixed")]))
+            steps = plan["steps"]
+            self.assertCountEqual(self.slots(plan), [0, 1, 2, 3, 4, "end"])
+            self.assertEqual([s["cost"] for s in steps[:-1]], [0, 1, 1, 0, 1])
+            self.assertEqual(steps[3]["card_index"], area)
+            self.assertEqual([s["energy_after"] for s in steps[:-1]], [3, 2, 1, 1, 0])
+            self.assertEqual(plan["order_check"]["block_after"], 8)
+            self.assertEqual(plan["order_check"]["after"], 42)
+            opener = self.adapter.reordered_opener(plan, ctx["knowledge"], ctx["public_target_rules"])
+            self.assertEqual(opener["card_index"], cards.index(hand[1]))
+            self.assertIn(ctx["public_target_rules"][area]["card_source_id"], opener["citations"])
+            self.assertTrue(self.adapter.check(opener, self.payload, ctx["knowledge"], tactics=ctx["tactics"])["ok"])
+
+    def test_free_follow_up_cannot_delay_lethal_or_assume_an_unseen_trigger(self):
+        self.player.update(energy=2, block=0)
+        self.enemy.update(hp=12, block=0, intent_damage=8, intent_hits=1)
+        cards = [card("踩踏", 2), card("愤怒", 0), card("防御")]
+        self.assertEqual(self.slots(self.plan(*cards, target=None)), [0])
+        self.enemy.update(hp=49, max_hp=49)
+        self.assertEqual(self.slots(self.plan(*cards, target=None)), [1, 0, 2, "end"])
+        self.player["statuses"] = [dict(name="势不可当", amount=1)]
+        self.assertEqual(self.slots(self.plan(*cards, target=None)), [0, 1, "end"])
+
     def test_discount_uses_current_cost_and_stops_at_unknowns_and_triggers(self):
         self.player.update(energy=2, block=0)
         self.enemy.update(hp=90, max_hp=90)
@@ -381,7 +536,7 @@ class TurnTests(unittest.TestCase):
     def test_ordering_compares_vulnerable_discount_and_strength_before_damage(self):
         self.enemy.update(hp=60, max_hp=60, intent="增益", intent_damage=None, intent_hits=None)
         ctx = self.context(card("打击+"), card("痛击", 2))
-        self.assertEqual(ctx["tactics"]["建议先比较的牌位"], 1)
+        self.assertNotIn("建议先比较的牌位", ctx["tactics"])
         # Once block is covered, playing Bash first empowers the upgraded strike.
         turn = self.plan(card("防御", 0), card("打击+"), card("痛击", 2), target=None)
         self.assertEqual(self.slots(turn), [0, 2, 1, "end"])
@@ -558,8 +713,8 @@ class TurnTests(unittest.TestCase):
             ctx = self.context(card("踩踏+", 3), card("打击"), card("防御"))
             self.assertNotIn("部分意图或攻击数字未知", ctx["tactics"])
             self.assertNotIn("已知攻击意图合计", ctx["tactics"])
-            self.assertEqual(ctx["tactics"]["建议先比较的牌位"], 1)
-            self.assertEqual(ctx["tactics"]["首步参考"]["target_index"], target)
+            self.assertNotIn("建议先比较的牌位", ctx["tactics"])
+            self.assertNotIn("首步参考", ctx["tactics"])
             turn = build_turn(ctx, proposal(card_index=1, target_index=target))
             self.assertEqual(self.slots(turn), [1, 0])
             self.assertEqual(turn["steps"][1]["cost"], 2)
@@ -638,6 +793,22 @@ class TurnTests(unittest.TestCase):
         self.assertEqual(self.slots(turn), [0])
         self.assertIn("风险", turn["boundary"])
 
+    def test_conditional_refund_needs_an_earlier_exhaust_in_the_same_sequence(self):
+        self.player.update(energy=1)
+        for pile in (0, 2, None):
+            self.player["exhaust_count"] = pile
+            turn = self.plan(card("被遗忘的仪式"), card("痛击", 2), target=None)
+            self.assertEqual(self.slots(turn), [0])
+            self.assertIn("此前是否消耗", turn["boundary"])
+            self.assertEqual(turn["steps"][0]["energy_after_payment"], 0)
+            self.assertNotIn("energy_after", turn["steps"][0])
+            self.assertEqual(turn["steps"][0]["wait_for"], "effect")
+        self.player["energy"] = 2
+        turn = self.plan(card("打击"), card("被遗忘的仪式"), card("痛击", 2))
+        self.assertEqual(self.slots(turn), [0])
+        self.assertIn("消耗过牌", turn["boundary"])
+        self.assertNotIn("生命代价", turn["boundary"])
+
     def test_random_actions_are_terminal_and_targets_are_not_invented(self):
         self.enemy.update(hp=45, max_hp=45)
         self.payload["enemies"].append(dict(self.enemy, hp=22, intent_damage=3))
@@ -672,7 +843,7 @@ class TurnTests(unittest.TestCase):
         self.payload["enemies"].append(dict(self.enemy, hp=20))
         ctx = self.context(card("飞剑回旋镖"), card("打击"))
         self.assertEqual(ctx["tactics"]["随机目标牌位"], [0])
-        self.assertEqual(ctx["tactics"]["建议先比较的牌位"], 1)
+        self.assertNotIn("建议先比较的牌位", ctx["tactics"])
         self.assertEqual(ctx["public_target_rules"][0]["allowed_target_indices"], [None])
         turn = build_turn(ctx, proposal(card_index=1))
         self.assertEqual(self.slots(turn), [1, 0])
@@ -683,7 +854,7 @@ class TurnTests(unittest.TestCase):
         self.enemy.update(hp=21)
         self.payload["enemies"].append(dict(self.enemy, hp=2, intent="增益", intent_damage=None, intent_hits=None))
         ctx = self.context(card("打击"), card("余烬+", 2))
-        self.assertEqual(ctx["tactics"]["首步参考"]["target_index"], 1)
+        self.assertNotIn("首步参考", ctx["tactics"])
         turn = build_turn(ctx, proposal(target_index=1))
         self.assertEqual([s["target_index"] for s in turn["steps"]], [1, 0])
         self.assertEqual(turn["steps"][-1]["wait_for"], "random")
@@ -740,6 +911,126 @@ class TurnTests(unittest.TestCase):
         self.assertIn("随机攻击", turn["boundary"])
         self.assertIn("抽牌", turn["boundary"])
         self.assertEqual(self.player["statuses"], [])
+
+    def test_delayed_draw_trigger_draws_nothing_until_a_draw_step(self):
+        self.player.update(energy=4, block=0)
+        self.enemy.update(intent="添加状态牌×2", intent_damage=None, intent_hits=None, hp=26)
+        for power in (card("地狱狂徒", 2), card("地狱狂徒+")):
+            turn = self.plan(power, card("打击"), card("耸肩无视"), target=None)
+            self.assertEqual(self.slots(turn), [0, 1, 2])
+            self.assertEqual([v.get("wait_for") for v in turn["steps"]], [None, None, "draw"])
+        self.player.update(energy=3)
+        cards = [card("打击"), card("地狱狂徒", 2), card("打击"), card("黏液")]
+        self.assertEqual(self.slots(self.plan(*cards)), [0, 1, "end"])
+        self.enemy.update(hp=12)
+        self.assertEqual(self.slots(self.plan(*cards)), [0, 2])
+        self.player["statuses"] = [dict(name="地狱狂徒", amount=None)]
+        ctx = self.context(*cards)
+        self.assertEqual(len([r for r in ctx["knowledge"] if "地狱狂徒" in r["title"]]), 2)
+        self.assertEqual(self.slots(self.plan(card("打击"), card("防御"))), [0, "end"])
+
+    def test_bash_adds_vulnerable_after_the_hit_and_requires_correct_numbers(self):
+        self.enemy.update(hp=40)
+        ctx = self.context(card("痛击", 2), card("打击"))
+        self.assertEqual(ctx["public_target_rules"][0]["single_hits"][0]["hp_after"], 32)
+        trial = _Turn(ctx)
+        self.assertFalse(trial.advance(0, 0))
+        self.assertFalse(trial.advance(1, 0))
+        self.assertEqual(trial.health, [23])
+        for index, number, expected in ((0,8,True), (0,12,False), (1,6,False)):
+            value = proposal(card_index=index, citations=[f"K{index+1}"],
+                             reason=f"利用{self.payload['hand'][index]['name']}造成{number}点伤害并施加易伤。")
+            result = self.adapter.check(value, self.payload, ctx["knowledge"], tactics=ctx["tactics"])
+            self.assertEqual(result["ok"], expected)
+
+    def test_infested_only_triggers_on_death_and_does_not_change_bash_damage(self):
+        self.enemy.update(name="目标", hp=64, max_hp=64, statuses=[dict(name="寄生物", amount=None)],
+                          intent="添加状态牌×3", intent_damage=None, intent_hits=None)
+        self.player.update(energy=3, block=0, exhaust_count=0)
+        ctx = self.context(card("防御"), card("愧疚", None), card("打击"), card("被遗忘的仪式"), card("痛击", 2))
+        reason = "优先针对敌人添加状态牌×3的意图施压，痛击可造成8点伤害并附加易伤。"
+        value = proposal(card_index=4, citations=["K5"], reason=reason,
+                         evidence=["payload.player.energy", "payload.hand[4].name", "payload.hand[4].cost",
+                                   "payload.enemies[0].intent"])
+
+        def check(proposal, sources=None):
+            return self.adapter.check(proposal, self.payload, sources or ctx["knowledge"], tactics=ctx["tactics"])
+
+        verified = check(value)
+        self.assertTrue(verified["ok"], verified)
+        hit = verified["reason_check"]["estimate"]
+        self.assertEqual((hit["damage"], hit["hp_after"], hit["vulnerable_stacks"]), (8, 56, 2))
+        self.assertIn("再施加易伤", verified["reason_check"]["checked_reason"])
+        self.assertNotIn("施压", verified["reason_check"]["checked_reason"])
+        self.assertNotIn("施压", system_prompt(ctx["tactics"], automatic=True))
+        self.assertEqual(self.slots(build_turn(ctx, value)), [4, 2, "end"])
+        detailed = "消耗2点能量对敌人造成8点伤害，降低其血量并施加易伤，为后续回合输出创造优势"
+        self.assertTrue(check(dict(value, reason=detailed))["ok"])
+        self.assertTrue(check(dict(value, reason="花费2费对敌人1造成8点伤害。"))["ok"])
+        self.assertIn("费用不符", check(dict(value, reason="花费1费对敌人1造成8点伤害。"))["errors"][0])
+        self.assertIn("目标", check(dict(value, reason="花费2费对敌人2造成8点伤害。"))["errors"][0])
+        for bad in (detailed.replace("2点能量", "1点能量"), detailed.replace("8点", "9点"),
+                    detailed.replace("对敌人", "对敌人2"), detailed.replace("对敌人", "对玩家"),
+                    detailed.replace("易伤", "虚弱"), detailed + "，直接击杀敌人。"):
+            self.assertFalse(check(dict(value, reason=bad))["ok"], bad)
+        for changed in (dict(reason=reason.replace("8点", "12点")), dict(citations=["K3"]),
+                        dict(reason="打击可造成8点伤害并附加易伤。"),
+                        dict(card_index=2, citations=["K3"], reason="打击可造成6点伤害并附加易伤。")):
+            self.assertFalse(check(dict(value, **changed))["ok"])
+        missing = check(value, [s for s in ctx["knowledge"] if "INFESTED" not in s["title"]])
+        self.assertIn("寄生物", missing["errors"][0])
+        self.enemy["statuses"].append(dict(name="未知状态", amount=None))
+        unsupported = check(value)
+        self.assertIn("未知状态", unsupported["errors"][0])
+        self.assertIsNone(unsupported["reason_check"]["estimate"])
+        self.enemy["statuses"].pop()
+        self.enemy["hp"] = 8
+        self.assertIn("召唤", check(value)["errors"][0])
+        lethal = self.context(card("痛击", 2), card("打击"))
+        self.assertNotIn("single_hits", lethal["public_target_rules"][0])
+        plan = build_turn(lethal, proposal())
+        self.assertIn("召唤", plan["boundary"])
+        self.assertEqual(self.slots(plan), [0])
+
+    def test_verified_hit_keeps_action_when_model_prose_misreads_intent(self):
+        self.enemy.update(name="目标", hp=64, max_hp=64, statuses=[dict(name="寄生物", amount=None)],
+                          intent="添加状态牌×3", intent_damage=None, intent_hits=None)
+        self.player.update(energy=3, block=0)
+        self.payload["hand"] = [card("痛击", 2), card("打击")]
+        with tempfile.TemporaryDirectory() as root:
+            obs, client = ObservationService(Path(root)/"obs"), Client()
+            service = AnalysisService(obs, client, local_client=client, out_dir=Path(root)/"jobs")
+            task = obs.create({**recognition(), "observation": self.payload, "image_path": None})
+            obs.save(task["task_id"], 0, confirm=True)
+            client.value = proposal(reason="痛击消耗2点能量对敌人造成8点伤害，符合当前回合攻击意图",
+                                    evidence=["payload.hand[0].cost", "payload.enemies[0].intent"])
+            def run():
+                return service.run(service.start(task["task_id"], "local")["analysis_id"])
+            job = run()
+            self.assertEqual(job["state"], "succeeded", job["summary"])
+            self.assertEqual(self.slots(job["turn_plan"]), [0, 1, "end"])
+            self.assertEqual(job["candidate"], client.value)
+            self.assertTrue(job["program_reason"])
+            self.assertFalse(job["candidate_check"]["ok"])
+            self.assertNotIn("符合当前回合攻击意图", job["summary"])
+            self.assertIn("8点伤害", job["proposal"]["reason"])
+            for change in [dict(target_index=3), dict(citations=["K2"]), dict(evidence=["payload.missing"])]:
+                client.value = proposal(reason="符合当前回合攻击意图", **change)
+                self.assertEqual(run()["state"], "blocked")
+
+    def test_clear_claim_is_scoped_to_the_target_and_hit_keeps_attack_pressure(self):
+        self.enemy["hp"] = 8
+        self.payload["enemies"].append(dict(self.enemy, hp=20))
+        ctx = self.context(card("痛击", 2), card("打击"))
+        for index, text, expected in [(0, "利用痛击清场。", "其他敌人仍需处理"),
+                      (1, "直接攻击以消除当前攻击压力。", "仍需应对其攻击"),
+                      (1, "先对敌人造成直接伤害，缓解当前攻击压力。", "仍需应对其攻击")]:
+            value = proposal(card_index=index, citations=[f"K{index+1}"], reason=text,
+                             evidence=["payload.enemies[0].intent"])
+            result = self.adapter.check(value, self.payload, ctx["knowledge"], tactics=ctx["tactics"])
+            self.assertTrue(result["ok"])
+            self.assertIn(expected, result["reason_check"]["checked_reason"])
+            self.assertEqual(value["reason"], text)
 
     def test_a_future_turn_trigger_is_distinct_from_an_immediate_random_effect(self):
         # Supply the power text explicitly so the optional full catalogue is not needed.
@@ -801,7 +1092,7 @@ class TurnTests(unittest.TestCase):
                                     dict(name="易伤", amount=2)])
         cards = [card("余烬", 2), card("武装"), card("打击"), card("打击"), card("灰烬打击")]
         ctx = self.context(*cards)
-        self.assertEqual(ctx["tactics"]["建议先比较的牌位"], 4)
+        self.assertNotIn("建议先比较的牌位", ctx["tactics"])
         plan = self.plan(*cards, first=4)
         self.assertEqual(self.slots(plan), [4, 2, 3])
         self.assertEqual(plan["steps"][-1]["stun_threshold"], 150)
@@ -823,7 +1114,7 @@ class TurnTests(unittest.TestCase):
                           statuses=[dict(name="横冲直撞", amount=150), dict(name="力量", amount=6)])
         cards = [card("防御"), card("武装"), card("打击"), card("打击"), card("愤怒", 0)]
         ctx = self.context(*cards)
-        self.assertEqual(ctx["tactics"]["建议先比较的牌位"], 1)
+        self.assertNotIn("建议先比较的牌位", ctx["tactics"])
         for first in range(len(cards)):
             with self.subTest(first=first):
                 plan = self.plan(*cards, first=first, target=None if first < 2 else 0)
@@ -841,7 +1132,8 @@ class TurnTests(unittest.TestCase):
                            proposal=proposal(card_index=1, target_index=None), turn_plan=plan), continuous=True)
         self.assertEqual(tip.title, "第 2 张  武装（升愤怒） → 愤怒+\n若已眩晕，再打 打击 ×2")
         self.assertEqual(tip.compact, "第2张 武装 → 升级愤怒")
-        self.assertIn("结算后自动续算", tip.detail)
+        self.assertEqual(tip.auto_hold, "需要手动选牌")
+        self.assertIn("手动出「武装」", tip.detail)
         self.assertNotIn("结束回合", tip.title)
         self.assertEqual(self.enemy["intent_damage"], 24)
         self.assertEqual(self.enemy["statuses"][1]["amount"], 6)
@@ -871,7 +1163,8 @@ class TurnTests(unittest.TestCase):
         ctx = self.context(*cards)
         self.assertNotIn("分段决策", ctx["tactics"])
         self.assertEqual(ctx["tactics"]["本回合出牌上限"], 1)
-        self.assertEqual(ctx["tactics"]["建议先比较的牌位"], 1)
+        self.assertEqual(ctx["tactics"]["单牌应对"]["card_index"], 1)
+        self.assertNotIn("建议先比较的牌位", ctx["tactics"])
         self.assertEqual(ctx["tactics"]["出牌上限依据"], "K5")
         for first in range(len(cards)):
             plan = self.plan(*cards, first=first, target=0 if first in (2, 3) else None)
@@ -954,7 +1247,7 @@ class TurnTests(unittest.TestCase):
         self.player.update(energy=1, block=10, hp=14)
         self.enemy.update(hp=71, max_hp=120, intent_damage=24, statuses=[dict(name="横冲直撞", amount=69)])
         cards = [card("打击"), card("打击"), card("愤怒+", 0)]
-        self.assertEqual(self.context(*cards)["tactics"]["建议先比较的牌位"], 2)
+        self.assertNotIn("建议先比较的牌位", self.context(*cards)["tactics"])
         for first, follow in ((2, 0), (0, 2)):
             plan = self.plan(*cards, first=first)
             self.assertEqual(self.slots(plan), [first])

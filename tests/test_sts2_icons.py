@@ -54,6 +54,33 @@ class StatusGalleryTests(unittest.TestCase):
         bars = _health_bars(np.asarray(self.base, dtype=np.int16), anchored=True)
         self.assertEqual([(x, y) for x, y, _ in bars], [(455, 301), (547, 301), (690, 333)])
 
+    def test_nearly_empty_bars_require_a_cap_label_and_both_rails(self):
+        from guanyi.vision.sts2_icons import _health_bars
+        draw = ImageDraw.Draw(self.base)
+
+        def draw_low(x, y, length, fill):
+            mid = x + length//2
+            draw.rectangle((x, y-2, x+length, y+3), fill=(16, 26, 16))
+            draw.rectangle((x, y, x+fill-1, y+1), fill=(241, 55, 62))
+            draw.rectangle((mid-10, y-5, mid+10, y+5), fill=(144, 0, 0))
+            for dx in (-7, 0, 7):
+                draw.line((mid+dx, y-3, mid+dx, y+3), fill=(255, 246, 226))
+
+        draw_low(145, 330, 102, 3)
+        self.draw_row(452, 330, [])
+        draw_low(530, 330, 80, 2)
+        draw_low(640, 330, 130, 4)
+        # No label, no left/right rail, or no red cap. None may borrow
+        # a neighbouring label or change a complete bar's boundaries.
+        for y, bounds in ((207, (48, 72)), (241, (8, 45)), (274, (75, 118)), (370, (0, 4))):
+            draw_low(604, y, 120, 4)
+            draw.rectangle((604+bounds[0], y-6, 604+bounds[1], y+6), fill="#302818")
+        pixels = np.asarray(self.base, dtype=np.int16)
+        bars = _health_bars(pixels, anchored=True)
+        self.assertEqual([(x, y) for x, y, _ in bars], [(145, 330), (452, 330), (530, 330), (640, 330)])
+        self.assertEqual(bars[-1][2], 770)
+        self.assertEqual(_health_bars(pixels), [bars[1]])
+
     def test_tight_bars_need_two_independent_labels_before_splitting(self):
         from guanyi.vision.sts2_icons import _health_bars
         for gap in (3, 5, 8, 9):
@@ -209,6 +236,44 @@ class StatusGalleryTests(unittest.TestCase):
                 icons._realign_strip(row, {1:(pixels, pixels)}, Image.new("RGB",(960,540)), {}, 900, 1)
                 self.assertEqual([hit["id"] for hit in row["matches"]], expected)
 
+    def test_complete_prefix_can_recover_drift_on_the_final_icon(self):
+        from guanyi.vision import sts2_icons as icons
+        pixels = np.zeros((540, 960, 3), dtype=np.int16)
+        x, y = 200, 318
+        for slot in range(4):
+            mid = x + slot*22
+            pixels[y-6:y+7, mid-4:mid+5] = 220
+        original = [dict(slot=i, id=name, center=[x+i*24,y], error=10, margin=16)
+                    for i, name in enumerate("ABC")]
+        for end, expected in [("D", "ABCD"), ("B", "ABC"), (None, "ABC")]:
+            def match(pixels, mid, cy, *args, **kwargs):
+                label = {x+22:"B", x+44:"C", x+66:end}.get(mid)
+                return dict(id=label, error=9, margin=13) if label else None
+
+            row = dict(owner="player", anchor=[193,302], quiet_slots=[4], matches=original)
+            with self.subTest(end=end), patch.object(icons, "_match", side_effect=match):
+                icons._realign_strip(row, {1:(pixels, pixels)}, Image.new("RGB",(960,540)), {}, 850, 1)
+                self.assertEqual("".join(hit["id"] for hit in row["matches"]), expected)
+                if end == "D":
+                    self.assertEqual(row["realignment"]["pitch"], 22)
+
+    def test_unknown_tail_preserves_only_a_named_aligned_prefix(self):
+        from guanyi.vision.sts2_icons import clear_resolved_status_notes
+        for raw, expected in [(["甲","乙",None], [2,3,1]), ([None,"乙",None], [None,None,1]),
+                              (["甲","乙","甲"], [None,None,1])]:
+            obs = valid_observation()
+            obs["player"]["statuses"] = [dict(name=n, amount=k) for n,k in zip(raw, (2,3,1))]
+            row = dict(owner="player", matches=[dict(id=n, name=n, slot=i) for i,n in enumerate("甲乙")])
+            apply_icon_matches(obs, dict(rows=[row]))
+            self.assertEqual([s["amount"] for s in obs["player"]["statuses"]], expected)
+        obs = valid_observation()
+        obs["player"]["statuses"] = [dict(name="甲", amount=1), dict(name=None, amount=2)]
+        obs["uncertainties"] = [f"玩家血条下第2个图标名称未匹配，仅记录可见数值{k}" for k in (2,3)]
+        gallery = dict(rows=[dict(owner="player", matches=[dict(id=n,name=n,slot=i) for i,n in enumerate("甲乙")])])
+        apply_icon_matches(obs, gallery)
+        clear_resolved_status_notes(obs, gallery)
+        self.assertEqual(obs["uncertainties"], ["玩家血条下第2个图标名称未匹配，仅记录可见数值3"])
+
     def test_group_note_requires_matching_number_of_icons_and_visible_counts(self):
         from guanyi.vision.sts2_icons import clear_resolved_status_notes
         statuses = [dict(name="甲",amount=80),dict(name="乙",amount=4),dict(name="丙",amount=1)]
@@ -219,6 +284,23 @@ class StatusGalleryTests(unittest.TestCase):
         clear_resolved_status_notes(obs, dict(rows=[dict(owner="enemy",matches=hits)]))
         self.assertEqual(len(obs["uncertainties"]), 3)
         self.assertNotIn(note+"80、4、1", obs["uncertainties"])
+
+    def test_two_matched_icons_clear_only_descriptions_and_consistent_amounts(self):
+        from guanyi.vision.sts2_icons import clear_resolved_status_notes
+        statuses = [dict(name="甲", amount=9), dict(name="乙", amount=3)]
+        hits = [dict(slot=i, name=s["name"], applied=True) for i, s in enumerate(statuses)]
+        note = "敌人血条下两个状态图标的具体名称无法确定；"
+        digits = note+"左侧图标旁可见数字9，右侧图标旁可见数字"
+        shapes = note+"左侧为蓝色圆形图标，右侧为红色心形带裂纹图标。"
+        other = note+"左侧图标层数可能被挡住"
+        obs = dict(enemies=[dict(statuses=statuses)], uncertainties=[digits+"3", digits+"2", shapes, other])
+        gallery = dict(rows=[dict(owner="enemy",matches=hits)])
+        hits[1]["applied"] = False
+        clear_resolved_status_notes(obs, gallery)
+        self.assertEqual(len(obs["uncertainties"]), 4)
+        hits[1]["applied"] = True
+        clear_resolved_status_notes(obs, gallery)
+        self.assertEqual(obs["uncertainties"], [digits+"2", other])
 
     def test_local_counter_crop_uses_per_row_pitch_but_shield_keeps_bar_scale(self):
         from guanyi.vision.status_counters import _panel

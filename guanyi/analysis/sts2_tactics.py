@@ -13,6 +13,7 @@ def attacking(enemy):
 _PRESSURE = re.compile(r"攻击(?:意图|压力|威胁)|伤害意图|意图(?:[为是]?攻击|伤害)|"
                        r"(?:应对|抵挡|缓解|防御|即将|当前|来袭|敌方|敌人)的?攻击(?!牌|力)")
 _INTENT_PATH = re.compile(r"payload\.enemies(?:\[(\d+)\]|\.(\d+))\.intent(?:_damage|_hits)?")
+MISSING_ATTACK_EVIDENCE = "提到攻击压力，却没有引用实际攻击敌人的意图字段"
 _NEGATION = re.compile(r"(?:没有|并非|不是|不能|无法|并未|不会|不可|未见|无|不)(?:任何|明确的?|保证|再)?$")
 
 
@@ -37,7 +38,7 @@ def check_pressure(proposal, payload, errors):
             cited.add(int(match[1] or match[2]))
     supported = attackers & cited
     if not supported:
-        errors.append("提到攻击压力，却没有引用实际攻击敌人的意图字段")
+        errors.append(MISSING_ATTACK_EVIDENCE)
     elif (proposal["target_index"] is not None and proposal["target_index"] not in supported
           and re.search(r"针对[^，。；]{0,25}(?:攻击|伤害)意图", proposal["reason"])):
         errors.append("理由针对所选目标的攻击意图，但攻击依据与该目标不符")
@@ -57,7 +58,7 @@ def payment_context(payload, rules):
     if 0 not in balances:
         return {}
     return {"仅付费后余能量（按手牌索引）": balances,
-            "费用提醒": "余量为零时不要假设还能支付其他牌。格挡不足且没有可靠解法时，先选可考虑的格挡牌，不要先耗尽能量进攻。"}
+            "费用提醒": "余量为零时不要假设还能支付其他牌。"}
 
 
 _RESERVE = re.compile(r"(?:保留|留出|剩余|还剩|仍有|还有)(?:了|着|足够的?|部分|一些|可用的?|多余的?|[1-9]\d*点?)?能量")
@@ -116,11 +117,6 @@ def loss_context(player, effects, total):
         return {}
     context = {"自损牌": risks}
     if any(r["高风险"] for r in risks):
-        # Offer direct alternatives for comparison, never remove legal slots.
-        context["优先比较的其他牌位"] = [
-            r["card_index"] for _, r, text in effects
-            if re.match(r"获得\d+点格挡|(?:对所有敌人)?造成\d+点伤害", text) and "失去" not in text
-        ]
         context["生存提醒"] = ("自损后生命可能不足以应对当前攻击意图，不等于必死。"
                               "若仍选高风险牌，须解释自损风险并引用payload.player.hp。")
     return context

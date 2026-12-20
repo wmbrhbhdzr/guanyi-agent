@@ -90,11 +90,15 @@ class PlayControls(ttk.Frame):
     @property
     def can_turn(self):
         p = self.panel
+        if p.tip.auto_hold and not (p.busy or p.analysis_busy):
+            return False
         return self.ready or (self.visible and self.connected and not self.active and p.continuous and p._auto_loop
                               and not p.editor.editing)
 
     @property
     def can_toggle(self):
+        if self.panel.tip.auto_hold and not self.active and self._idle():
+            return False
         return self.full_var.get() or (self.visible and self.connected and not self.active
                                        and not self.panel.editor.editing)
 
@@ -120,6 +124,8 @@ class PlayControls(ttk.Frame):
             text = "全自动已开启，启动识图后开始出牌  ·  F8 取消"
         elif not self.connected:
             text = "需启用新版「观弈 · 后台出牌」Mod 并重启游戏"
+        elif p.tip.auto_hold:
+            text = p.tip.detail
         elif self.ready:
             text = "首步  " + p.tip.compact + "    ·    自动结束回合，F8 停止"
         else:
@@ -132,6 +138,8 @@ class PlayControls(ttk.Frame):
         p = self.panel
         self.offer = self.recheck_task = None
         reading = p._review_result()
+        if p.tip.auto_hold:
+            return
         if (job.get("restored") or job["state"] != "succeeded" or (job.get("check") or {}).get("ok") is not True
                 or first_step(job).get("action") not in ("play_card", "end_turn")
                 or not reading or reading is not p._last_window_result or not reading.get("capture")
@@ -221,14 +229,15 @@ class PlayControls(ttk.Frame):
         if self.cancel.is_set():
             p.stop_continuous()
             return
-        if self.turn.vision_retries >= self.MAX_VISION_RETRIES:
-            self._finish("自动出牌已停止", f"已重新识图 {self.MAX_VISION_RETRIES} 次。{reason}")
+        limit = self.MAX_VISION_RETRIES if self.turn.full else 1
+        if self.turn.vision_retries >= limit:
+            self._finish("自动出牌已停止", f"已重新识图 {limit} 次。{reason}")
             return
         self.turn.vision_retries += 1
         self.offer = self.recheck_task = None
         p.advice.reset()
         p._reset_capture_hash()
-        title = f"重新识图 {self.turn.vision_retries}/{self.MAX_VISION_RETRIES}"
+        title = f"重新识图 {self.turn.vision_retries}/{limit}"
         p.status_var.set(f"{title}  ·  {reason}")
         p._set_tip(Tip(title, reason, kind="retry"), self.mode_label + " · F8 停止")
         p._controls()
@@ -307,10 +316,12 @@ class PlayControls(ttk.Frame):
             p.memory.reset()
             p.memory_status.set("战斗结束 · 已清空同场记忆" if p.memory.enabled else "")
             p.editor.refresh_memory()
-        if self.turn.full and outcome.retry_vision:
+        if outcome.retry_vision:
             self._retry_vision(outcome.message)
         elif self.cancel.is_set() or not outcome.verified:
             self._finish("已停止" if self.cancel.is_set() else "出牌已暂停", outcome.message)
+        elif outcome.manual:
+            self._finish("需要手动选牌", outcome.message)
         elif outcome.finished or (outcome.ended_turn and not self.turn.full):
             self._finish("战斗结束" if outcome.finished else "本回合完成", outcome.message)
         else:
@@ -326,6 +337,8 @@ class PlayControls(ttk.Frame):
             self.poll_id = self.after(40, self._wait_advice, task_id)
         elif p.tip.kind == "between":
             self._finish("战斗结束", "自动出牌已停止。")
+        elif p.tip.auto_hold:
+            self._finish(p.tip.auto_hold, p.tip.detail)
         elif self.turn.full and not self.offer and p.tip.retry_vision:
             self._retry_vision(p.tip.detail or p.tip.title)
         elif not self.offer and (p.result or {}).get("status") == "unchanged" and not p._last_auto_tip:

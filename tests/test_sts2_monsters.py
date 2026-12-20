@@ -6,6 +6,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import cv2
@@ -35,6 +36,19 @@ class MonsterGalleryTests(unittest.TestCase):
         self.image.save(path)
         return match_monsters(prepare_image(path), self.bars, self.root/"missing.json")
 
+    def test_clear_missing_name_note_only_for_complete_strong_matches(self):
+        note = "敌人名称未显示，无法确定。"
+        caution = "敌人名称未显示，无法确定。右侧目标可能被挡住"
+        obs = dict(scene="combat", enemies=[dict(name="甲"), dict(name="乙")],
+                   uncertainties=[note, caution, "敌人意图不明"])
+        rows = [dict(index=i, applied=True, candidate=dict(name=name, coverage=.1, inliers=20))
+                for i, name in enumerate(("甲", "乙"))]
+        for change in (dict(conflict=True), dict(applied=False), dict(candidate=dict(name="乙"))):
+            monsters.clear_resolved_icon_notes(obs, dict(rows=[rows[0], dict(rows[1], **change)]))
+            self.assertIn(note, obs["uncertainties"])
+        monsters.clear_resolved_icon_notes(obs, dict(rows=rows))
+        self.assertEqual(obs["uncertainties"], [caution, "敌人意图不明"])
+
     def test_distinguishes_each_bundled_sprite(self):
         entries = json.loads((BUNDLED/"references.json").read_text(encoding="utf-8"))
         for entry in (r for r in entries if r.get("kind") != "power"):
@@ -57,6 +71,59 @@ class MonsterGalleryTests(unittest.TestCase):
         self.image.paste(icon,(580,207),icon)
         ImageDraw.Draw(self.image).rectangle((560,155,710,307), fill="#29251d")
         self.assertIsNone(self.match()["rows"][0]["candidate"])
+
+    def test_single_miss_recovers_only_an_uncontested_name_without_changing_model_input(self):
+        self.image.save(self.root / "single.png")
+        frame = prepare_image(self.root / "single.png")
+        index = self.root / "manifest.json"
+        index.write_text("{}", encoding="utf-8")
+        bar = dict(owner="enemy", index=0, anchor=[600, 330], span=[600, 750])
+        hit = dict(id="A", name="甲", coverage=.22, inliers=18,
+                   center=[450, 160], top_center=[450, 90])
+
+        def match(image, bars, result, *_):
+            entry = dict(bars[0], candidate=None)
+            if image.size != self.image.size:
+                self.assertEqual(image.size, (640, 360))
+                self.assertEqual(entry["anchor"], [400, 220])
+                self.assertEqual(entry["span"], [400, 500])
+                entry.update(candidate=hit, runner_up_inliers=0)
+            result["rows"].append(entry)
+
+        with patch.object(monsters, "_load", return_value=("test", [[]])), \
+             patch.object(monsters, "_match_bodies", side_effect=match), \
+             patch.object(monsters, "_distinct_sprite", return_value=True):
+            result = match_monsters(frame, dict(aligned_rows=True, rows=[bar]), index)
+        row = result["rows"][0]
+        self.assertEqual((row["anchor"], row["span"]), (bar["anchor"], bar["span"]))
+        self.assertIsNone(row["candidate"])
+        self.assertEqual(monster_hint(result, keep_slots=True), "")
+        self.assertFalse(supports_compact_rows(result))
+        self.assertEqual(row["post_candidate"], dict(id="A", name="甲", coverage=.22,
+                         inliers=18, identity_only=True, matched_size=[640, 360]))
+        obs = dict(scene="combat", enemies=[dict(name=None, hp=16)])
+        apply_monster_names(obs, result)
+        self.assertEqual(obs["enemies"], [dict(name="甲", hp=16)])
+        self.assertTrue(row["applied"])
+
+    def test_single_retry_does_not_resolve_a_tie_or_accept_weak_evidence(self):
+        bar = dict(index=0, anchor=[600, 330], span=[600, 750], candidate=None)
+        hit = dict(id="A", name="甲", coverage=.22, inliers=18, center=[450, 160])
+        with patch.object(monsters, "_match_bodies") as match:
+            for fields in (dict(candidate=hit), dict(post_candidate=hit), dict(runner_up_inliers=9)):
+                monsters._retry_single_identity(self.image, dict(bar, **fields), [], None, 1)
+            match.assert_not_called()
+        for changes, runner, distinct in [({}, 8, True), ({}, 0, False), (dict(inliers=9), 0, True),
+                                           (dict(coverage=.03), 0, True), (dict(center=[510, 150]), 0, True)]:
+            def match(image, bars, result, *_):
+                result["rows"].append(dict(candidate=dict(hit, **changes), runner_up_inliers=runner))
+
+            with self.subTest(changes=changes, runner=runner, distinct=distinct), \
+                 patch.object(monsters, "_match_bodies", side_effect=match), \
+                 patch.object(monsters, "_distinct_sprite", return_value=distinct):
+                row = dict(bar)
+                monsters._retry_single_identity(self.image, row, [], None, 1)
+                self.assertNotIn("post_candidate", row)
 
     def test_outline_requires_the_center_and_a_pose_that_fits_the_slot(self):
         # Perfect descriptor pairs at distinct positions, independent of gallery art.
@@ -245,7 +312,7 @@ class MonsterGalleryTests(unittest.TestCase):
         (folder / b["file"]).write_bytes(b"bad checksum")
         self.assertIsNone(attempt([]))
 
-    def test_rim_identity_is_post_only_and_warns_about_its_actual_source(self):
+    def test_late_identity_is_post_only_and_warns_about_its_actual_source(self):
         from guanyi.app.vision_service import VisionService
         from test_vision import valid_observation
 
@@ -253,19 +320,21 @@ class MonsterGalleryTests(unittest.TestCase):
         self.image.save(path)
         reply = valid_observation()
         reply["enemies"][0]["name"] = None
-        model = FakeClient(LlmResult(ok=True, text=json.dumps(reply), finish_reason="stop"))
-        hit = {"name": "合成外形甲", "identity_only": True, "surface": {"color": .96, "edges": .9, "outline": .91}}
-        row = {"index": 0, "candidate": None, "post_candidate": hit}
-        with patch("guanyi.app.vision_service.match_monsters", return_value={"rows": [row], "templates": 2}):
-            result = VisionService(client=model).recognize(path, game="sts2", backend="cloud", save=False)
-        self.assertTrue(result["ok"], result["error"])
-        self.assertEqual(len(model.messages), 1)
-        self.assertNotIn(hit["name"], json.dumps(model.messages, ensure_ascii=False))
-        self.assertEqual(json.loads(result["raw_response"]), reply)
-        self.assertEqual(result["observation"]["enemies"][0]["name"], hit["name"])
-        self.assertIn("轮廓和配色", result["summary"])
-        self.assertNotIn("两处外形匹配", result["summary"])
-        self.assertEqual(result["status"], "partial")
+        for evidence, description in [({"surface": {"color": .96, "edges": .9, "outline": .91}}, "轮廓和配色"),
+                                      ({"matched_size": [640, 360]}, "同帧缩图")]:
+            model = FakeClient(LlmResult(ok=True, text=json.dumps(reply), finish_reason="stop"))
+            hit = {"name": "合成外形甲", "identity_only": True, **evidence}
+            row = {"index": 0, "candidate": None, "post_candidate": hit}
+            with patch("guanyi.app.vision_service.match_monsters", return_value={"rows": [row], "templates": 2}):
+                result = VisionService(client=model).recognize(path, game="sts2", backend="cloud", save=False)
+            self.assertTrue(result["ok"], result["error"])
+            self.assertEqual(len(model.messages), 1)
+            self.assertNotIn(hit["name"], json.dumps(model.messages, ensure_ascii=False))
+            self.assertEqual(json.loads(result["raw_response"]), reply)
+            self.assertEqual(result["observation"]["enemies"][0]["name"], hit["name"])
+            self.assertIn(description, result["summary"])
+            self.assertNotIn("两处外形匹配", result["summary"])
+            self.assertEqual(result["status"], "partial")
 
     def test_post_candidate_never_primes_a_model_or_overwrites_visible_text(self):
         hit = {"name": "仅局部匹配", "identity_only": True, "part_inliers": [12, 13]}
@@ -626,6 +695,39 @@ class MonsterGalleryTests(unittest.TestCase):
         changes = monsters.check_first_pass_intents(frame, obs, matches)
         self.assertEqual([x["field"] for x in changes], ["enemies[0].intent"])
         self.assertEqual([e["intent"] for e in enemies], ["减益"] + ["红色向下箭头"] * 3)
+
+    def test_buff_attack_conflict_needs_independent_arrow_note_and_clean_overhead_pixels(self):
+        note = "敌人头顶蓝色向上箭头意图的具体效果未显示"
+        for extra, text, notes, count, correct in (
+                ("", "攻击", [note], 1, True), ("", "攻击", [], 1, False),
+                ("", "攻击+增益", [note], 1, False), ("", "攻击", [note], 2, False),
+                ("sword", "攻击", [note], 1, False), ("number", "攻击", [note], 1, False),
+                ("square", "攻击", [note], 1, False), ("weak", "攻击", [note], 1, False)):
+            with self.subTest(extra=extra, text=text, notes=notes, hits=count):
+                image = Image.new("RGB", (200, 142), (21, 37, 11))
+                draw = ImageDraw.Draw(image)
+                draw.rectangle((142, 0, 148, 6), fill="green")
+                draw.rectangle((4, 102, 152, 139), fill="plum")
+                if extra == "square":
+                    draw.rectangle((72, 40, 108, 76), fill=(72, 154, 196))
+                else:
+                    draw.polygon([(90, 40), (108, 58), (98, 58), (98, 76), (82, 76),
+                                  (82, 58), (72, 58)], fill=(72, 154, 196))
+                if extra == "sword":
+                    draw.line((22, 32, 50, 65), fill="red", width=5)
+                if extra == "number":
+                    draw.text((34, 60), "7", fill="white", font_size=18)
+                row = dict(index=0, applied=True, intent_source_box=(0, 0, 200, 142),
+                           candidate=dict(name="测试", coverage=.25, inliers=1 if extra=="weak" else 32))
+                enemy = dict(intent=text, intent_damage=7, intent_hits=count,
+                             statuses=[dict(name="力量", amount=7)])
+                obs = dict(scene="combat", enemies=[enemy], uncertainties=notes)
+                frame = SimpleNamespace(native_image=image.copy)
+                edits = monsters.check_first_pass_intents(frame, obs, {"rows":[row]})
+                self.assertEqual(len(edits), 3 if correct else 0)
+                self.assertEqual((enemy["intent"],enemy["intent_damage"],enemy["intent_hits"]),
+                                 ("增益",None,None) if correct else (text,7,count))
+                self.assertEqual(enemy["statuses"][0]["amount"], 7)
 
     def test_first_pass_preserves_existing_labels_numbers_and_uncertain_locations(self):
         row = dict(index=0, applied=True, intent_source_box=(0, 0, 200, 142), intent_hint="down_arrow")

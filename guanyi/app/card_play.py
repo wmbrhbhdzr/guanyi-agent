@@ -45,6 +45,7 @@ class Outcome:
     ended_turn: bool = False
     finished: bool = False
     retry_vision: bool = False
+    manual: bool = False
 
 
 @dataclass
@@ -59,6 +60,7 @@ class AutoTurn:
     count: int = 0
     turns: int = 0
     vision_retries: int = 0
+    pending_upgrade: str | None = None
 
     def check(self, job, reading):
         payload = job["input"]["payload"]
@@ -137,6 +139,9 @@ def _automatic(actions, payload, before, capture, cancel, auto, issue, record, p
         return done()
     if status != "ready" or cancel.is_set():
         raise ValueError("已停止。")
+    interrupted = record.get("interrupted_before")
+    if not ended and interrupted and interrupted["step"] == played + 1:
+        return result(f"第 {played+1} 步未执行，{interrupted['reason']}")
     return result("正在识别新回合。" if ended else "结算完成，正在重新识图决策。")
 
 
@@ -144,7 +149,7 @@ def play_segment(vision, analyses, analysis_id, window, reading, run_id, backend
                  auto, progress=lambda message: None):
     """Consume a frame once. Only this worker may dispatch actions from the plan."""
     from ..exec import sts2, bridge
-    from .play_plan import automatic_actions
+    from .play_plan import automatic_actions, manual_choice
 
     mode = "full" if auto.full else "turn"
     record = {"analysis_id": analysis_id, "mode": mode, "started_at": timestamp(),
@@ -159,6 +164,10 @@ def play_segment(vision, analyses, analysis_id, window, reading, run_id, backend
             _check_source(job, window, reading, run_id, backend)
             auto.check(job, reading)
             actions = automatic_actions(job)
+            choice = manual_choice(job)
+            prefix = len(actions)
+            if choice and choice[0] == prefix:
+                record["manual_at"] = {"step": prefix + 1, "reason": choice[1]}
             payload = job["input"]["payload"]
             record.update(observation_id=job["observation_id"], revision=job["observation_revision"],
                           hwnd=window.hwnd, pid=window.pid, backend=backend, turn=payload["turn"],
@@ -172,11 +181,20 @@ def play_segment(vision, analyses, analysis_id, window, reading, run_id, backend
                 return frame
 
             before = capture()
-            sts2.check_before(original, before, recognition=reading)
+            try:
+                sts2.check_before(original, before, recognition=reading)
+            except sts2.HandMotion:
+                # A hovered card or animation can obscure the hand for one
+                # frame. Check against the original, never adopt a changed hand.
+                if cancel.wait(.16):
+                    raise ValueError("已停止。")
+                record["rechecked_hand"] = True
+                before = capture()
+                sts2.check_before(original, before, recognition=reading)
             # Use the same frame for the entire prefix. Never relocate a card after the fan moves.
             for index, action in enumerate(actions):
                 try:
-                    sts2.locate(before, payload, action, recognition=reading)
+                    sts2.locate(before, payload, action, recognition=reading, after_play=index > 0)
                 except ValueError as exc:
                     if not index:
                         raise
@@ -202,10 +220,21 @@ def play_segment(vision, analyses, analysis_id, window, reading, run_id, backend
                 return status
 
             outcome = _automatic(actions, payload, before, capture, cancel, auto, issue, record, progress)
+            if (outcome.played == 1 and actions[0].get("upgrade_all")
+                    and not outcome.finished and not outcome.ended_turn):
+                auto.pending_upgrade = analysis_id
+            if (choice and choice[0] == prefix == outcome.played and not outcome.finished
+                    and not outcome.ended_turn and not actions[-1].get("wait_for")):
+                # No input is pending. Do not re-plan over the user's pending
+                # selection, and do not automatically resume after a manual play.
+                outcome = Outcome(True, choice[1] + "，再点“看本回合”。", outcome.dispatch_ms,
+                                  outcome.played, manual=True)
             record.update(state="verified", played=outcome.played, ended_turn=outcome.ended_turn,
                           finished=outcome.finished)
     except Exception as exc:
-        retry_vision = auto.full and not attempted and isinstance(exc, UnreadFrame)
+        # A visual preflight can be repeated before sending anything. Never
+        # repeat a dispatch, and never transfer the request to a new turn.
+        retry_vision = not attempted and isinstance(exc, UnreadFrame)
         if retry_vision:
             # No command left the desktop. Keep the guard for the previous
             # played position, but allow a clearer view of this unread one.
@@ -215,7 +244,8 @@ def play_segment(vision, analyses, analysis_id, window, reading, run_id, backend
         reason = str(exc) if isinstance(exc, (GuanyiError, RuntimeError, ValueError, OSError)) else "后台操作异常。"
         outcome = Outcome(False, reason + (" 请检查游戏，不会重试。" if attempted else ""),
                           record.get("dispatch_ms"), record.get("played", 0), retry_vision=retry_vision)
-    record.update(finished_at=timestamp(), message=outcome.message)
+    record.update(finished_at=timestamp(), message=outcome.message, retry_vision=outcome.retry_vision,
+                  manual=outcome.manual, vision_retries=auto.vision_retries)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("x", encoding="utf-8") as stream:

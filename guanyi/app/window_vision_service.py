@@ -41,21 +41,26 @@ class WindowVisionService:
         # After a random effect or draw, require two quiet intervals. Only the
         # last image can be saved or sent to vision.
         quiet = 0
-        for count in range(1, 5):
+        checks = []
+        for _ in range(4):
             if cancel.wait(.16):
                 break
             newer, current = self.backend.capture(window)
             if cancel.is_set():
                 break
-            if (hand_changed(picture, newer) or (wait_for_turn and dealing(newer))
-                    or (effect_reference is not None and bars_changed(picture, newer, effect_reference))):
-                quiet = 0
+            if wait_for_turn and dealing(newer):
+                checks.append("dealing")
+            elif hand_changed(picture, newer):
+                checks.append("hand")
+            elif effect_reference is not None and bars_changed(picture, newer, effect_reference):
+                checks.append("bars")
             else:
-                quiet += 1
+                checks.append("quiet")
+            quiet = quiet + 1 if checks[-1] == "quiet" else 0
             if quiet >= (2 if effect_reference is not None else 1):
-                return newer, current, count, True
+                return newer, current, checks, True
             picture = newer
-        return picture, current, count, False
+        return picture, current, checks, False
 
     @staticmethod
     def _record_pixels(result, picture, current):
@@ -78,9 +83,17 @@ class WindowVisionService:
                 return False
             if not normal_layout(previous):
                 return True
-            picture, _ = self.backend.capture(window)
-            return not (hand_changed(previous, picture) or raised_card(picture)
-                        or (reading.get("after_effect") and bars_changed(previous, picture, reading)))
+            for attempt in range(2):
+                if attempt:
+                    time.sleep(.16)
+                picture, current = self.backend.capture(window)
+                if (scope[:3] != (current.hwnd, current.pid, current.process)
+                        or previous.size != picture.size
+                        or (reading.get("after_effect") and bars_changed(previous, picture, reading))):
+                    return False
+                if not (hand_changed(previous, picture) or raised_card(picture)):
+                    return True
+            return False
 
     @contextmanager
     def consume_frame(self, window, result):
@@ -145,15 +158,15 @@ class WindowVisionService:
                         result["after_effect"] = True
                         effect_reference = (self._reference[2] if self._reference and self._reference[0] == scope
                                             else {})
-                    picture, current, count, stable = self._settle(
+                    picture, current, checks, stable = self._settle(
                         window, picture, current, cancel, wait_for_turn, effect_reference)
-                    result["stability_checks"] = count
+                    result["stability_checks"] = len(checks)
                     if cancel.is_set():
                         result.update(status="stopped")
                         return result
                     digest = self._record_pixels(result, picture, current)
                     if not stable:
-                        result.update(ok=True, status="settling")
+                        result.update(ok=True, status="settling", stability_signals=checks)
                         return result
                     if raised_card(picture):
                         result.update(ok=True, status="occluded")

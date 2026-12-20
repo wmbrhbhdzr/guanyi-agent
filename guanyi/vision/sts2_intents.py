@@ -14,6 +14,7 @@ _KINDS["沉睡"] = "sleep"
 # A shape alone is NOT its meaning. Require the accompanying explicit label.
 _DESCRIPTIONS = {("蓝色向上箭头", "增益"), ("红色向下箭头", "减益"),
                  ("盾牌", "防守"), ("盾牌", "防御")}
+_CARD_ICON = re.compile(r"紫色(?:竖(?:向|直)?)?(?:卡片|卡牌|牌)(?:形)?(?:图标)?")
 _CARDS = re.compile(r"(?:添加)?(?:状态牌(?:\s*[×xX*]\s*([1-9][0-9]{0,6}))?|([1-9][0-9]{0,6})\s*张状态牌)")
 _ATTACK = re.compile(r"攻击\s*[:：]?\s*([0-9]{1,7})(?:\s*[×xX*]\s*([1-9][0-9]{0,6}))?")
 
@@ -22,8 +23,11 @@ def _components(text):
     for group in re.split(r"[+＋、]", text):
         words = [s.strip() for s in re.split(r"[,，]", group)]
         for i, word in enumerate(words):
-            if i + 1 < len(words) and (word, words[i + 1]) in _DESCRIPTIONS:
-                continue
+            if i + 1 < len(words):
+                label = words[i + 1]
+                if ((word, label) in _DESCRIPTIONS
+                        or (_CARD_ICON.fullmatch(word) and _CARDS.fullmatch(label))):
+                    continue
             yield word
 
 

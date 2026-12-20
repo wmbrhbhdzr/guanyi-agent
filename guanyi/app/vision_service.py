@@ -465,8 +465,12 @@ class VisionService:
             record["summary"] += f"\n本地敌人外形图库：{monsters['templates']}个可比对条目，已采用{applied}个外形候选，请对照原图。"
             for row in monsters["rows"]:
                 if row.get("post_candidate") and row.get("applied"):
-                    name = row["post_candidate"]["name"]
-                    evidence = "轮廓和配色" if row["post_candidate"].get("surface") else "两处外形匹配"
+                    hit = row["post_candidate"]
+                    name = hit["name"]
+                    if hit.get("matched_size"):
+                        evidence = "同帧缩图的外形匹配结果"
+                    else:
+                        evidence = "轮廓和配色" if hit.get("surface") else "两处外形匹配"
                     warning = f"敌人{row['index'] + 1}：模型未读出名称，本机按{evidence}补为“{name}”，请核对。"
                     record["warnings"].append(warning)
                     record["summary"] += "\n" + warning

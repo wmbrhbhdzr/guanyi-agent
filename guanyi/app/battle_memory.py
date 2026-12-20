@@ -26,6 +26,7 @@ class Track:
     track_id: str
     sight: sts2_tracking.EnemySight
     source: Evidence | None = None
+    repeated_shape: bool = False
 
 
 def _window(info):
@@ -53,7 +54,7 @@ class BattleMemory:
 
     def _clear(self):
         self.battle_id = None
-        self._turn = self._last_time = self._digest = None
+        self._turn = self._last_time = self._digest = self._gap_turn = None
         self._player_anchor = None
         self._frame = self._review_id = None
         self._seq = 0
@@ -87,6 +88,21 @@ class BattleMemory:
         with self.lock:
             if self._pending and self._pending[0] == task_id:
                 self._pending = None
+
+    def _wait_for_bars(self, task_id, turn, started):
+        # Keep the last complete anchors and their original expiry. No live
+        # review, hand comparison or identity assignment for this capture.
+        self.pause()
+        self._frame = self._review_id = self._digest = None
+        self._gap_turn = turn
+        self._seq += 1
+        rows = [dict(enemy_index=i, track_id=None, candidate=None,
+                     reason="本帧血条缺失，保留上次追踪，等待重新定位")
+                for i in range(len(self._tracks))]
+        if len(rows) == 1 and self._tracks[0].repeated_shape:
+            rows[0]["reason"] += f"。此前两次外形均匹配「{self._tracks[0].sight.name}」，本帧未确认"
+        return dict(battle_id=self.battle_id, frame_seq=self._seq, capture_task_id=task_id,
+                    rows=rows, fusion_ms=round((time.perf_counter()-started)*1000, 4))
 
     def accept(self, task_id, result):
         """A cancelled, superseded or replayed completion cannot consume a new ticket."""
@@ -130,25 +146,43 @@ class BattleMemory:
             if event == "turn_gap" or (self._last_time is not None and captured - self._last_time > self.MAX_GAP):
                 self._clear()
             current = sts2_tracking.sights(result)
+            player = sts2_tracking.player_anchor(result)
+            turn = obs.get("turn")
+            if self._gap_turn is not None and (
+                    not turn or turn < self._gap_turn or not player or len(self._tracks) != len(current)
+                    or any(not sight.max_hp for sight in current)
+                    or not sts2_tracking.compatible(self._player_anchor, player, strict=True)):
+                self._clear()
             previous = [t.sight for t in self._tracks]
+            if previous and sts2_tracking.possible_bar_gap(
+                    self._turn, self._player_anchor, previous, current, result):
+                return self._wait_for_bars(task_id, turn, started)
             links = sts2_tracking.associate(previous, current, resumed=self._paused)
-            if self._tracks and not any(i is not None for i, _ in links):
+            if self._gap_turn is not None and any(i is None for i, _ in links):
+                self._clear()
+                links = sts2_tracking.associate([], current)
+            elif self._tracks and not any(i is not None for i, _ in links):
                 if not self._paused and sts2_tracking.split_in_place(
                         self._turn, self._player_anchor, previous, current, result):
                     links = [(None, "原目标附近出现多条新血条和眩晕图标，重新追踪") for _ in current]
                 else:
                     self._clear()  # Unexplained replacement, never revive the old party.
-            self._player_anchor = sts2_tracking.player_anchor(result)
+            self._player_anchor = player
+            self._gap_turn = None
             self.battle_id = self.battle_id or "battle-" + uuid.uuid4().hex
             self._seq += 1
             self._review_id = None
             self._last_time, self._digest = captured, digest
-            self._turn = obs.get("turn")
+            previous_turn, self._turn = self._turn, turn
             self._paused = False
             rows, tracks = [], []
             for index, (sight, (j, reason)) in enumerate(zip(current, links)):
                 old = self._tracks[j] if j is not None else None
                 track = Track(old.track_id if old else "track-" + uuid.uuid4().hex, sight)
+                if (old and sight.matched and old.sight.matched
+                        and previous_turn and turn and sight.max_hp and sight.max_hp == old.sight.max_hp
+                        and sts2_tracking.compatible(old.sight, sight, strict=True)):
+                    track.repeated_shape = True
                 if old and old.source:
                     source = old.source
                     # Compare with the independent anchor too, never allow gradual drift.
@@ -159,8 +193,13 @@ class BattleMemory:
                         track.source = source
                     else:
                         reason = "原确认位置、最大血量或有效时间已不可靠"
+                elif old and not sight.name:
+                    reason = "已关联同场目标，尚无玩家核对过的名称"
+                    if old.repeated_shape and previous_turn and turn and sts2_tracking.compatible(
+                            old.sight, sight, strict=True):
+                        reason = f"此前两次外形均匹配「{old.sight.name}」，仅供核对"
                 elif old:
-                    reason = "缺少玩家独立确认的名称"
+                    reason = "已关联同场目标，名称来自本帧"
                 row = dict(enemy_index=index, track_id=track.track_id, reason=reason, candidate=None)
                 if track.source and not sight.name:
                     source = track.source
@@ -272,5 +311,6 @@ class BattleMemory:
             sight = track.sight.reviewed(enemy)
             if sight.bar:
                 track.sight = sight
+                track.repeated_shape = False
                 track.source = Evidence(task["task_id"], task["revision"], row["enemy_index"],
                                         self._seq, self._turn, self._last_time, sight)

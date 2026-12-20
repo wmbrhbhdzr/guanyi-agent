@@ -250,5 +250,33 @@
     "target": "AnyEnemy",
     "unplayable": false,
     "source": "https://spire-codex.com/api/cards?lang=zhs#THRASH"
+  },
+  {
+    "id": "FORGOTTEN_RITUAL",
+    "name": "被遗忘的仪式",
+    "target": "Self",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#FORGOTTEN_RITUAL"
+  },
+  {
+    "id": "INJURY",
+    "name": "受伤",
+    "target": "None",
+    "unplayable": true,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#INJURY"
+  },
+  {
+    "id": "HELLRAISER",
+    "name": "地狱狂徒",
+    "target": "Self",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#HELLRAISER"
+  },
+  {
+    "id": "SLIMED",
+    "name": "黏液",
+    "target": "None",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#SLIMED"
   }
 ]

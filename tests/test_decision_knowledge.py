@@ -18,6 +18,23 @@ from test_observation_review import recognition
 
 
 class DecisionKnowledgeTests(unittest.TestCase):
+    def test_ritual_condition_survives_both_card_snapshots_and_kb_rebuild(self):
+        raw = dict(id="FORGOTTEN_RITUAL", name="被遗忘的仪式", cost=1, target="Self",
+                   type="技能", rarity="罕见", color="ironclad", keywords=["消耗"], energy_gain=3)
+        self.payload["hand"] = [dict(name="被遗忘的仪式", cost=1, upgraded=False),
+                                dict(name="受伤", cost=None, upgraded=None, cost_marked=False)]
+        sources = self.service._sources(self.payload)
+        rules = self.adapter.context(self.payload, sources)
+        self.assertEqual(rules[0]["allowed_target_indices"], [None])
+        self.assertTrue(rules[1]["unplayable"])
+        self.assertIn("不能被打出", sources[1]["text"])
+        for prefix in ("", "如果你在本回合[gold]消耗过[/gold]卡牌，则"):
+            text = sts2_cards.card_block(dict(raw, description=prefix+"获得[energy:3]。",
+                                              upgrade_description=prefix+"获得[energy:4]。"))
+            self.assertIn(sources[0]["text"], text)
+            self.assertEqual(text.count("本回合消耗过卡牌"), 2)
+            self.assertNotIn("- 数值：获得能量", text)
+
     def setUp(self):
         self.service = AnalysisService(None, client=object())
         self.adapter = Sts2AnalysisAdapter()

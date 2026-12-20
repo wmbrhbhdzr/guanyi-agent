@@ -83,13 +83,12 @@ class AdviceOverlay(tk.Toplevel):
         self.transparency = tk.IntVar(self, value=self._saved_transparency)
         self.backdrop = None
         if sys.platform == "win32":
-            # The two top-levels are siblings. Their owner relationship keeps
-            # controls above the tinted paper even when the main app is minimized.
+            # Keep both wrappers as popups. Tk's transient + overrideredirect
+            # creates a WS_CHILD wrapper on Windows, without a native owner.
             self.backdrop = tk.Toplevel(panel, bg=COLORS["background"])
             self.backdrop.withdraw()
             self.backdrop.overrideredirect(True)
             self.backdrop.attributes("-topmost", True, "-alpha", 1 - self.transparency.get() / 100)
-            self.transient(self.backdrop)
             self.attributes("-transparentcolor", self.CLEAR)
             self._header_bg = tk.Frame(self.backdrop, bg=COLORS["nav"])
             self._content_bg = tk.Frame(self.backdrop, bg=COLORS["surface"])
@@ -143,26 +142,32 @@ class AdviceOverlay(tk.Toplevel):
         self.refresh()
         if self.backdrop:
             self.bind("<Configure>", self._sync_backdrop)
-            self.bind("<Map>", self._no_activate)
-            self.backdrop.bind("<Map>", self._no_activate)
             self.backdrop.geometry(f"{self.WIDTH}x{self.winfo_reqheight()}{origin}")
+            self._prepare_layers()
             self.backdrop.deiconify()
         self.deiconify()
 
-    def _no_activate(self, event):
-        # The real Win32 wrapper exists only once Tk maps each window.
-        # Clicking either layer must leave the game in the foreground.
-        if event.widget not in (self, self.backdrop):
-            return
+    def _prepare_layers(self):
+        """Set the native owner before showing either layer, without taking focus."""
         import ctypes
         from ctypes import wintypes
         user = ctypes.WinDLL("user32", use_last_error=True)
         user.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
-        user.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
-        extended_style, no_activate = -20, 0x08000000
-        hwnd = int(event.widget.wm_frame(), 16)
-        style = user.GetWindowLongW(hwnd, extended_style)
-        user.SetWindowLongW(hwnd, extended_style, style | no_activate)
+        set_long = user.SetWindowLongPtrW if ctypes.sizeof(ctypes.c_void_p) == 8 else user.SetWindowLongW
+        set_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+        set_long.restype = ctypes.c_ssize_t
+        extended_style, no_activate, owner = -20, 0x08000000, -8
+        # _resize has already run Tk's idle layout, so both withdrawn
+        # windows have their final native wrappers. Only the paper may fade.
+        paper, controls = (int(layer.wm_frame(), 16) for layer in (self.backdrop, self))
+        for hwnd in (paper, controls):
+            style = user.GetWindowLongW(hwnd, extended_style)
+            set_long(hwnd, extended_style, style | no_activate)
+        # GWLP_HWNDPARENT on a popup keeps the controls above the paper
+        # even when a drag starts in a transparent gap and raises the paper.
+        ctypes.set_last_error(0)
+        if not set_long(controls, owner, paper) and ctypes.get_last_error():
+            raise ctypes.WinError(ctypes.get_last_error())
 
     def _sync_backdrop(self, event):
         if event.widget is not self:

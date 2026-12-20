@@ -131,6 +131,7 @@ class IdleTests(unittest.TestCase):
             window.capture = captures([self.picture, opened] * 3)
             result = service.run_once(window.window, stabilize=True)
             self.assertEqual(result["status"], "settling")
+            self.assertEqual(result["stability_signals"], ["hand"] * 4)
             self.assertIsNone(result["capture_path"])
             self.assertEqual(reader.calls, 1)
             cancel = Event()
@@ -172,6 +173,20 @@ class IdleTests(unittest.TestCase):
                 self.assertEqual(saved.tobytes(), hit.tobytes())
             self.assertTrue(service.check_hand(window.window, ready["capture_hash"]))
             self.assertFalse(service.check_hand(window.window, ready["capture_hash"]))
+
+    def test_recheck_transient_motion_only_against_original_frame(self):
+        window, reader = FakeBackend(), Reader()
+        window.picture = self.picture
+        moving = self.picture.copy()
+        ImageDraw.Draw(moving).rectangle((505, 568, 621, 670), fill="white")
+        with tempfile.TemporaryDirectory() as root:
+            service = WindowVisionService(reader, window, root)
+            original = service.run_once(window.window)
+            window.capture = Mock(side_effect=[(picture, window.window)
+                                               for picture in (moving, self.picture, moving, moving)])
+            self.assertTrue(service.check_hand(window.window, original["capture_hash"]))
+            self.assertFalse(service.check_hand(window.window, original["capture_hash"]))
+            self.assertEqual(reader.calls, 1)
 
     def test_selection_keeps_reference_until_both_dimmed_controls_return(self):
         before = self.picture.copy()
@@ -215,6 +230,35 @@ class IdleTests(unittest.TestCase):
             result = service.run_once(window.window, stabilize=True)
             self.assertEqual(result["status"], "occluded")
             self.assertEqual(reader.calls, 0)
+
+    def test_moving_status_card_trim_keeps_digits_and_card_art_sensitive(self):
+        def frame(offset):
+            image = self.picture.copy()
+            draw = ImageDraw.Draw(image)
+            for x in (380, 650, 770):
+                # A long, gold strand shifts a few pixels along a stationary card.
+                draw.rectangle((x+offset, 569, x+offset+8, 682), fill="#d1ab69")
+                draw.rectangle((x+offset, 567, x+98+offset, 573), fill="#aa902b")
+            draw.ellipse((475, 586, 505, 616), fill="#da3115")
+            draw.rectangle((488, 594, 492, 608), fill="white")
+            return image
+
+        original, moved = frame(0), frame(4)
+        self.assertFalse(hand_changed(original, moved))
+        self.assertFalse(hand_changed(moved, original))
+        for box in [(399, 597, 435, 642), (691, 580, 708, 592), (489, 592, 493, 606),
+                    (87, 584, 93, 599), (930, 566, 945, 673)]:
+            other = moved.copy()
+            ImageDraw.Draw(other).rectangle(box, fill="black" if box[0] == 489 else "#d1ab69")
+            with self.subTest(box=box):
+                self.assertTrue(hand_changed(original, other))
+        window, reader = FakeBackend(), Reader()
+        window.capture = Mock(side_effect=[(im, window.window) for im in (original, moved, original)])
+        with tempfile.TemporaryDirectory() as root:
+            service = WindowVisionService(reader, window, root)
+            result = service.run_once(window.window, stabilize=True)
+            self.assertEqual((result["stability_checks"], reader.calls), (1, 1))
+            self.assertTrue(service.check_hand(window.window, result["capture_hash"]))
 
     def test_energy_or_card_digit_change_invalidates_a_stable_hand(self):
         d = ImageDraw.Draw(self.picture)

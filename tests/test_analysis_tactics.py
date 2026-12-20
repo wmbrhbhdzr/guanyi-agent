@@ -3,6 +3,7 @@
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from guanyi.ai.llamacpp import request_format
@@ -59,7 +60,10 @@ class TacticsTests(unittest.TestCase):
         ctx = self.context()
         risks = ctx["tactics"]["自损牌"]
         self.assertEqual(risks, [{"card_index": 0, "card_source_id": "K1", "自损": 1, "高风险": True}])
-        self.assertEqual(ctx["tactics"]["优先比较的其他牌位"], [1])
+        self.assertNotIn("优先比较的其他牌位", ctx["tactics"])
+        schema = request_format([{"role":"system", "content":""},
+                                 {"role":"user", "content":json.dumps(ctx)}])
+        self.assertNotIn("enum", schema["properties"]["card_index"])
         self.assertEqual(ctx["public_target_rules"][0]["allowed_target_indices"], [None])
         note = tactical_summary(self.p, ctx["tactics"], ctx["knowledge"], selected=1)
         self.assertIn("自损 1 点生命（K1）", note)
@@ -133,6 +137,20 @@ class TacticsTests(unittest.TestCase):
         self.assertTrue(self.check(reason="敌人没有攻击意图，先使用攻击牌。")["ok"])
         self.assertFalse(self.check(cautions=["需要缓解当前攻击压力。"])["ok"])
 
+    def test_trace_matches_actual_local_request_after_formatting_without_transport_details(self):
+        from guanyi.ai.llamacpp import LlamaCppTextClient
+        ctx = self.context()
+        messages = [dict(role="system", content="test"), dict(role="user", content=json.dumps(ctx))]
+        trace = {}
+        with patch("guanyi.ai.llamacpp._local_chat") as chat:
+            LlamaCppTextClient().chat(messages, timeout=1, decision_trace=trace)
+        packet = chat.call_args.args[0]
+        self.assertEqual(set(trace), {"system", "schema"})
+        self.assertEqual(trace["system"], packet["messages"][0]["content"])
+        self.assertIn("allowed_evidence_paths", trace["system"])
+        self.assertEqual(trace["schema"], packet["response_format"]["json_schema"]["schema"])
+        self.assertNotIn("decision_trace", packet)
+
     def test_local_schema_prioritizes_real_attackers_without_removing_other_fields(self):
         self.mixed_intents()
         ctx = self.context()
@@ -161,7 +179,7 @@ class TacticsTests(unittest.TestCase):
             service = AnalysisService(obs, client, local_client=client, out_dir=Path(root) / "jobs")
             for backend in ("local", "cloud"):
                 job = service.run(service.start(oid, backend)["analysis_id"])
-                self.assertEqual(job["prompt_version"], "analysis-v17")
+                self.assertEqual(job["prompt_version"], "analysis-v19")
                 self.assertEqual(job["state"], "blocked")
                 self.assertTrue(job["check"]["basic_ok"])
                 self.assertIsNone(job["proposal"])

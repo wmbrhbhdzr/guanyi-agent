@@ -496,7 +496,35 @@ def match_monsters(frame, gallery, index_file=None):
     result.update(revision=revision, templates=len(templates))
     with frame.submitted_image() as image:
         _match_bodies(image, rows, result, templates, index_file, stamp)
+        if stamp and result.get("aligned_rows") and len(rows) == 1:
+            _retry_single_identity(image, result["rows"][0], templates, index_file, stamp)
     return result
+
+
+def _retry_single_identity(image, row, templates, index_file, stamp):
+    """Retry a complete miss at a smaller scale, never a contested match."""
+    if (row.get("candidate") or row.get("post_candidate") or "runner_up_inliers" in row
+            or not row.get("span") or row.get("index") != 0):
+        return
+    # Scaling the same frame can recover distributed features on an animated
+    # body. Keep the original bar and intent geometry in submitted pixels.
+    width, height = round(image.width * 2/3), round(image.height * 2/3)
+    sx, sy = width / image.width, height / image.height
+    x, y = row["anchor"]
+    bar = dict(index=0, anchor=[round(x*sx), round(y*sy)], span=[round(v*sx) for v in row["span"]])
+    retry = {"rows": []}
+    with image.resize((width, height), Image.Resampling.LANCZOS) as smaller:
+        _match_bodies(smaller, [bar], retry, templates, index_file, stamp)
+    found = retry["rows"][0]
+    hit = found["candidate"]
+    if (not _strong_candidate(found) or found.get("runner_up_inliers") != 0
+            or hit["coverage"] < 3 * _NORMAL_COVERAGE
+            or not bar["span"][0] <= hit["center"][0] <= bar["span"][1]
+            or not _distinct_sprite(index_file, stamp, hit["id"])):
+        return
+    # Like a surface match, only fill a missing name after the model replies.
+    row["post_candidate"] = {key: hit[key] for key in ("id", "name", "inliers", "coverage")}
+    row["post_candidate"].update(identity_only=True, matched_size=[width, height])
 
 
 def _match_bodies(image, rows, result, templates, index_file, stamp):
@@ -1017,6 +1045,12 @@ def clear_resolved_icon_notes(observation, matches):
     if (not enemies or observation.get("scene") != "combat" or observation.get("tooltips")
             or len(rows) != len(enemies) or matches.get("alignment") == "ambiguous"):
         return
+    if all(row.get("index") == i and row.get("applied") and not row.get("conflict")
+           and _strong_candidate(row) and row["candidate"]["name"] == enemy.get("name")
+           for i, (row, enemy) in enumerate(zip(rows, enemies))):
+        observation["uncertainties"] = [
+            n for n in observation.get("uncertainties", [])
+            if not re.fullmatch(r"敌人名称未显示，(?:无法确[定认]|外形无法明确匹配)。?", n)]
     shape = rows[0].get("intent_hint")
     unresolved = {"stun": _UNKNOWN_STARS, "sleep": _UNKNOWN_SLEEP, "summon": _UNKNOWN_SUMMON}.get(shape)
     if not unresolved:
@@ -1029,6 +1063,24 @@ def clear_resolved_icon_notes(observation, matches):
                 or enemy.get("intent_hits") is not None):
             return
     observation["uncertainties"] = [n for n in observation["uncertainties"] if not unresolved.fullmatch(n)]
+
+
+def _isolated_buff(crop):
+    """Resolve a contradictory arrow description only with a complete, solitary icon."""
+    rgb = np.asarray(crop.convert("RGB"), dtype=np.int16)
+    r, g, b = rgb.transpose(2, 0, 1)
+    cyan = (b > 145) & (b-r > 65) & (g-r > 50) & (b > g) & (g*3 > b*2)
+    x, y, w, h = cv2.boundingRect(cyan.astype(np.uint8))
+    if not (24 <= h <= 50 and 24 <= w <= 50 and .25*crop.width < x+w/2 < .75*crop.width):
+        return False
+    # Keep the entire row, including both margins for adjacent swords and
+    # numbers. Exclude only scenery well above and the sprite below.
+    top, bottom = y - h//2, y + h + h//3
+    if top < 0 or bottom >= crop.height:
+        return False
+    band = crop.crop((0, top, crop.width, bottom))
+    red, white, blank, _ = _analyze_intent_crop(band)
+    return not (red or white or blank) and _single_icon_shape(band, "up_arrow", above_sprite=True)
 
 
 def check_first_pass_intents(frame, observation, matches):
@@ -1055,8 +1107,17 @@ def check_first_pass_intents(frame, observation, matches):
             row["intent_warning"] = "疑似无白字的红色弯箭头，请核对是否为逃跑。"
         elif hint == "down_arrow" and (numbered or any(word in text for word in ("逃跑", "攻击", "增益", "向上箭头"))):
             row["intent_warning"] = "疑似红色向下直箭头，请核对减益和相邻意图。"
-        if (numbered or not row.get("applied") or row.get("post_candidate") or row.get("intent_locator")
+        if (not row.get("applied") or row.get("post_candidate") or row.get("intent_locator")
                 or (row.get("candidate") or {}).get("identity_only")):
+            continue
+        if numbered:
+            # Only a singular overhead description can be attributed to this
+            # enemy. Don't erase mixed attacks or a number based on colour.
+            if (len(rows) == 1 and not hint and text == "攻击" and enemy.get("intent_hits") == 1
+                    and _strong_candidate(row) and any(
+                        re.fullmatch(r"(?:敌人)?头顶青?蓝色向上箭头(?:意图)?的?具体效果未(?:显示|展示)。?", note)
+                        for note in observation.get("uncertainties") or [])):
+                candidates.append((row, enemy, "buff_conflict", "增益"))
             continue
         # A single icon description can carry a guessed category. Never
         # collapse a compound icon, independent label or attack reading.
@@ -1078,7 +1139,15 @@ def check_first_pass_intents(frame, observation, matches):
     with frame.native_image() as image:
         for row, enemy, shape, label in candidates:
             crop = _intent_crop(image, row)
-            if shape == "stun":
+            if shape == "buff_conflict":
+                if not _isolated_buff(crop):
+                    continue
+                reason = "初读另记有头顶蓝色向上箭头，同帧仅有独立上箭头，无红剑和伤害数字"
+                for key in ("intent_damage", "intent_hits"):
+                    changes.append({"field": f"enemies[{row['index']}].{key}", "previous": enemy.get(key),
+                                    "reason": reason})
+                    enemy[key] = None
+            elif shape == "stun":
                 if not stun_icon(crop):
                     continue
                 reason = "同帧头顶有两颗黄色五角星和配对弧线，无并排图标或数字，核对为眩晕"

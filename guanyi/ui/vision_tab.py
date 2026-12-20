@@ -600,8 +600,11 @@ class VisionPanel(ttk.Frame):
             reading = self._review_result()
             if isinstance(self.window_service, WindowVisionService) and reading.get("stability_checks"):
                 check = partial(self.window_service.check_hand, self.selected_window, reading["capture_hash"])
+            pending = self.advice.pending_plan
+            if self.play.turn and self.play.turn.pending_upgrade:
+                pending, self.play.turn.pending_upgrade = self.play.turn.pending_upgrade, None
             if not self.analysis_panel.start(automatic=True, backend=self._decision_backend, current_check=check,
-                                             pending_plan=self.advice.pending_plan):
+                                             pending_plan=pending):
                 raise ValueError(self.analysis_panel.status_var.get())
         except (GuanyiError, ValueError) as exc:
             self.continuous = False
@@ -627,7 +630,8 @@ class VisionPanel(ttk.Frame):
             self._reset_capture_hash()
             self.advice.reset()
             title = "结算画面已变化" if checking_effect else "手牌已变化"
-            self._set_tip(Tip(title, "已撤下旧牌位。" if self.continuous else "请再点“看本回合”。"))
+            self._set_tip(Tip(title, "已撤下旧牌位。" if self.continuous or self.play.running else "请再点“看本回合”。",
+                              retry_vision=bool(self.play.turn and self.play.turn.full and self.play.turn.scope)))
             self.status_var.set(job["summary"])
             self._schedule_next(350)
             return
@@ -1125,14 +1129,19 @@ class VisionPanel(ttk.Frame):
             self._source_preview = self._preview_image, self.path_var.get()
         if result.get("status") in ("settling", "between"):
             waiting = result["status"] == "between"
+            signal = next((item for item in reversed(result.get("stability_signals", []))
+                           if item != "quiet"), None)
             reason = ("等待下一场战斗" if waiting else
                       "等待选牌完成" if result.get("choosing_card") else
+                      "手牌或能量区仍在变化" if signal == "hand" else
+                      "等待玩家回合按钮出现" if signal == "dealing" else
+                      "等待血条稳定" if signal == "bars" else
                       "等待手牌和血条稳定" if result.get("after_effect") else "手牌或回合尚未就绪")
             self.tasks.note_advice(task_id, "skip", reason=reason)
             self.status_var.set(reason + "，本次未请求模型。")
             self._set_text(self.summary_text, self.status_var.get())
             if not self.continuous:
-                self._set_tip(Tip(reason, "请等手牌就位后再点“看本回合”。",
+                self._set_tip(Tip(reason, "请等画面稳定后再点“看本回合”。",
                                   retry_vision=not waiting and not result.get("choosing_card")))
             self._controls()
             self._schedule_next(None if waiting else 350)

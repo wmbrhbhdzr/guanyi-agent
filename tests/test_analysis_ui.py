@@ -85,8 +85,10 @@ class AnalysisUITests(unittest.TestCase):
     def test_06_analysis_controls_visible_at_minimum_size(self):
         self.app.deiconify();self.app.geometry("1100x800")
         self.panel.open_analysis();self.pump()
-        for button in (self.view.start_button,self.view.cancel_button):
+        for button in (self.view.start_button, self.view.cancel_button,
+                       self.view.restore_button, self.view.details_button):
             self.assertTrue(button.winfo_ismapped())
+            self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth())
             self.assertLessEqual(button.winfo_rooty()+button.winfo_height(),self.app.winfo_rooty()+self.app.winfo_height())
 
     def test_blocked_explanation_is_labeled_only_in_analysis_and_preserved_in_history(self):
@@ -103,6 +105,7 @@ class AnalysisUITests(unittest.TestCase):
             if restored:
                 self.view.restore_button.invoke()
             content = self.view.text.get("1.0", "end")
+            self.assertIn("未采用 · 第1张「打击」 → 敌人1「敌人」", content)
             self.assertIn("模型原话（未采用）\n打击造成99点伤害。", content)
             self.assertIn("模型提醒（未采用）\n必定击杀", content)
             self.assertIn("理由未通过核对", content)

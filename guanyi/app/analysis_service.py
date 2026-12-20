@@ -18,8 +18,9 @@ from ..ai.llamacpp import LlamaCppTextClient
 from ..analysis import config
 from ..analysis.sts2 import (CARD_SECTION, STATUS_SECTION, Sts2AnalysisAdapter, hit_summary,
                              parse_proposal, proposal_summary, tactical_summary)
-from ..analysis.sts2_turn import build_turn, remaining_turn, turn_lines, turn_options, wait_reason
+from ..analysis.sts2_turn import build_turn, decision_rules, remaining_turn, turn_lines, turn_options, wait_reason
 from ..analysis.sts2_growth import hand_hypothesis, hand_note
+from ..analysis.sts2_options import checked_block_reason, first_action_note, first_action_options
 from ..core.errors import ValidationError, StorageError
 from ..knowledge.sts2_cards import REVISION, card_block, lookup
 from ..vision.images import prepare_image
@@ -229,6 +230,7 @@ class AnalysisService:
         if hypothesis:
             context["tactics"]["同场推测"] = hypothesis
         context["tactics"].update(turn_options(context))
+        context["public_target_rules"] = decision_rules(context)
         return context, gaps
 
     def inspect_knowledge(self, observation_id):
@@ -312,7 +314,12 @@ class AnalysisService:
             if not sources or (payload["hand"] and not any(r["card_source_id"] for r in context["public_target_rules"])):
                 return self._finish(analysis_id,"insufficient",started,source_gaps=gaps,
                                     summary="资料库没有命中当前手牌，不能据此编造效果。可修改局面或转人工处理。")
-            content=[{"type":"text","text":json.dumps(context,ensure_ascii=False)}]
+            # Preserve the full checker and replay inputs. Only change what
+            # the tested local model sees for eligible automatic decisions.
+            options = (first_action_options(context) if automatic and local
+                       and job["settings"]["model"] == "qwen3.5-4b" else None)
+            prompt, request_context = options or (config.system_prompt(context["tactics"], automatic=automatic), context)
+            content=[{"type":"text","text":json.dumps(request_context,ensure_ascii=False)}]
             source=confirmed["source"]; path=source.get("image_path")
             image_status="confirmed_text_only" if local else "manual_or_unavailable"
             if automatic:
@@ -328,7 +335,7 @@ class AnalysisService:
                 image_status="attached"
             # 纯文本云端服务可能只接受字符串，不能发送多模态的内容数组。
             text_only = not local and not job["settings"]["cloud_image_enabled"]
-            messages = [{"role": "system", "content": config.system_prompt(context["tactics"], automatic=automatic)},
+            messages = [{"role": "system", "content": prompt},
                         {"role": "user", "content": content[0]["text"] if text_only else content}]
             with self._lock:
                 job=self._jobs[analysis_id]
@@ -342,17 +349,50 @@ class AnalysisService:
                 plan = self._remaining_plan(pending_plan, job, context, adapter)
                 if plan:
                     summary = ("本帧与原建议的中间局面吻合，已按当前牌位和目标核对剩余步骤。未再请求决策模型。\n"
-                               + turn_lines(plan, payload, details=True)
-                               + "\n" + wait_reason(plan, payload) + "。等结算后再看本回合剩余操作。")
+                               + turn_lines(plan, payload, details=True))
+                    if plan["boundary"]:
+                        summary += "\n" + wait_reason(plan, payload) + "。等结算后再看本回合剩余操作。"
                     return self._publish(analysis_id, started, current_check, plan=plan, summary=summary,
                                          continued_from=pending_plan, attempts=0, model=None,
                                          check={"ok": True, "scope": "verified_remaining_steps"})
-            llm=wait_call(lambda:client.chat(messages,temperature=0,thinking={"type":"disabled"},
-                    max_tokens=job["settings"]["max_tokens"],timeout=self.timeout_s,deadline=deadline,cancel=self._cancels[analysis_id]),deadline-time.monotonic())
+            trace = dict(system=messages[0]["content"], rules=request_context["public_target_rules"])
+            if options:
+                trace.update(tactics=request_context["tactics"], options=request_context["本帧各首步试算"])
+            trace_option = {"decision_trace": trace} if local and isinstance(client, LlamaCppTextClient) else {}
+            def request(items):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                return wait_call(lambda:client.chat(items, temperature=0, thinking={"type":"disabled"},
+                    max_tokens=job["settings"]["max_tokens"], timeout=remaining, deadline=deadline,
+                    cancel=self._cancels[analysis_id], **trace_option), remaining)
+
+            llm = request(messages)
+            first_attempts = 0
+            if (local and automatic and not options and llm.ok and llm.finish_reason == "stop"
+                    and not self._cancels[analysis_id].is_set() and not context["tactics"].get("分段决策")
+                    and not context["tactics"].get("allowed_actions")):
+                try:
+                    reply = parse_proposal(llm.text)
+                except (ValueError, TypeError, AttributeError):
+                    reply = None  # The normal parser below reports malformed responses.
+                if (reply and reply["action"] == "abstain" and not reply["cautions"]
+                        and reply["card_index"] is None and reply["target_index"] is None
+                        and not any(c.isalnum() for c in reply["reason"])):
+                    slots = trace.get("schema", {}).get("properties", {}).get("card_index", {}).get("enum")
+                    choices = "、".join(f'{r["card_index"]}{r["name"]}' for r in trace["rules"]
+                                       if r["allowed_target_indices"] and (slots is None or r["card_index"] in slots))
+                    if choices and not self._cancels[analysis_id].is_set():
+                        first_attempts = llm.attempts
+                        trace["empty_abstention"] = dict(reason=reply["reason"], system=trace["system"], usage=llm.usage)
+                        trace["system"] = prompt + f"\n当前可选的出牌索引与名称为 {choices}。比较能量与收益，只给首步。不能打出的牌不用考虑。"
+                        llm = request([dict(messages[0], content=trace["system"]), *messages[1:]])
             # Do not mutate terminal/cancelled jobs even if a request eventually returns.
             if self.snapshot(analysis_id)["state"]=="cancelled": return self.snapshot(analysis_id)
-            metadata={"usage":llm.usage,"cost":llm.cost,"model":llm.model,"finish_reason":llm.finish_reason,
-                      "attempts":llm.attempts,"raw_response":re.sub(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{6,}","sk-***",llm.text)}
+            metadata={"decision_trace":trace,"usage":llm.usage,"cost":llm.cost,"model":llm.model,"finish_reason":llm.finish_reason,
+                      "attempts":first_attempts+llm.attempts,"raw_response":re.sub(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{6,}","sk-***",llm.text)}
+            if options:
+                metadata["prompt_version"] = config.OPTIONS_VERSION
             if llm.finish_reason=="content_filter":
                 return self._finish(analysis_id,"failed",started,error={"code":"model_refusal","message":"模型未提供此次分析，可转人工记录。"},
                                     summary="模型未提供建议；原局面保留，可手工记录实际操作。",**metadata)
@@ -372,13 +412,28 @@ class AnalysisService:
                 return self._finish(analysis_id,"failed",started,error={"code":"invalid_proposal","message":str(exc)},
                                     summary="分析返回格式不符合要求，未采用建议。",**metadata)
             check=adapter.check(proposal,payload,sources,tactics=context["tactics"])
-            plan = build_turn(context, proposal) if check["ok"] else None
             candidate = proposal
+            guard = None
+            if not check["ok"] and check["basic_ok"]:
+                hit = check["reason_check"]["estimate"]
+                if hit:
+                    # The action has its own verified damage calculation. Replace
+                    # only the prose, then check the original evidence and IDs again.
+                    effect = "并施加易伤" if hit.get("applies_vulnerable") and hit["hp_after"] else ""
+                    guard = dict(candidate, reason=f"造成{hit['damage']}点伤害{effect}。")
+                elif options:
+                    guard = checked_block_reason(context, candidate, check)
+            if guard:
+                verified = adapter.check(guard, payload, sources, tactics=context["tactics"])
+                if verified["ok"]:
+                    metadata.update(candidate_check=check, program_reason=True)
+                    proposal, check = guard, verified
+            plan = build_turn(context, proposal) if check["ok"] else None
             if plan and plan.get("order_check") and any(
                     plan["steps"][0][k] != proposal[k] for k in ("card_index", "target_index")):
                 # A new opener needs its own references and check. Never show
                 # the original hit calculation or rationale for a different card.
-                metadata["candidate_check"] = check
+                metadata.setdefault("candidate_check", check)
                 proposal = adapter.reordered_opener(plan, sources, context["public_target_rules"])
                 check = adapter.check(proposal, payload, sources, tactics=context["tactics"])
             notes = hit_summary(check) + hand_note(context["tactics"].get("同场推测"))
@@ -394,6 +449,9 @@ class AnalysisService:
                 # All views and decision records consume the checked plan.
                 metadata["model_sequence"] = {"settlement": candidate.pop("settlement"),
                                               "continuation": candidate.pop("continuation")}
+                # A replacement reason can make proposal a separate copy.
+                proposal.pop("settlement", None)
+                proposal.pop("continuation", None)
             if checked_reason := check["reason_check"]["checked_reason"]:
                 # Publish the conditional estimate, not unrelated prose around the number.
                 proposal = dict(proposal, reason=checked_reason)
@@ -413,16 +471,27 @@ class AnalysisService:
                         sequence += plan["boundary"] + "。"
                 elif waiting:
                     sequence += "\n" + wait_reason(plan, payload) + "。等结算后再看本回合剩余操作。"
+                elif plan.get("manual_reason"):
+                    sequence += "\n" + plan["manual_reason"] + "。"
                 elif plan["boundary"]:
                     prefix = "主方案" if plan.get("upgrade_alternative") else ""
                     sequence += "\n" + prefix + plan["boundary"] + "。请看结算后的画面再决定。"
                 elif plan.get("note"):
                     sequence += "\n" + plan["note"]
+                if plan.get("lethal_risk") and not plan.get("play_limit"):
+                    sequence += "\n按可见攻击和格挡估算，仍有致命风险。"
                 count = plan.get("model_steps", 0)
                 method = (f"采用模型提出的前 {count} 步，程序逐步校验并按规则补全可确定的操作。" if count
                           else "首步由模型选择，后续按可见费用和规则推算。")
                 order = plan.get("order_check") or {}
-                if order.get("single_play"):
+                if order.get("survival"):
+                    method = (f"原顺序预计承受 {order['damage']} 点伤害，生命仅 {order['hp']}。"
+                              f"程序复核后改用防守，预计总格挡 {order['block_after']}，剩余生命 {order['remaining']}。")
+                elif order.get("better_hit"):
+                    method = ("程序核对到后一次攻击单独就能解决目标，已把多余的一击转给另一名敌人。"
+                              if order["redirect"] else "程序保留原有防守，用剩余能量换成更强的攻击。")
+                    method += f"预计有效伤害从 {order['before']} 提高到 {order['after']} 点（含格挡）。"
+                elif order.get("single_play"):
                     method = "程序按单张牌能减少的可见攻击压力重新选择，并复核费用、目标和引用。"
                 elif plan.get("play_limit"):
                     method = "按昏眩限制，只保留模型首步。"
@@ -431,16 +500,34 @@ class AnalysisService:
                 elif order.get("upgrade"):
                     method = "程序先试算升级后的费用和效果，再把升级手牌提前。"
                 elif order.get("discount"):
-                    method = ("程序在群攻前补入攻击牌，利用降费保持总费用不变。"
-                              f"预计有效伤害从 {order['before']} 点提高到 {order['after']} 点（含格挡）。")
+                    method = ("程序把攻击牌排在群攻前，利用降费保持总费用不变。"
+                              f"预计有效伤害从 {order['before']} 到 {order['after']} 点（含格挡）。")
+                    if "block_after" in order:
+                        method += f"预计格挡从 {order['block_before']} 到 {order['block_after']} 点。"
                 elif order:
                     method = (f"程序调整了出牌顺序。按可见状态估算，确定步骤的有效伤害从 {order['before']} 点"
                               f"提高到 {order['after']} 点（含格挡，超出剩余生命的部分不计）。")
+                    if "block_after" in order:
+                        damage = (f"有效伤害仍为 {order['after']}" if order["before"] == order["after"]
+                                  else f"有效伤害从 {order['before']} 到 {order['after']}")
+                        method = f"程序把增益提前，预计格挡从 {order['block_before']} 到 {order['block_after']}，{damage}。"
                 guide = ("升级后按牌名出牌" if any(s.get("play_by_name") for s in plan["steps"])
                          else "每步从当时手牌左侧重新数")
+                if any("upgrade_index" in step for step in plan["steps"]):
+                    method += "升级目标由程序按当前手牌推算，需要手动选牌。"
+                if options and not order:
+                    timing = metadata.get("model_sequence", {}).get("settlement")
+                    method += first_action_note(trace["options"], plan["steps"][0], timing)
+                if metadata.get("program_reason"):
+                    method += "模型原理由未采用，说明由程序根据当前局面和牌效核对。"
+                raw_first = ""
+                if order and candidate.get("card_index") != plan["steps"][0].get("card_index"):
+                    original = candidate.get("card_index")
+                    if type(original) is int and 0 <= original < len(payload["hand"]):
+                        raw_first = f"模型原选第{original+1}张，复核后首步调整为第{plan['steps'][0]['card_index']+1}张。"
                 summary = (f"本回合建议 · {guide}，敌人按原图编号\n" + sequence
-                           + "\n" + method
-                           + ("" if waiting else "实际变化时请重新采集。\n\n首步") + summary)
+                           + "\n" + raw_first + method
+                           + ("" if waiting else "\n\n首步") + summary)
             warnings = check["warnings"] + ([] if waiting else proposal["cautions"])
             if warnings:
                 summary += "\n\n提醒：" + "；".join(note.rstrip("。") for note in warnings) + "。"

@@ -1,10 +1,47 @@
 """Advisory result view; jobs and version ownership live in AnalysisService."""
 
+import json
 import threading
 import tkinter as tk
 from tkinter import ttk
 
+from ..app.window_advice import rejected_action
 from .theme import COLORS
+
+
+def decision_details(job):
+    """Read archived data only. Never reconstruct old prompts or expose client settings."""
+    trace = job.get("decision_trace") or {}
+    lines = ["决策核对  ·  " + job.get("prompt_version", "版本未知"), job["analysis_id"]]
+    if job.get("continued_from") or (job.get("check") or {}).get("scope") in ("empty_hand", "no_payable_cards"):
+        lines.append("本次没有请求决策模型。")
+    elif not trace:
+        lines.append("这条记录没有保存当时的完整提示。")
+
+    def section(title, value):
+        if value is not None:
+            lines.extend(["", title, value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, indent=2)])
+
+    section("首次暂缓未给有效理由，本机补问一次", trace.get("empty_abstention"))
+    section("模型原答（仅供核对，可能含未采用的步骤）", job.get("raw_response"))
+    plan = job.get("turn_plan") or {}
+    if unused := plan.get("continuation_check"):
+        section(f"从模型第 {unused['first_unused']} 步起未沿用原序列", unused["reason"])
+    if any("upgrade_index" in step for step in plan.get("steps", [])):
+        lines.extend(["", "升级目标由程序比较升级后的费用和效果后选择。"])
+    section("模型原理由的检查" if job.get("program_reason") else "调整首步前的检查", job.get("candidate_check"))
+    section("程序最终计划（手牌和敌人索引从 0 开始）", job.get("turn_plan"))
+    section("检查结果", job.get("check"))
+    section("本次系统提示", trace.get("system"))
+    section("随请求提供的局面提示", trace.get("tactics", job.get("tactics")))
+    section("本帧各首步试算（按原始牌位，每行单独计算）", trace.get("options"))
+    if trace.get("options"):
+        lines.append("未覆盖来袭只计打出这一张后的可见攻击。未计后续动作、随机结算和遗物。")
+        if any("随后仅补格挡可达" in row for row in trace["options"]):
+            lines.append("补防试算另外计算剩余能量可打出的确定格挡，包含全手牌升级。")
+    section("手牌、目标与条件估算", trace.get("rules"))
+    section("本地模型输出限制", trace.get("schema"))
+    return "\n".join(lines)
 
 
 class AnalysisPanel(ttk.Frame):
@@ -16,6 +53,8 @@ class AnalysisPanel(ttk.Frame):
         self.automatic = False
         self.restoring = False
         self.outcome = ""
+        self._shown_job = None
+        self._details = False
         self.status_var=tk.StringVar(value="先在「核对编辑」中确认局面，再分析本回合。")
         self.backend_var = tk.StringVar(value="云端")
         ttk.Label(self,textvariable=self.status_var,wraplength=520,style="Muted.TLabel").pack(fill="x")
@@ -25,6 +64,8 @@ class AnalysisPanel(ttk.Frame):
         self.start_button.pack(side="left")
         self.cancel_button=ttk.Button(bar,text="取消分析",command=self.cancel);self.cancel_button.pack(side="left",padx=6)
         self.restore_button=ttk.Button(bar,text="查看上次分析",command=self.restore);self.restore_button.pack(side="left",padx=(0,6))
+        self.details_button = ttk.Button(bar, text="决策核对", command=self.toggle_details)
+        self.details_button.pack(side="right")
 
         body=ttk.Frame(self);body.pack(fill="both",expand=True)
         self.text=tk.Text(body,wrap="char",state="disabled",height=8,width=45,font=("Microsoft YaHei UI",-14))
@@ -49,6 +90,23 @@ class AnalysisPanel(ttk.Frame):
         self.backend_box.configure(state="disabled" if self.busy else "readonly")
         self.cancel_button.configure(state="normal" if self.busy else "disabled")
         self.restore_button.configure(state="normal" if self.observation_id and not self.busy and self.can_start() else "disabled")
+        self.details_button.configure(state="normal" if self._shown_job and not self.busy else "disabled")
+
+    def toggle_details(self):
+        if self.busy or not self._shown_job or self.analysis_id != self._shown_job["analysis_id"]:
+            return
+        if self._details:
+            self.show_job(self._shown_job)
+        else:
+            self._details = True
+            self.details_button.configure(text="返回建议")
+            self.set_text(decision_details(self._shown_job))
+            self.text.yview_moveto(0)
+
+    def _clear_details(self):
+        self._shown_job = None
+        self._details = False
+        self.details_button.configure(text="决策核对", state="disabled")
 
     def restore(self):
         if self.busy or not self.observation_id or not self.can_start():return
@@ -75,6 +133,7 @@ class AnalysisPanel(ttk.Frame):
         if identity!=(self.observation_id,self.observation_revision):
             if self.busy:self.cancel()
             self.automatic = False
+            self._clear_details()
             self.analysis_id=None; self.set_text("")
             self.observation_id,self.observation_revision=identity
             self.status_var.set("局面已确认，可以分析本回合。" if task and task["state"]=="confirmed" else "先确认当前局面，旧版本建议不再显示。")
@@ -88,6 +147,7 @@ class AnalysisPanel(ttk.Frame):
         except Exception as exc:
             self.status_var.set(str(exc));self.controls();return False
         self.automatic = automatic
+        self._clear_details()
         self.analysis_id=job["analysis_id"];self.busy=True;self.set_text("")
         self.status_var.set("正在分析本帧识别结果 · 未经玩家核对" if automatic else "正在分析当前已确认局面……")
         self.on_busy();self.controls()
@@ -115,6 +175,9 @@ class AnalysisPanel(ttk.Frame):
         self.on_busy();self.controls()
 
     def show_job(self,job):
+        self._shown_job = job
+        self._details = False
+        self.details_button.configure(text="决策核对", state="normal")
         labels={"succeeded":"已生成建议（基础检查通过）","abstained":"本次暂不给建议","insufficient":"信息或资料不足",
                 "unsupported":"该游戏尚未接入操作分析","blocked":"建议被检查拦下","failed":"分析失败",
                 "timeout":"等待超时","cancelled":"已取消","stale":"旧局面已失效","interrupted":"旧请求已中断，请重新分析"}
@@ -151,7 +214,9 @@ class AnalysisPanel(ttk.Frame):
         if job.get("saved_path"):text+="\n记录："+job["saved_path"]
         self.set_text(text)
         if rejected:
-            lines = ["模型原话（未采用）", " ".join(rejected["reason"].split())]
+            action = rejected_action(job)
+            lines = [action] if action else []
+            lines.extend(["模型原话（未采用）", " ".join(rejected["reason"].split())])
             if rejected.get("cautions"):
                 lines.append("模型提醒（未采用）")
                 lines.extend(" ".join(c.split()) for c in rejected["cautions"])

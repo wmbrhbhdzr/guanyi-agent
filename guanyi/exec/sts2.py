@@ -1,11 +1,13 @@
 """Check visible STS2 combat controls and wait for stable frames between plans."""
 
+from functools import lru_cache
 import time
 
 import cv2
 import numpy as np
 
 from ..core.errors import UnreadFrame
+from ..analysis.sts2 import Sts2AnalysisAdapter
 from ..vision.hand_geometry import gray_badge_centers, red_badge_centers
 from ..vision.sts2_icons import HEIGHT
 from ..vision.sts2_idle import (_bar_layout, _moving_bar, choosing_card, covered_by_tooltip,
@@ -41,19 +43,38 @@ def _same_turn(before, after):
     return cv2.blur((a ^ b).astype(np.float32), (5, 5)).max() < .32
 
 
+@lru_cache(maxsize=1)
+def _rules():
+    return Sts2AnalysisAdapter()
+
+
 def _slots(picture, hand):
     # Match every priced slot, preserving the indices of unmarked curse cards.
-    marks = red_badge_centers(picture, allow_orange=True)
-    paid = [i for i, card in enumerate(hand) if type(card.get("cost")) is int]
-    if len(marks) < len(paid):
-        marks = sorted(marks + gray_badge_centers(picture))
+    wide = len(hand) >= 6
+    marks = red_badge_centers(picture, allow_orange=True, wide=wide)
+    adapter = _rules()
+    # A permanent "unplayable" keyword can explain an unmarked slot. A
+    # temporarily disabled card may still have a printed cost badge.
+    unmarked = {i for i, card in enumerate(hand)
+                if (adapter.rule_for(card.get("name")) or {}).get("unplayable")}
+    paid = [i for i, card in enumerate(hand) if type(card.get("cost")) is int and i not in unmarked]
+    # A single disc can locate a slot if the rules explain every other
+    # missing disc. A temporary disable or an unread cost is not evidence.
+    single = len(paid) == 1 and len(unmarked) == len(hand) - 1
+    check_extra = single and len(hand) > 1
+    if len(marks) < len(paid) or check_extra:
+        marks = sorted(marks + gray_badge_centers(picture, wide=wide))
+    if (len(marks) < len(paid) and unmarked) or check_extra:
+        extra = red_badge_centers(picture, allow_orange=True, saturated_only=True, wide=wide)
+        marks = sorted(marks + [xy for xy in extra if all(abs(xy[0]-x) > .04*picture.height for x, _ in marks)])
     if not hand and not marks:
         return {}
     if len(hand) > 7:
         raise ValueError("超过 7 张手牌，暂时无法核对牌位。")
     if (len(paid) != len(marks) or not marks
-            or (len(hand) > 1 and len(marks) < 2)
-            or any(i not in paid and c.get("playable") is not False and c.get("cost_marked") is not False
+            or (len(marks) == 1 and not single)
+            or any(i not in paid and i not in unmarked
+                   and c.get("playable") is not False and c.get("cost_marked") is not False
                    for i, c in enumerate(hand))):
         raise UnreadFrame("费用标与手牌数量不符，无法确定牌位。")
     w, h = picture.size
@@ -87,14 +108,20 @@ def _scale(picture, reading):
     return sx, sy
 
 
+class HandMotion(ValueError):
+    """May be transient. Only a fresh match to the original frame can clear it."""
+
+
 def check_before(reference, current, *, recognition=None):
     """Recheck the live HUD against the actual source frame, not a disk preview."""
     if not normal_layout(current) or reference.size != current.size:
         raise ValueError("窗口尺寸不支持或已变化，请重新采集。")
-    if not _same_turn(reference, current) or hand_changed(reference, current):
-        raise ValueError("回合、手牌或能量已变化，请重新识图。")
     if choosing_card(reference, current):
         raise ValueError("正在选牌，请先处理游戏画面。")
+    if not _same_turn(reference, current):
+        raise ValueError("回合按钮或回合数已变化，请核对当前回合。")
+    if raised_card(current) or hand_changed(reference, current):
+        raise HandMotion("手牌或能量已变化，原建议已失效。")
     if covered_by_tooltip(reference, current):
         raise UnreadFrame("提示挡住了局面，请移开鼠标。")
     if recognition is None:
@@ -102,7 +129,9 @@ def check_before(reference, current, *, recognition=None):
     obs = recognition.get("observation") or {}
     gallery = recognition.get("icon_gallery") or {}
     rows = gallery.get("rows") or []
-    if (obs.get("scene") != "combat" or obs.get("tooltips") or gallery.get("enemy_alignment") == "ambiguous"
+    if obs.get("tooltips"):
+        raise UnreadFrame("识图结果含悬浮提示或外部面板，请移开遮挡后重试。")
+    if (obs.get("scene") != "combat" or gallery.get("enemy_alignment") == "ambiguous"
             or not obs.get("enemies") or len(rows) != 1 + len(obs["enemies"])
             or sum(row.get("owner") == "player" for row in rows) != 1
             or sum(row.get("owner") == "enemy" for row in rows) != len(obs["enemies"])):
@@ -122,6 +151,24 @@ def check_before(reference, current, *, recognition=None):
             raise ValueError("血量、格挡或状态已变化，请重新识图。")
 
 
+def _separate_rows(previous, current, reading):
+    """Require two matching, vertically distinct HUD anchors for touching bar ends."""
+    a, b = previous["span"], current["span"]
+    width = min(a[1]-a[0], b[1]-b[0])
+    if not 0 <= a[1]-b[0] <= .02*width or not a[0] < b[0] <= a[1] < b[1]:
+        return False
+    anchors = [row.get("anchor") for row in (previous, current)]
+    if not all(isinstance(x, (list, tuple)) and len(x) == 2 and
+               all(type(v) is int and v > 0 for v in x) for x in anchors):
+        return False
+    if abs(anchors[0][1] - anchors[1][1]) < .12 * width:
+        return False
+    bars = [r for r in (reading.get("icon_gallery") or {}).get("rows", []) if r.get("owner") == "enemy"]
+    return all(row.get("applied") and (row.get("candidate") or {}).get("name")
+               and any(bar.get("anchor") == row["anchor"] and bar.get("span") == row["span"]
+                                         for bar in bars) for row in (previous, current))
+
+
 def _target(enemies, target, reading):
     gallery = reading.get("monster_gallery") or {}
     rows = gallery.get("rows") or []
@@ -133,16 +180,27 @@ def _target(enemies, target, reading):
     for i, row in enumerate(rows):
         span = row.get("span")
         if (row.get("index") != i or row.get("conflict") or not span or len(span) != 2
-                or not previous < span[0] < span[1]):
+                or not 0 < span[0] < span[1]
+                or (previous >= span[0] and not _separate_rows(rows[i-1], row, reading))):
             raise UnreadFrame("敌人顺序或血条位置不明确。")
         previous = span[1]
     row = rows[target]
     hit = row.get("candidate") or {}
+    if not hit and len(enemies) == 1 and gallery.get("aligned_rows"):
+        # A same-frame identity applied after recognition can name the only
+        # enemy. Never use it to assign an order or resolve conflicting rows.
+        late = row.get("post_candidate") or {}
+        icons = reading.get("icon_gallery") or {}
+        bars = [bar for bar in icons.get("rows", []) if bar.get("owner") == "enemy"]
+        if (late.get("identity_only") and late.get("id") and icons.get("enemy_alignment") != "ambiguous"
+                and len(bars) == 1 and row.get("anchor") and bars[0].get("anchor") == row["anchor"]
+                and bars[0].get("span") == row["span"]):
+            hit = late
     if not row.get("applied") or not hit.get("name") or hit["name"] != enemies[target].get("name"):
-        raise UnreadFrame("无法确认目标身份，请手动出牌。")
+        raise UnreadFrame(f"未能核对敌人 {target+1} 的名称和血条。")
 
 
-def locate(picture, payload, action, *, recognition=None):
+def locate(picture, payload, action, *, recognition=None, after_play=False):
     """Check a step against its original hand, even later in a fixed plan."""
     hand = payload.get("hand")
     index, target = action.get("card_index"), action.get("target_index")
@@ -157,7 +215,14 @@ def locate(picture, payload, action, *, recognition=None):
         raise ValueError("动作或手牌下标不明确。")
     card = hand[index]
     xy = _slots(picture, hand).get(index)
-    if not xy or card.get("playable") is False or not _visible_edge(picture, xy):
+    # A later card funded by a checked preceding play cannot have a
+    # playable outline in the original frame. Still require its slot,
+    # target, replayed cost and the Mod's live eligibility check.
+    energy = (payload.get("player") or {}).get("energy")
+    funded_later = (after_play and type(energy) is int and type(card.get("cost")) is int
+                    and card["cost"] > energy >= 0 and type(action.get("cost")) is int
+                    and 0 <= action["cost"] <= card["cost"])
+    if not xy or card.get("playable") is False or not (funded_later or _visible_edge(picture, xy)):
         raise UnreadFrame("未看清这张牌的可用亮边，请手动检查。")
     if target is not None:
         _target(payload.get("enemies") or [], target, recognition or {})

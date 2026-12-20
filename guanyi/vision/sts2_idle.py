@@ -68,6 +68,26 @@ def raised_card(picture):
     return False
 
 
+def _moving_trim(a, b, unit):
+    """Find the same rippling gold border in both hand crops, not the whole card."""
+    def strands(rgb):
+        gold = cv2.inRange(cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV), (18, 96, 138), (28, 225, 229))
+        gap = (unit//2) | 1
+        joined = cv2.morphologyEx(gold, cv2.MORPH_CLOSE, np.ones((gap, gap), np.uint8))
+        count, labels, boxes, _ = cv2.connectedComponentsWithStats(joined)
+        keep = np.zeros(count, np.uint8)
+        for i, (x, _, width, height, area) in enumerate(boxes[1:], 1):
+            length = max(width, height)
+            if (x > .16*rgb.shape[1] and length > 7*unit
+                    and .4*unit*length < area < 4*unit*length):
+                keep[i] = 255
+        return gold & keep[labels]
+
+    old, new = strands(a), strands(b)
+    near = np.ones((unit, unit), np.uint8)
+    return (old & cv2.dilate(new, near)) | (new & cv2.dilate(old, near))
+
+
 def hand_changed(previous, picture):
     """Detect a moving/dealt/reordered hand and changed energy without reading the cards."""
     if previous.size != picture.size:
@@ -85,7 +105,7 @@ def hand_changed(previous, picture):
     a, b = (np.asarray(im.crop(area).convert("RGB")) for im in (previous, picture))
     delta = cv2.absdiff(a, b).max(2)
     unit = round(.012*h)
-    if cv2.blur(delta, (unit, unit)).max() > 80 or (delta > 90).mean() > .025:
+    if (delta > 90).mean() > .025:
         return True
     # A cost or energy digit can change while the fan geometry stays fixed.
     energy = delta[:round(.11*h), round(.058*w):round(.105*w)]
@@ -96,7 +116,12 @@ def hand_changed(previous, picture):
         if unit <= y < len(delta)-unit and x+unit <= delta.shape[1]:
             if cv2.blur(delta[y-unit:y+unit, x-unit:x+unit], (5, 5)).max() >= 100:
                 return True
-    return False
+    if cv2.blur(delta, (unit, unit)).max() <= 80:
+        return False
+    # Only reconsider a local peak. Never mask the energy/cost checks above
+    # or discount widespread changes, shifted slots or a newly appearing rim.
+    delta[_moving_trim(a, b, unit) != 0] = 0
+    return bool(cv2.blur(delta, (unit, unit)).max() > 80)
 
 
 def _moving_bar(previous, picture, bars, size):

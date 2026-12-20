@@ -7,20 +7,21 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 
-def _badge_region(image):
+def _badge_region(image, *, wide):
     width, height = image.size
-    left, top = round(width * .15), round(height * .745)
+    # A seven-card fan can put the first disc across the usual crop edge.
+    left, top = round(width * (.10 if wide else .15)), round(height * .745)
     rgb = np.asarray(image.crop((left, top, width - left, round(height * .955))), dtype=np.int16)
     return left, top, rgb
 
 
-def gray_badge_centers(image):
+def gray_badge_centers(image, *, wide=False):
     """Locate neutral fee discs with a cream numeral and a dark warm outline.
 
     Only used to check reported, priced slots. Never add cards to recognition
     or infer costs from gray scenery, an empty gap or the colour of a card.
     """
-    left, top, rgb = _badge_region(image)
+    left, top, rgb = _badge_region(image, wide=wide)
     r, g, b = rgb.transpose(2, 0, 1)
     gray = (abs(r-g) < 10) & (abs(b-g) < 10) & (abs(r-b) < 10) & (g > 120) & (g < 230)
     _, _, boxes, _ = cv2.connectedComponentsWithStats(gray.astype(np.uint8))
@@ -38,11 +39,15 @@ def gray_badge_centers(image):
     return sorted(centers)
 
 
-def red_badge_centers(image, *, allow_orange=False):
+def red_badge_centers(image, *, allow_orange=False, saturated_only=False, wide=False):
     height = image.height
-    left, top, rgb = _badge_region(image)
+    left, top, rgb = _badge_region(image, wide=wide)
     r, g, b = rgb.transpose(2, 0, 1)
     red = (r > 160) & (r - g > 65) & (r - b > 70)
+    if saturated_only:
+        # An adjacent orange banner can merge with an existing badge. A
+        # stronger red mask separates it without relaxing shape/digit checks.
+        red &= (r - g > 110) & (r - b > 110)
     _, _, boxes, _ = cv2.connectedComponentsWithStats(red.astype(np.uint8))
     centers = []
     for x, y, w, h, area in boxes[1:]:

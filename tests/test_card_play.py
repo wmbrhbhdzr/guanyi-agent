@@ -10,7 +10,7 @@ from unittest.mock import patch
 from guanyi.app.card_play import AutoTurn, Outcome, _check_source, play_segment
 from guanyi.app.play_plan import automatic_actions
 from guanyi.core.errors import UnreadFrame
-from guanyi.exec import bridge
+from guanyi.exec import bridge, sts2
 import test_advice_overlay as fixtures
 
 
@@ -105,6 +105,123 @@ class PlayTests(unittest.TestCase):
 
     def commands(self):
         return [call.args[3]["action"] for call in self.send.call_args_list]
+
+    def test_decision_details_are_read_only_and_cleared_when_frame_changes(self):
+        self.prepare()
+        panel = self.panel.analysis_panel
+        original = panel.text.get("1.0", "end-1c")
+        offer = self.panel.play.offer
+        panel.details_button.invoke()
+        text = panel.text.get("1.0", "end-1c")
+        self.assertIn("本次系统提示", text)
+        self.assertIn(self.job["raw_response"], text)
+        self.assertIn("程序最终计划", text)
+        self.assertNotIn("image_path", text)
+        self.assertEqual(self.panel.play.offer, offer)
+        self.assertEqual(len(self.client.messages), 1)
+        panel.details_button.invoke()
+        self.assertEqual(original, panel.text.get("1.0", "end-1c"))
+        old = deepcopy(self.job)
+        old.pop("decision_trace")
+        panel.show_job(old)
+        panel.details_button.invoke()
+        self.assertIn("没有保存当时的完整提示", panel.text.get("1.0", "end-1c"))
+        panel.bind_observation(None)
+        self.assertIn("disabled", panel.details_button.state())
+        self.assertEqual(panel.text.get("1.0", "end-1c"), "")
+        self.send.assert_not_called()
+
+    def test_end_turn_despite_payable_attack_is_explained_before_any_input(self):
+        self.connect()
+        self.client.value.update(action="end_turn", card_index=None, target_index=None,
+                                 reason="建议保留手牌。", citations=[])
+        self.overlay.once.invoke()
+        self.wait()
+        self.assertEqual(self.panel.tip.auto_hold, "需要手动核对")
+        self.assertIn("无法自动结束回合", self.panel.tip.detail)
+        self.assertFalse(self.panel.play.ready)
+        self.assertIsNone(self.panel.play.offer)
+        self.send.assert_not_called()
+
+    def test_manual_upgrade_is_explained_before_any_input(self):
+        self.connect()
+        self.reader.obs["hand"] = [fixtures.card("武装"), fixtures.card("邪眼"), fixtures.card("防御")]
+        self.reader.obs["player"].update(block=0, energy=2)
+        self.reader.obs["enemies"][0].update(intent="攻击", intent_damage=23)
+        self.client.value = fixtures.proposal(target_index=None, reason="先升级手牌。")
+        self.overlay.once.invoke()
+        self.wait()
+        self.assertEqual(self.panel.tip.auto_hold, "需要手动选牌")
+        self.assertIn("升级「邪眼」", self.panel.tip.detail)
+        self.assertIsNone(self.panel.play.offer)
+        self.assertFalse(self.panel.play.can_turn)
+        self.assertFalse(self.panel.play.can_toggle)
+        self.overlay.auto.invoke()
+        self.send.assert_not_called()
+
+    def test_automatic_can_play_prefix_before_manual_upgrade_and_does_not_loop(self):
+        self.connect()
+        self.reader.obs["hand"] = [fixtures.card("邪眼"), fixtures.card("踩踏", 3), fixtures.card("防御"),
+                                   fixtures.card("武装"), fixtures.card("打击")]
+        self.reader.obs["player"].update(block=0, energy=3, statuses=[dict(name="力量", amount=1), dict(name="敏捷", amount=1)])
+        self.reader.obs["enemies"][0].update(hp=28, intent="攻击", intent_damage=23,
+                                             statuses=[dict(name="缓慢", amount=0)])
+        self.client.value = fixtures.proposal(card_index=4, citations=["K5"], reason="先进攻。")
+        self.overlay.once.invoke()
+        self.wait()
+        self.assertTrue(self.panel.play.ready, self.panel.tip)
+        self.assertIn("自动可先出 1 张", self.panel.tip.detail)
+        self.overlay.auto.invoke()
+        self.wait(lambda: not self.panel.play.active)
+        self.assertEqual(self.commands(), ["play_card", "settle"])
+        self.assertEqual(self.reader.calls, 1)
+        self.assertIn("升级「邪眼」", self.panel.tip.detail)
+        self.assertEqual(self.panel.tip.title, "需要手动选牌")
+
+    def test_transient_motion_rechecked_locally_against_original_before_any_dispatch(self):
+        self.prepare()
+        with patch("guanyi.exec.sts2.check_before", side_effect=[sts2.HandMotion(), None]) as check:
+            self.overlay.auto.invoke()
+            self.wait(lambda: not self.panel.play.active)
+        self.assertIs(check.call_args_list[0].args[0], check.call_args_list[1].args[0])
+        self.assertEqual(self.reader.calls, 1)
+        self.assertEqual(self.commands(), ["play_card", "end_turn", "ended"])
+
+    def test_persistent_hand_change_invalidates_advice_without_input(self):
+        self.prepare()
+        with patch("guanyi.exec.sts2.check_before", side_effect=sts2.HandMotion("手牌或能量已变化")) as check:
+            self.overlay.auto.invoke()
+            self.wait(lambda: not self.panel.play.active)
+        self.assertEqual(check.call_count, 2)
+        self.assertEqual(self.reader.calls, 1)
+        self.assertIn("能量已变化", self.panel.tip.detail)
+        self.send.assert_not_called()
+
+    def test_turn_rechecks_an_unread_preflight_once_before_first_dispatch(self):
+        self.prepare()
+        self.panel.play.RETRY_DELAY_MS = 5
+        with patch("guanyi.exec.sts2.locate", side_effect=[UnreadFrame("费用标不清"), None, None]):
+            self.overlay.auto.invoke()
+            self.wait(lambda: not self.panel.play.active)
+        self.assertEqual(self.reader.calls, 2)
+        self.assertEqual(self.commands(), ["play_card", "end_turn", "ended"])
+        self.assertEqual(self.panel.tip.title, "本回合完成")
+
+    def test_turn_preflight_does_not_change_turn_or_retry_after_dispatch(self):
+        self.prepare()
+        self.panel.play.RETRY_DELAY_MS = 5
+
+        def unread(*args, **kwargs):
+            self.reader.obs = deepcopy(self.reader.obs)
+            self.reader.obs["turn"] += 1
+            raise UnreadFrame("亮边不清")
+
+        with patch("guanyi.exec.sts2.locate", side_effect=unread):
+            self.overlay.auto.invoke()
+            self.wait(lambda: not self.panel.play.active)
+        self.assertEqual(self.reader.calls, 2)
+        self.assertIn("与预期不符", self.panel.tip.detail)
+        self.send.assert_not_called()
 
     def test_full_uses_five_new_captures_on_same_pixels_then_stops_with_reason(self):
         self.connect()
@@ -501,6 +618,34 @@ class PlayTests(unittest.TestCase):
         self.assertEqual(self.panel.memory.battle_id, battle)
         self.assertEqual(self.commands(), ["play_card", "play_card", "end_turn", "ended"])
 
+    def test_auto_after_mass_upgrade_rechecks_new_slots_without_another_model_decision(self):
+        self.connect()
+        self.reader.obs["player"].update(energy=3, block=0)
+        self.reader.obs["enemies"][0].update(hp=70, max_hp=70, intent="攻击", intent_damage=16)
+        self.reader.obs["hand"] = [fixtures.card("武装+"), fixtures.card("邪眼"), fixtures.card("打击")]
+        self.client.value = fixtures.proposal(target_index=None, reason="升级手牌。")
+        self.overlay.once.invoke()
+        self.wait()
+        self.assertTrue(self.panel.play.ready)
+        first = self.panel.play.offer
+        def game(window, size, payload, action, cancel, **ctx):
+            if action["action"] == "settle":
+                after = deepcopy(self.reader.obs)
+                after["hand"] = [fixtures.card("打击+"), fixtures.card("邪眼+")]
+                after["player"].update(block=5, energy=2)
+                self.reader.obs = after
+            return "accepted"
+        self.send.side_effect = game
+        self.overlay.auto.invoke()
+        self.wait(lambda: not self.panel.play.running)
+        self.assertEqual(self.commands(), ["play_card","settle","play_card","play_card","end_turn","ended"])
+        self.assertEqual([c.args[3]["card_index"] for c in self.send.call_args_list
+                          if c.args[3]["action"] == "play_card"], [0,1,0])
+        self.assertEqual((self.reader.calls, len(self.client.messages)), (2,1))
+        later = next(j for j in self.panel.analysis_service._jobs.values() if j["analysis_id"] != first)
+        self.assertEqual(later["continued_from"], first)
+        self.assertNotIn("最后一步。", later["summary"])
+
     def test_turn_chains_original_cards_and_passes_once_then_stops(self):
         self.prepare(3)
         self.overlay.auto.invoke()
@@ -635,6 +780,9 @@ class PlayTests(unittest.TestCase):
         self.assertEqual(self.commands(), ["play_card", "settle"])
         self.assertEqual((self.reader.calls, len(self.client.messages)), (2, 2))
         self.assertIn("重复出牌", self.panel.tip.detail)
+        path = self.panel.analysis_service.out_dir.parent / "executions" / (self.job["analysis_id"] + ".json")
+        record = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(record["message"], "第 2 步未执行，目标不清")
 
     def test_cancel_while_settling_stops_before_next_card(self):
         self.prepare(3)

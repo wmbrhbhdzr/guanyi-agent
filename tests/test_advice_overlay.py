@@ -242,6 +242,67 @@ class OverlayTests(unittest.TestCase):
             self.assertEqual(overlay.headline.cget("bg"), overlay.CLEAR)
 
     @unittest.skipUnless(sys.platform == "win32", "需要 Windows 分层窗口")
+    def test_first_show_and_backdrop_drag_leave_controls_clickable(self):
+        import ctypes
+        from ctypes import wintypes
+        user = ctypes.WinDLL("user32")
+        user.WindowFromPoint.argtypes = [wintypes.POINT]
+        user.WindowFromPoint.restype = wintypes.HWND
+        user.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+        user.GetWindow.restype = wintypes.HWND
+
+        def hit(widget):
+            # invoke() bypasses z-order. Resolve the actual recipient of a click.
+            self.app.update()
+            self.assertTrue(widget.winfo_ismapped())
+            point = wintypes.POINT(widget.winfo_rootx() + widget.winfo_width() // 2,
+                                   widget.winfo_rooty() + widget.winfo_height() // 2)
+            self.assertEqual(user.WindowFromPoint(point), widget.winfo_id(), str(widget))
+            return self.app.winfo_containing(point.x, point.y)
+
+        def click(widget):
+            target = hit(widget)
+            self.assertIs(target, widget)
+            for event in ("<Enter>", "<ButtonPress-1>", "<ButtonRelease-1>", "<Leave>"):
+                target.event_generate(event, x=target.winfo_width() // 2, y=target.winfo_height() // 2)
+                self.app.update()
+
+        for _ in range(2):
+            overlay = self.panel.overlay
+            hit(overlay.transparency_button)
+            hit(overlay.once)
+            self.assertEqual(user.GetWindow(int(overlay.wm_frame(), 16), 4),  # GW_OWNER
+                             int(overlay.backdrop.wm_frame(), 16))
+            for handle in (overlay._header_bg, overlay.brand):
+                # A click in a colour-keyed gap can raise the background window.
+                overlay.backdrop.lift()
+                start = overlay.winfo_x()
+                handle.event_generate("<Button-1>", x=4, y=4)
+                handle.event_generate("<B1-Motion>", x=-50, y=20)
+                hit(overlay.fold_button)
+                handle.event_generate("<ButtonRelease-1>", x=4, y=4)
+                self.assertLess(overlay.winfo_x(), start)
+                hit(overlay.once)
+            click(overlay.transparency_button)
+            for percent in (75, 0, 8):
+                overlay.slider.set(percent)
+                hit(overlay.slider)
+                hit(overlay.transparency_button)
+            click(overlay.fold_button)
+            self.assertTrue(overlay.folded)
+            click(overlay.fold_button)
+            self.assertFalse(overlay.folded)
+            self.app.iconify()
+            hit(overlay.close_button)
+            overlay.restore()
+            overlay.close()
+            self.app.update()
+            self.panel.overlay_button.invoke()
+        click(self.panel.overlay.once)
+        self.wait()
+        self.assertEqual(len(self.client.messages), 1)
+
+    @unittest.skipUnless(sys.platform == "win32", "需要 Windows 分层窗口")
     def test_backdrop_follows_drag_resize_fold_and_close(self):
         import ctypes
         from ctypes import wintypes

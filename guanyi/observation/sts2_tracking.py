@@ -11,9 +11,17 @@ class EnemySight:
     bar: tuple[float, float, float] | None
     conflict: bool = False
     shape: str | None = None
+    matched: bool = False
 
     def reviewed(self, enemy):
-        return replace(self, name=enemy.get("name"), max_hp=enemy.get("max_hp"), conflict=False, shape=None)
+        return replace(self, name=enemy.get("name"), max_hp=enemy.get("max_hp"),
+                       conflict=False, shape=None, matched=False)
+
+
+def enemy_rows(result):
+    gallery = result.get("monster_gallery") or {}
+    icons = result.get("icon_gallery") or {}
+    return gallery.get("rows") or [r for r in icons.get("rows") or [] if r.get("owner") == "enemy"]
 
 
 def _bars(result, count):
@@ -21,7 +29,7 @@ def _bars(result, count):
     icons = result.get("icon_gallery") or {}
     if gallery.get("alignment") == "ambiguous" or icons.get("enemy_alignment") == "ambiguous":
         return {}
-    rows = gallery.get("rows") or [r for r in icons.get("rows", []) if r["owner"] == "enemy"]
+    rows = enemy_rows(result)
     if len(rows) != count or sorted(r.get("index", -1) for r in rows) != list(range(count)):
         return {}
     width, height = result["image"]["submitted_size"]
@@ -50,7 +58,10 @@ def sights(result):
         name = enemy.get("name")
         shape = (row.get("candidate") or row.get("post_candidate") or {}).get("name")
         conflict = bool(row.get("conflict") or (shape and name and shape != name))
-        found.append(EnemySight(name, enemy.get("max_hp"), bar, conflict, shape))
+        hit = row.get("candidate") or {}
+        matched = bool(name and hit.get("name") == name and row.get("applied") and not conflict
+                       and not hit.get("identity_only") and not row.get("runner_up_inliers"))
+        found.append(EnemySight(name, enemy.get("max_hp"), bar, conflict, shape, matched))
     return found
 
 
@@ -81,6 +92,20 @@ def player_anchor(result):
             and 0 <= left < size[0] and 0 < y < size[1] and 0 <= start < end <= size[0]):
         return EnemySight(None, player["max_hp"], (left/size[0], y/size[1], (end-start)/size[0]))
     return None
+
+
+def possible_bar_gap(previous_turn, previous_player, previous, current, result):
+    """Only a reason to wait. Never infer an enemy position from an incomplete set."""
+    turn = result["observation"].get("turn")
+    player = player_anchor(result)
+    if (not previous_turn or not turn or turn <= 1 or not 0 <= turn-previous_turn <= 1
+            or not previous_player or not player or not compatible(previous_player, player, strict=True)
+            or len(previous) != len(current) or any(s.bar for s in current)
+            or len(enemy_rows(result)) >= len(current)):
+        return False
+    # A change in roster is a veto even if the scene and turn look plausible.
+    return all(a.bar and not a.conflict and a.max_hp and a.max_hp == b.max_hp
+               and not (a.name and b.name and a.name != b.name) for a, b in zip(previous, current))
 
 
 def split_in_place(previous_turn, previous_player, previous, current, result):
