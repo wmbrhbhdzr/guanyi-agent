@@ -28,12 +28,15 @@ def clean_text(text, amount=None):
 
 HELLRAISER_EFFECT = "每当你抽到名字中有“打击”的牌时，对一名随机敌人打出这张牌。"
 HELLRAISER_NOTE = "地狱狂徒本身不抽牌，不会自动打出已有手牌。生效后另行抽到名称含“打击”的牌时，只自动打出刚抽到的那张。"
+HOWL_HIT = re.compile(r"对所有敌人造成(\d+)点伤害。在你的回合结束时，如果这张牌在你的消耗牌堆中，则将其打出。")
 
 
 def trigger_notes(rule_id, effect):
     """Keep local clarification separate from the pinned upstream description."""
     if rule_id == "HELLRAISER" and effect == HELLRAISER_EFFECT:
         return ["- 触发说明：" + HELLRAISER_NOTE]
+    if rule_id == "HOWL_FROM_BEYOND" and HOWL_HIT.fullmatch(effect.replace(" ", "")):
+        return ["- 触发说明：从手中打出立即造成一次群伤。只有回合末此牌在消耗堆中才自动打出。"]
     return []
 
 

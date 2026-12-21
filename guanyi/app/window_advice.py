@@ -225,8 +225,12 @@ class WindowAdvice:
         self.limited_turn = None
         self.observations.end_automatic()
 
+    def _decision_version(self, backend):
+        client = self.analyses.local_client if backend == "local" else self.analyses.client
+        return backend, getattr(client, "model", None), sts2_experience.VERSION
+
     def version_matches(self, backend):
-        return backend != "local" or not self.key or self.key[-2] == sts2_experience.VERSION
+        return not self.key or self.key[-2] == self._decision_version(backend)
 
     def reading_hold(self, result, payload, *, allow_empty):
         """Only gaps that block this decision matter, not every recognition warning."""
@@ -273,7 +277,7 @@ class WindowAdvice:
         key = (window["hwnd"], window["pid"], window["process"], context.get("run_id"),
                result.get("backend"), result.get("model"), backend,
                (result.get("battle_memory") or {}).get("battle_id"),
-               sts2_experience.VERSION if backend == "local" else None, _position(payload, self.adapter))
+               self._decision_version(backend), _position(payload, self.adapter))
         # A recommendation does not spend the allowance. Only a fresh hand
         # change with a visible cost or effect can indicate a play this turn.
         scope = key[:-2] + (payload["turn"],)

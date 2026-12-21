@@ -329,7 +329,7 @@ class VisionPanel(ttk.Frame):
     def _cloud_warning(self):
         use_image = self.vision_backend.get() == "云端识图"
         use_text = self.analysis_panel.backend_var.get() == "云端"
-        analysis_data = "局面文字及可用截图" if self.analysis_service.attach_image else "局面文字"
+        analysis_data = "局面文字和相关经验" + ("，确认后可附图" if self.analysis_service.attach_image else "")
         if self._compact and use_text and not self.editor.editing:
             self.analysis_notice.configure(text=f"云端分析将发送{analysis_data}，可能产生费用。")
             self.analysis_notice.pack(side="bottom", fill="x", before=self.stage)
@@ -342,7 +342,7 @@ class VisionPanel(ttk.Frame):
         if use_image:
             sent.append("识图发送游戏画面")
         if use_text:
-            sent.append("分析发送局面文字" + ("，确认后可附图" if self.analysis_service.attach_image else ""))
+            sent.append("分析发送" + analysis_data)
         self.cloud_notice.configure(text="，".join(sent) + "。云端调用可能产生费用。")
         self.cloud_notice.pack(anchor="w", pady=(8, 0))
 

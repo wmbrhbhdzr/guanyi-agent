@@ -1,6 +1,6 @@
 from ..vision.config import MODEL
 
-PROMPT_VERSION = "analysis-v23"
+PROMPT_VERSION = "analysis-v25"
 AUTOMATIC_VERSION = PROMPT_VERSION + "-window-v2"
 TIMEOUT_S = 45.0
 MAX_TOKENS = 1800

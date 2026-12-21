@@ -23,6 +23,10 @@ def _opener(sequence, context):
         evidence.extend([f"payload.hand[{i}].name", f"payload.hand[{i}].cost"])
         if type(target) is int:
             evidence.append(f"payload.enemies[{target}].hp")
+        elif rule.get("target") == "AllEnemies":
+            for k, enemy in enumerate(payload["enemies"] or []):
+                if enemy.get("hp"):
+                    evidence.extend([f"payload.enemies[{k}].hp", f"payload.enemies[{k}].block"])
         if rule.get("card_source_id"):
             citations = next((h["citations"] for h in rule.get("single_hits", [])
                               if h["target_index"] == target), [rule["card_source_id"]])
@@ -63,8 +67,13 @@ def _conflict(candidate, payload, errors):
 
 def _adopted_facts(context, plan):
     """Recompute the adopted prefix, independently of any pre-request comparison."""
-    if not plan or plan["model_steps"] < 2:
+    if not plan or not plan["model_steps"]:
         return None
+    if plan["model_steps"] == 1:
+        first = plan["steps"][0]["card_index"]
+        if (plan["boundary"] != "目标可能已清空"
+                or context["public_target_rules"][first].get("target") != "AllEnemies"):
+            return None
     start = _Turn(context)
     moves = [(s["card_index"], s["target_index"]) for s in plan["steps"] if s["action"] == "play_card"]
     end = project_moves(start, *moves)
@@ -154,6 +163,17 @@ _TOTAL = re.compile(r"(?:两张|本段)?(?:合计|总计|共)(?:造成|扣除)?(
 
 def _segment_errors(text, facts, payload):
     """Only accept an exact, unambiguous aggregate. Never verify it against the opener."""
+    if facts["targets"] == [None] and facts["boundary"] == "目标可能已清空":
+        # A single projected area hit can verify an explicit count. Do not
+        # infer a win, a second hit, or any additional effect from the wording.
+        name = payload["hand"][facts["cards"][0]]["name"]
+        cleared = sum(loss > 0 for loss in facts["hp_loss"])
+        match = re.fullmatch(
+            rf"(?:{re.escape(name)}|群攻)?(?:预计|可|有望)(?:同时|直接)?"
+            r"(?:清场|击倒(?:所有|全部|([一二两三四五]|\d+)[名个只])敌人)"
+            r"(?:[，,](?:需要?|选择)?等待?(?:群攻|战斗)?结算(?:后的新画面)?)?[。！]?", text)
+        if match and cleared and (not match[1] or str(_COUNTS.get(match[1], match[1])) == str(cleared)):
+            return []
     if match := _TOTAL.fullmatch(re.sub(r"\s+", "", text)):
         if len(facts["hp_after"]) == 1 and (not text.startswith("两张") or len(facts["cards"]) == 2):
             # HP loss equals raw damage only without a shield or overkill.
@@ -262,7 +282,7 @@ def check_sequence(adapter, context, sequence):
     plan = build_turn(context, sequence)
     facts = _adopted_facts(context, plan)
     check = adapter.check(candidate, payload, context["knowledge"], tactics=context["tactics"],
-                          multi_step=facts is not None)
+                          multi_step=facts is not None and len(facts["cards"]) > 1)
     if facts:
         check["segment"] = facts
         check["reason_check"]["errors"].extend(_segment_errors(sequence["reason"], facts, payload))

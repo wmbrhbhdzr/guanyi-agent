@@ -25,7 +25,8 @@ def decision_details(job):
     section("首次暂缓未给有效理由，本机补问一次", trace.get("empty_abstention"))
     if exp := trace.get("experience"):
         rule = exp.get("rule") or "没有匹配，未附加经验"
-        lines.extend(["", f"本地经验 · {rule} · {exp['version']} · {exp['elapsed_ms']} 毫秒"])
+        backend = "云端" if job.get("backend") == "cloud" else "本地"
+        lines.extend(["", f"{backend}决策 · 经验检索 · {rule} · {exp['version']} · {exp['elapsed_ms']} 毫秒"])
         if exp.get("message"):
             section("实际发给模型的联动与经验", exp["message"])
             section("本机比较依据（仅供核对，未作为指令发送）", exp["basis"])

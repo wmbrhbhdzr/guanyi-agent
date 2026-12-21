@@ -80,6 +80,8 @@ class ReplanTests(unittest.TestCase):
             b = json.loads(b[-1]["content"])
             self.assertIn("第4步", b.pop("重新决策"))
             self.assertEqual(a, b)
+            self.assertEqual(a["本局联动"], j["decision_trace"]["experience"]["message"]["本局联动"])
+            self.assertNotIn("basis", a)
             self.assertEqual(j["attempts"], 2)
             self.assertEqual(j["usage"]["total_tokens"], 200)
             self.assertEqual(j["cost"]["cost_total_yuan"], .02)
@@ -148,6 +150,17 @@ class ReplanTests(unittest.TestCase):
         self.assertEqual(len(self.client.requests), 1)
         self.payload["hand"][3] = card("打击+")
         self.assertEqual(self.analyze(line)["state"], "succeeded")
+        self.assertEqual(len(self.client.requests), 1)
+
+    def test_incomplete_cloud_reasoning_has_no_executable_steps_or_vision_advice(self):
+        partial = LlmResult(ok=False, error={"code": "empty_response"}, finish_reason="length",
+                            usage={"completion_tokens": 1800, "completion_tokens_details": {"reasoning_tokens": 1800}})
+        job = self.analyze(partial, backend="cloud")
+        self.assertEqual(job["state"], "failed")
+        self.assertEqual(job["error"]["code"], "output_limit")
+        self.assertIn("推理占 1800", job["summary"])
+        self.assertNotIn("参考图", job["error"]["action"])
+        self.assertIsNone(job["proposal"])
         self.assertEqual(len(self.client.requests), 1)
 
     def test_first_error_target_and_repeated_slot_each_get_one_retry(self):

@@ -313,5 +313,12 @@
     "target": "None",
     "unplayable": false,
     "source": "https://spire-codex.com/api/cards?lang=zhs#TOXIC"
+  },
+  {
+    "id": "HOWL_FROM_BEYOND",
+    "name": "彼岸咆哮",
+    "target": "AllEnemies",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#HOWL_FROM_BEYOND"
   }
 ]

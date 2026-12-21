@@ -82,10 +82,13 @@ class AnalysisService:
                 raise ValidationError(hold)
         else:
             confirmed = self.observations.confirmed_input(observation_id)
+        # Cross-frame hand evidence is separate from the shared, current-frame rules.
         if backend == "local" and confirmed["game"] == "sts2" and confirmed["source"]["kind"] == "window":
             evidence = self.observations.hand_evidence(observation_id)
             if evidence:
-                confirmed["hand_evidence"] = evidence
+                confirmed = {**confirmed, "hand_evidence": evidence}
+        elif backend == "cloud" and "hand_evidence" in confirmed:
+            confirmed = {k: v for k, v in confirmed.items() if k != "hand_evidence"}
         with self._lock:
             if any(j["state"] in ("queued","running") and j["observation_id"]==observation_id for j in self._jobs.values()):
                 raise ValidationError("该局面已有分析任务，请等待或取消")
@@ -97,7 +100,7 @@ class AnalysisService:
                  "cloud_image_enabled":backend == "cloud" and self.attach_image,
                  "timeout_s":self.timeout_s},"sources":[],"proposal":None,
                  "candidate":None,"summary":"","check":None,"error":None,"usage":{},"cost":{},"elapsed_ms":0}
-            if backend == "local" and confirmed["game"] == "sts2":
+            if confirmed["game"] == "sts2":
                 job["settings"]["experience_version"] = sts2_experience.VERSION
             if automatic:
                 job.update(automatic=True, prompt_version=config.AUTOMATIC_VERSION)
@@ -121,13 +124,13 @@ class AnalysisService:
             if analysis_id not in self._jobs: raise ValidationError("未找到该分析任务")
             job=self._jobs[analysis_id]
             if job["state"] in ("succeeded","abstained") and not self._current(job):
-                job.update(state="stale",proposal=None,turn_plan=None,summary="局面或本地经验版本已变化，旧建议已失效，请重新分析。")
+                job.update(state="stale",proposal=None,turn_plan=None,summary="局面或决策经验版本已变化，旧建议已失效，请重新分析。")
                 self._persist(job)
             return copy.deepcopy(job)
 
     def _current(self, job):
         # Restored history stays readable. Only a live suggestion can authorize play.
-        if (not job.get("restored") and job.get("backend") == "local" and job.get("game") == "sts2"
+        if (not job.get("restored") and job.get("game") == "sts2"
                 and job["settings"].get("experience_version") != sts2_experience.VERSION):
             return False
         try:
@@ -384,9 +387,9 @@ class AnalysisService:
                                          continued_from=pending_plan, attempts=0, model=None, model_sequence=rebound,
                                          check={"ok": True, "scope": "verified_remaining_steps"})
             trace = dict(system=prompt, rules=context["public_target_rules"], references="program")
-            request_context = context
-            if local:
-                request_context, trace["experience"] = sts2_experience.for_request(context)
+            # Both models receive the same short comparison. Keep the local
+            # projections and retrieval metadata out of both model requests.
+            request_context, trace["experience"] = sts2_experience.for_request(context)
             text = json.dumps(request_context, ensure_ascii=False, separators=(",", ":"))
             content.insert(0, {"type": "text", "text": text})
             text_only = not local and not job["settings"]["cloud_image_enabled"]
@@ -414,6 +417,11 @@ class AnalysisService:
                                     summary="模型未提供建议；原局面保留，可手工记录实际操作。",**metadata)
             if not llm.ok or llm.finish_reason=="length":
                 error=model_error(llm,job["settings"]["max_tokens"])
+                if error["code"] == "output_limit" and not local:
+                    details = error["details"]
+                    error["message"] = (f"云端决策达到输出上限，未获得完整建议。共输出 {details['output_tokens']} 个词元，"
+                                        f"其中推理占 {details['reasoning_tokens']} 个。")
+                    error["action"] = "请核对分析模型的输出上限和思考设置。本次未采用任何步骤。"
                 if local:
                     error["message"] = {
                         "network_error":"连接不到本地模型。请按《本地模型部署与训练指南》第 1 节启动 llama-server，确认 18080 端口就绪后重试。",

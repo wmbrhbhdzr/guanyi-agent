@@ -1,4 +1,4 @@
-"""Short local decision hints from public card rules and anonymized player feedback.
+"""Shared decision hints from public card rules and anonymized player feedback.
 
 Only the two message fields go to the model. Trials are disposable projections,
 never an executable plan or a source of observed facts.
@@ -15,7 +15,7 @@ from .sts2_turn import (_Turn, _statuses, projected_hp as _hp, project_moves as 
 
 # One principle per family. Bump the revision when matching or arithmetic changes.
 PRINCIPLES = {
-    "易伤与有效伤害": "如果两次攻击都打同一目标，比较第二次攻击能否吃到第一次施加的易伤。",
+    "易伤与有效伤害": "施加易伤后，后续打向同一目标的攻击才能获得增伤。比较相同费用下的实际扣血。",
     "目标和过量伤害": "一张牌足以解决目标时，比较另一张牌打其他敌人或留出费用的收益。",
     "回合末留手伤害": "比较同等失血下的输出。按收益和总费用选牌，手牌索引只标位置。",
     "存活和防守": "比较整段结束时还会损失多少生命。击杀可减少来袭，随机收益不能算成确定减伤。",
@@ -26,7 +26,7 @@ PRINCIPLES = {
     "随机消耗与后续收益": "比较缩小随机范围的收益和失去关键牌的风险，结算前不能保证某张牌留在手里。",
     "回合末随机攻击": "保留攻击牌是一个备选，随机出牌不能计入确定击杀或防守。",
 }
-VERSION = "sts2-exp-4-" + sha256(json.dumps(PRINCIPLES, sort_keys=True).encode()).hexdigest()[:10]
+VERSION = "sts2-exp-7-" + sha256(json.dumps(PRINCIPLES, sort_keys=True).encode()).hexdigest()[:10]
 
 
 def _label(turn, i):
@@ -80,20 +80,67 @@ def _vulnerable(t, slots, alive, pressure):
             setup.vulnerable[k] = False
             if normal != setup.damage(b, k) or boosted <= normal:
                 continue
-            cost = sum(s["cost"] for s in after.steps)
-            target = "目标" if len(alive) == 1 else f"敌人索引{k}"
-            hit = f"造成{t.damage(a, k)}伤后" if a.damage else ""
-            outcome = "敌人仍存活" if after.health[k] else "预计目标生命归零"
-            text = (f"{_label(t, i)}{hit}给{target}易伤。同一目标有易伤时，{_label(t, j)}从{normal}伤变{boosted}伤。"
-                    f"这两张若都出，合计{cost}费，余{after.energy}费，结算确定，{outcome}。")
-            if pressure:
-                text += f"此时未覆盖来袭{after._pressure(after.health)}。"
-            candidates.append((diff, _hit("易伤与有效伤害", text, target=k,
-                              mechanism="施加易伤后，后续攻击增伤50%", damage_before=normal,
-                              damage_after=boosted, extra_hp_loss=diff,
-                              without_bonus=_facts(t, before), with_bonus=_facts(t, after))))
-    if candidates:
-        return max(candidates, key=lambda x: x[0])[1]
+            # Rank evidence only. Break an equal gain by actual exposure, HP
+            # loss and cost, then stable identities rather than hand position.
+            rank = (diff, -after._pressure(after.health), _hp(t)[k] - _hp(after)[k],
+                    after.energy, t.cards[i]["name"], t.cards[j]["name"])
+            candidates.append((rank, i, j, normal, boosted, before, after))
+    if not candidates:
+        return
+    candidates.sort(key=lambda row: row[0], reverse=True)
+    rank, i, j, normal, boosted, before, after = candidates[0]
+    a = t.effects[i]
+    target = "目标" if len(alive) == 1 else f"敌人索引{k}"
+    hit = f"造成{t.damage(a, k)}伤后" if a.damage else ""
+    text = f"{_label(t, i)}{hit}给{target}易伤。"
+    basis = dict(target=k, mechanism="施加易伤后，后续攻击增伤50%", damage_before=normal,
+                 damage_after=boosted, extra_hp_loss=rank[0],
+                 without_bonus=_facts(t, before), with_bonus=_facts(t, after))
+    line = after
+    label = _label(t, j)
+    # Mention at most one other matching hit. Both orders must actually work,
+    # with identical results, without assuming a draw, a discount or a kill.
+    for _, source, other, low, high, _, _ in candidates[1:]:
+        if source != i or (low, high) != (normal, boosted):
+            continue
+        three = _trial(t, (i, k), (j, k), (other, k))
+        reverse = _trial(t, (i, k), (other, k), (j, k))
+        if not three or not reverse or not three.health[k] or three._pressure(three.health) >= three.hp:
+            continue
+        if (three.health != reverse.health or three.energy != reverse.energy or three.block != reverse.block
+                or after.health[k] - three.health[k] != boosted):
+            continue
+        line = three
+        label += f"和{_label(t, other)}均"
+        basis["combined"] = _facts(t, line)
+        break
+    count = "三" if line is not after else "两"
+    cost = sum(s["cost"] for s in line.steps)
+    text += (f"同一目标有易伤时，{label}从{normal}伤变{boosted}伤。"
+             f"这{count}张若都出，合计{cost}费，余{line.energy}费，"
+             f"目标扣血{_hp(t)[k]-_hp(line)[k]}，剩{_hp(line)[k]}血。")
+    if line is not after:
+        text += "三张均确定结算，无需等新画面。"
+    if pressure:
+        text += f"此时未覆盖来袭{line._pressure(line.health)}。"
+    return _hit("易伤与有效伤害", text, **basis)
+
+
+def _area_clear(t, slots, alive):
+    """Only a complete projection can displace the usual defense or resource hint."""
+    attacks = [i for i in slots if t.rules[i]["target"] == "AllEnemies"
+               and t.effects[i].damage and not t.effects[i].loss and not t.effects[i].boundary]
+    for i in sorted(attacks, key=lambda n: (t.cost(n), t.cards[n]["name"])):
+        direct = _trial(t, (i, None))
+        if not direct or any(direct.health):
+            continue
+        damage = [t.damage(t.effects[i], k) for k in alive]
+        required = [t.health[k] for k in alive]
+        text = (f"{_label(t, i)}单独打出花{t.cost(i)}费，立即群攻，target_index=null。"
+                f"按存活敌人顺序，预计伤害{damage}，生命加格挡{required}。"
+                "预计可见敌人全部离场，若采用则用 wait 等结算。")
+        return _hit("目标和过量伤害", text, facts_only=True, enemies=alive, damage=damage,
+                    hp_and_block=required, direct=_facts(t, direct))
 
 
 def _overkill(t, slots, alive, pressure):
@@ -121,9 +168,22 @@ def _overkill(t, slots, alive, pressure):
                         continue
                     text = (f"{_label(t, i)}单独打敌人索引{k}已足以击倒，余{single.energy}费。"
                             f"{_label(t, j)}若打敌人索引{other}，可再扣{_hp(t)[other]-_hp(split)[other]}点生命。")
-                    if single._pressure(single.health):
-                        text += f"击倒后仍有{single._pressure(single.health)}点未覆盖来袭。"
-                    return _hit("目标和过量伤害", text, single=_facts(t, single), split=_facts(t, split))
+                    basis = dict(single=_facts(t, single), split=_facts(t, split))
+                    if not any(split.health):
+                        text += "若按此结算，可见目标可能全部离场，finish 用 wait。"
+                    elif single._pressure(single.health):
+                        text += f"两张后余{split.energy}费，未覆盖来袭{split._pressure(split.health)}。"
+                        # Compare spending the same energy on block when it actually reduces loss.
+                        for guard in single.left:
+                            if not t.effects[guard].plain_block or single.cost(guard) != single.cost(j):
+                                continue
+                            defend = _trial(t, (i, k), (guard, None))
+                            if defend and defend._pressure(defend.health) < split._pressure(split.health):
+                                text += (f"同费的{_label(t, guard)}若替代{_label(t, j)}，"
+                                         f"未覆盖来袭{defend._pressure(defend.health)}。")
+                                basis["defend"] = _facts(t, defend)
+                                break
+                    return _hit("目标和过量伤害", text, **basis)
 
 
 def _held_damage(t, slots, pressure):
@@ -173,6 +233,8 @@ def _defense(t, slots, pressure, *, urgent=False):
     if urgent:
         text += f"若来袭不变，至少还需减免{pressure-t.hp+1}点才能存活。"
     evidence = dict(hp=t.hp, incoming=t.incoming, block=t.block, uncovered=pressure)
+    if t.player_needs_check():
+        text += "玩家状态未读全，本段若出牌只能列一步，等新画面再决定后续。"
     if t._known_triggers() and t.dexterity is not None:
         known = [i for i in guards if t.effects[i].plain_block]
         if known:
@@ -183,7 +245,7 @@ def _defense(t, slots, pressure, *, urgent=False):
                 labels = "、".join(_label(t, s["card_index"]) for s in line.steps)
                 text += f"{labels}可增加至少{line.block-t.block}格挡，按下限仍有{line._pressure(line.health)}点未覆盖。"
     elif guards:
-        text += "状态未读全，无法确认最终格挡。"
+        text += "无法确认最终格挡。"
     if urgent and guards:
         printed = [i for i in guards if not t.effects[i].boundary and not t.effects[i].needs_choice]
         full = next((i for i in slots if t.effects[i].damage and not t.effects[i].block
@@ -237,9 +299,6 @@ def _discount(t, slots, alive, pressure):
                 or t.rules[i]["target"] != "AllEnemies" or t.cards[i].get("upgraded") is None):
             continue
         direct = _trial(t, (i, None))
-        if direct and not any(direct.health):
-            return _hit("目标和过量伤害", f"{_label(t, i)}当前{t.cost(i)}费，单独打出已能耗尽所有可见目标的生命。",
-                        direct=_facts(t, direct))
         # A price comparison only. Compare a feasible number of attacks, without
         # sending an attack order or any target choice to the model.
         attacks = [j for j in slots if j != i and t.effects[j].damage and not t.effects[j].loss
@@ -456,6 +515,8 @@ def _match(t):
     slots = [i for i in t.left if _available(t, i)]
     if not slots:
         return
+    if clear := _area_clear(t, slots, alive):
+        return clear
     pressure = t._pressure(t.health)
     if t.held_risks():
         return _held_damage(t, slots, pressure)

@@ -4,7 +4,7 @@ from copy import copy
 from dataclasses import dataclass, replace
 import re
 
-from ..knowledge.sts2_cards import HELLRAISER_EFFECT
+from ..knowledge.sts2_cards import HELLRAISER_EFFECT, HOWL_HIT
 from .sts2_damage import PILE_HIT, slow_damage, valid_slow
 from .sts2_tactics import effect_text, held_damage
 
@@ -66,6 +66,9 @@ def _effect(card, rule, text):
         return Effect()
     if line == "打出抽牌堆顶部的牌并将其消耗。":
         return Effect(boundary="打出并消耗未知的牌堆顶牌", unresolved=True)
+    # This is a play from hand. Pile size cannot prove a separate end-of-turn trigger.
+    if rule.get("target") == "AllEnemies" and (match := HOWL_HIT.fullmatch(line)):
+        return Effect(damage=int(match[1]))
     # This power only arms a future draw. Neither playing the power nor
     # playing a Strike already in hand draws a card or chooses a random target.
     if ("类型 能力" in text and rule.get("target") == "Self"
@@ -346,7 +349,7 @@ class _Turn:
             return "目标血量未读清"
         if self.hp <= 0:
             return "自损后需核对生命"
-        if self.unread_player or set(self.statuses) - (_PLAYER & self.known_statuses):
+        if self.player_needs_check():
             return "玩家状态需核对"
         if effect.block:
             gain = self._block_gain(effect)
@@ -501,8 +504,11 @@ class _Turn:
         return not pressure and (effect.plain_block or (
             effect.random_exhaust and effect.block and not effect.damage and not self.random_block))
 
+    def player_needs_check(self):
+        return self.unread_player or bool(set(self.statuses) - (_PLAYER & self.known_statuses))
+
     def _known_triggers(self):
-        if self.unread_player or set(self.statuses) - (_PLAYER & self.known_statuses):
+        if self.player_needs_check():
             return False
         for hp, enemy in zip(self.health, self.enemies):
             if hp and (enemy.get("statuses") is None or set(_statuses(enemy)) - (_TARGET & self.known_statuses)):
@@ -881,14 +887,18 @@ def turn_options(context):
     """Facts shared by both decision backends. No opener ranking or payoff filter."""
     effects = _effects(context)
     options = _limits(context, effects)
-    if limit := _payment_limit(_Turn(context, effects)):
+    turn = _Turn(context, effects)
+    if limit := _payment_limit(turn):
         options["按当前费用最多可打张数"] = limit
-    options["分段决策"] = {"可确定效果的牌位": [i for i, e in enumerate(effects)
-                                        if not e.boundary and not e.requires_exhaust and e.upgrade != "one"
-                                        and context["public_target_rules"][i]["allowed_target_indices"]],
-                           "需要核对的牌位": [i for i, e in enumerate(effects)
-                                       if (e.boundary and not e.random or e.upgrade == "one" or e.requires_exhaust)
-                                       and context["public_target_rules"][i]["allowed_target_indices"]]}
+    uncertain = turn.player_needs_check()
+    fixed, review = [], []
+    for rule, effect in zip(turn.rules, effects):
+        if rule["allowed_target_indices"] and not effect.random:
+            needs_check = uncertain or effect.boundary or effect.requires_exhaust or effect.upgrade == "one"
+            (review if needs_check else fixed).append(rule["card_index"])
+    options["分段决策"] = {"可确定效果的牌位": fixed, "需要核对的牌位": review}
+    if uncertain:
+        options["分段决策"]["结算提示"] = "玩家状态未读全，出牌后需要新画面，finish 用 wait。"
     p = context["visual_observation"]
     focus = context["tactics"]
     if "昏眩" in _statuses(p["player"]):
@@ -912,25 +922,36 @@ def decision_rules(context):
     effects = _effects(context)
     turn = _Turn(context, effects)
     rules = []
+    uncertain = turn.player_needs_check()
     for rule, effect in zip(context["public_target_rules"], effects):
         reason = effect.boundary
         if rule["unplayable"]:
             reason = "不能打出"
+        elif not rule.get("card_source_id"):
+            reason = "缺少规则或不可出牌"
+        elif effect.upgrade == "one":
+            reason = "需手动选择一张升级目标，只能作为本段末步，finish 用 wait"
+        elif effect.draw and not effect.random:
+            reason = f"{effect.boundary}，只能作为本段末步，finish 用 wait"
+        elif effect.requires_exhaust:
+            reason = "本回合此前有确定消耗才回能，否则出牌后需核对能量，finish 用 wait"
+        elif uncertain and not reason:
+            reason = "玩家状态需核对"
+        elif not reason and effect.damage and rule.get("target") == "AllEnemies":
+            reason = "立即群攻。若预计所有可见敌人离场，需等新画面，finish 用 wait"
         elif effect.on_draw_attack:
             reason = "仅部署能力，立即抽牌0张、自动打出0张、伤害0，可继续"
-        elif effect.upgrade == "one":
-            reason = "需手动选择一张升级目标"
-        elif effect.requires_exhaust:
-            reason = "本回合此前有确定消耗才回能，否则需核对能量"
-        elif not rule.get("card_source_id") or rule.get("unplayable"):
-            reason = "缺少规则或不可出牌"
+        elif effect.grants_random_block and any(e.block and not e.boundary for e in effects):
+            # Draw/random cards already end the segment. Flag a change to
+            # otherwise fixed block only when that interaction is in hand.
+            reason = "部署本身可继续，生效后获得格挡会触发随机攻击，此时必须停在格挡牌，finish 用 wait"
         row = dict(rule, 当前费用=turn.cost(rule["card_index"]), 结算=reason or "确定，可继续")
         if effect.upgrade == "one":
             row["单张升级"] = True
         if effect.discount:
             row["每打出一张攻击降费"] = 1
         rules.append(row)
-    if turn.unread_player or set(turn.statuses) - (_PLAYER & turn.known_statuses):
+    if uncertain:
         return rules
     # Dynamic enemy modifiers can change before this card resolves. Keep
     # those estimates in the ordered projection instead of a static table.
