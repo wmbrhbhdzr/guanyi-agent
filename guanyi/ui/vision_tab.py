@@ -832,6 +832,8 @@ class VisionPanel(ttk.Frame):
         window = self.selected_window
         game = {"杀戮尖塔2": "sts2", "通用识别": "generic"}.get(self.game_var.get(), "auto")
         previous = self._last_hash if self.continuous and recognize else None
+        if previous and self._auto_request and not self.advice.version_matches(self._decision_backend):
+            previous = None  # Neither an unchanged frame nor a matching hand may reuse old guidance.
         vision_options = self._vision_options()
         if self._auto_request:
             vision_options["stabilize"] = True

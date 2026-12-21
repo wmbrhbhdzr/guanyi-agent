@@ -1,4 +1,4 @@
-"""Compact first-action comparisons for local STS2 text decisions.
+"""Offline v19 first-action comparison only. The live service always requests a model sequence.
 
 Keep the original hand order and every legal target. A row compares the
 immediate effect and, where applicable, the affordable follow-up block.

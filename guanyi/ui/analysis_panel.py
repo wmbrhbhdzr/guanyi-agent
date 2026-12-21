@@ -23,14 +23,44 @@ def decision_details(job):
             lines.extend(["", title, value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, indent=2)])
 
     section("首次暂缓未给有效理由，本机补问一次", trace.get("empty_abstention"))
-    section("模型原答（仅供核对，可能含未采用的步骤）", job.get("raw_response"))
+    if exp := trace.get("experience"):
+        rule = exp.get("rule") or "没有匹配，未附加经验"
+        lines.extend(["", f"本地经验 · {rule} · {exp['version']} · {exp['elapsed_ms']} 毫秒"])
+        if exp.get("message"):
+            section("实际发给模型的联动与经验", exp["message"])
+            section("本机比较依据（仅供核对，未作为指令发送）", exp["basis"])
+    if correction := trace.get("correction"):
+        issue = correction["issue"]
+        failure = (f"第 {issue['first_unused']} 步未通过" if "first_unused" in issue
+                   else "理由与动作中的出牌张数不一致")
+        section(f"首次原答 · {failure}", correction["original"]["raw_response"])
+        section("发给模型的纠错信息（同一局面，仅文字）", correction["feedback"])
+        section("模型重答", (correction.get("reply") or {}).get("raw_response"))
+        section("重答异常", correction.get("error"))
+        labels = {"reply": "重新核对第二次回答", "original_prefix": "仅采用首次回答的合法前段", "none": "未采用"}
+        lines.append(labels[correction["selected"]])
+        section("首次核对", correction["original_check"])
+        section("重答核对", correction.get("reply_check"))
+        if correction.get("system") != trace.get("system"):
+            section("重答系统提示", correction.get("system"))
+        if correction.get("schema") != trace.get("schema"):
+            section("重答输出限制", correction.get("schema"))
+    else:
+        section("模型原答（仅供核对，可能含未采用的步骤）", job.get("raw_response"))
     plan = job.get("turn_plan") or {}
+    if previous := job.get("continued_from"):
+        section("沿用的原分析", previous)
+        section("依据新画面重新核对的剩余序列", job.get("model_sequence"))
+    if trace.get("references") == "program":
+        lines.append("手牌、目标、顺序和收尾由模型提出。观察依据和资料编号由程序生成。")
+        section("模型提交的整段动作", job.get("model_sequence"))
     if unused := plan.get("continuation_check"):
         section(f"从模型第 {unused['first_unused']} 步起未沿用原序列", unused["reason"])
     if any("upgrade_index" in step for step in plan.get("steps", [])):
-        lines.extend(["", "升级目标由程序比较升级后的费用和效果后选择。"])
+        lines.append("升级目标由模型指定，需手动选牌。" if plan.get("source") == "model"
+                     else "升级目标由程序比较升级后的费用和效果后选择。")
     section("模型原理由的检查" if job.get("program_reason") else "调整首步前的检查", job.get("candidate_check"))
-    section("程序最终计划（手牌和敌人索引从 0 开始）", job.get("turn_plan"))
+    section("核对后采用的步骤（手牌和敌人索引从 0 开始）", job.get("turn_plan"))
     section("检查结果", job.get("check"))
     section("本次系统提示", trace.get("system"))
     section("随请求提供的局面提示", trace.get("tactics", job.get("tactics")))

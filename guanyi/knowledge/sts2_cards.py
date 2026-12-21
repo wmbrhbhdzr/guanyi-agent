@@ -26,6 +26,17 @@ def clean_text(text, amount=None):
     return re.sub(r"\s{2,}", " ", t).strip()
 
 
+HELLRAISER_EFFECT = "每当你抽到名字中有“打击”的牌时，对一名随机敌人打出这张牌。"
+HELLRAISER_NOTE = "地狱狂徒本身不抽牌，不会自动打出已有手牌。生效后另行抽到名称含“打击”的牌时，只自动打出刚抽到的那张。"
+
+
+def trigger_notes(rule_id, effect):
+    """Keep local clarification separate from the pinned upstream description."""
+    if rule_id == "HELLRAISER" and effect == HELLRAISER_EFFECT:
+        return ["- 触发说明：" + HELLRAISER_NOTE]
+    return []
+
+
 def card_block(card):
     target_cn = {"AnyEnemy": "单体敌人", "AllEnemies": "所有敌人", "Self": "自己",
                  "Ally": "队友", "None": "—", "RandomEnemy": "随机敌人"}
@@ -59,6 +70,7 @@ def card_block(card):
         tags.append("牌库 %s" % card["color"])
     lines.append("- 基本：%s" % "　".join(tags))
     lines.append("- 效果：%s" % effect)
+    lines.extend(trigger_notes(card.get("id"), effect))
     nums = []
     for key, label in (("damage", "伤害"), ("block", "格挡"), ("hit_count", "段数"),
                        ("cards_draw", "抽牌"), ("energy_gain", "获得能量"), ("hp_loss", "失去生命"),

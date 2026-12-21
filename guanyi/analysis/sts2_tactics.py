@@ -90,6 +90,44 @@ def effect_text(card, text):
     return next((line[len(prefix):] for line in text.splitlines() if line.startswith(prefix)), "")
 
 
+_HELD_DAMAGE = re.compile(r"在你的回合结束时[，,]如果这张牌在你的手牌中[，,]你受到(\d+)点伤害。")
+
+
+def held_damage(line):
+    """Only damage, never direct HP loss or cards that have not been drawn yet."""
+    match = _HELD_DAMAGE.fullmatch(line.replace(" ", ""))
+    return int(match[1]) if match else None
+
+
+def held_damage_context(payload, rules, sources):
+    texts = {s["id"]: s["text"] for s in sources if s.get("section") == CARD_SECTION}
+    rows, uncertain = [], []
+    for card, rule in zip(payload["hand"] or [], rules):
+        ref = rule.get("card_source_id")
+        text = texts.get(ref, "")
+        # Unplayable status cards often have no visible upgrade marker. Only
+        # use a shared value if the source does not describe another edition.
+        base = held_damage(effect_text({"upgraded": False}, text))
+        upgraded = held_damage(effect_text({"upgraded": True}, text))
+        if base is None and upgraded is None:
+            continue
+        damage = held_damage(effect_text(card, text))
+        if card.get("upgraded") is None and not card["name"].endswith(("+", "＋")):
+            if base == upgraded or not re.search(r"^- 升级(?:后)?：", text, re.M):
+                damage = base
+        if damage is None:
+            uncertain.append(rule["card_index"])
+            continue
+        rows.append(dict(card_index=rule["card_index"], name=card["name"], damage=damage, source_id=ref))
+    result = {}
+    if rows:
+        result["回合末留手伤害"] = rows
+        result["全部留手时已知伤害"] = sum(row["damage"] for row in rows)
+    if uncertain:
+        result["回合末伤害待核对牌位"] = uncertain
+    return result
+
+
 def card_effects(payload, sources, rules):
     texts = {s["id"]: s["text"] for s in sources if s.get("section") == CARD_SECTION}
     for card, rule in zip(payload["hand"] or [], rules):
@@ -118,7 +156,7 @@ def loss_context(player, effects, total):
     context = {"自损牌": risks}
     if any(r["高风险"] for r in risks):
         context["生存提醒"] = ("自损后生命可能不足以应对当前攻击意图，不等于必死。"
-                              "若仍选高风险牌，须解释自损风险并引用payload.player.hp。")
+                              "选择高风险牌时注意生命代价。")
     return context
 
 

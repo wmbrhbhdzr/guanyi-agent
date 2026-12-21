@@ -164,6 +164,9 @@ def play_segment(vision, analyses, analysis_id, window, reading, run_id, backend
             _check_source(job, window, reading, run_id, backend)
             auto.check(job, reading)
             actions = automatic_actions(job)
+            if job.get("model_sequence"):
+                record["model_sequence"] = job["model_sequence"]
+                record["adopted_steps"] = job["turn_plan"]["steps"]
             choice = manual_choice(job)
             prefix = len(actions)
             if choice and choice[0] == prefix:

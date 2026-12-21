@@ -150,7 +150,8 @@ class LlmClient:
         attempts = 0
         cancel = overrides.get("cancel")
         last_error: Dict = {}
-        for attempt in range(self.retries + 1):
+        retries = overrides.get("retries", self.retries)
+        for attempt in range(retries + 1):
             if cancel is not None and cancel.is_set():
                 last_error={"code":"cancelled","message":"调用已取消，不再发起后续网络尝试"}
                 break
@@ -193,7 +194,7 @@ class LlmClient:
                     last_error = {"code": "timeout", "message": "模型结果在截止时间之后返回"}
                     break
                 return self._parse(body, elapsed_ms, attempts)
-            if attempt < self.retries:
+            if attempt < retries:
                 delay = 1.5 * (attempt + 1)
                 if deadline is not None and time.monotonic() + delay >= deadline:
                     last_error = {"code": "timeout", "message": "剩余预算不足以退避重试"}

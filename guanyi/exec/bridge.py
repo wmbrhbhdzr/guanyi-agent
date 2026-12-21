@@ -64,7 +64,7 @@ def encode(payload, action, *, session=None, batch=None, offset=0, energy=None, 
         message["hand"] = [
             (None, None) if (action.get("require_unplayable") or c.get("playable") is False
                              or "不能被打出" in c.get("keywords", []))
-            else (c["name"], c["cost"]) for c in payload["hand"]
+            else (c["name"], c["cost"]) for c in action.get("expected_hand", payload["hand"])
         ]
     if op == "play_card":
         index, target = action["card_index"], action["target_index"]
@@ -73,7 +73,8 @@ def encode(payload, action, *, session=None, batch=None, offset=0, energy=None, 
             raise ValueError("费用或升级状态不明确，请先核对。")
         if target is not None and (not enemies[target].get("name") or any(not e.get("hp") for e in enemies)):
             raise ValueError("敌人名称或位置待核对。")
-        message.update(index=index, card=card["name"], cost=action.get("cost", card["cost"]), upgraded=card["upgraded"],
+        expected = action.get("expected_card", card)
+        message.update(index=index, card=expected["name"], cost=action.get("cost", card["cost"]), upgraded=expected["upgraded"],
                        target=-1 if target is None else target,
                        enemy=None if target is None else enemies[target]["name"])
     data = json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode("utf-8")

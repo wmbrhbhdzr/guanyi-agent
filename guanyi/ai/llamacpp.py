@@ -1,6 +1,5 @@
 """Local llama-server clients for screenshot recognition and confirmed-text decisions."""
 
-import copy
 import json
 import math
 import os
@@ -10,92 +9,39 @@ import urllib.error
 
 from .llm_client import LlmResult, NoRedirect
 from .vision_grammar import vision_output_format
-from ..analysis.sts2 import SETTLEMENTS, known_path
-
-
-INDEX = {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]}
-PROPERTIES = {
-    "action": {"type": "string", "enum": ["play_card", "end_turn", "abstain"]},
-    "card_index": INDEX,
-    "target_index": INDEX,
-    "reason": {"type": "string", "minLength": 1},
-}
-for key, limit in (("evidence", 4), ("citations", 3), ("cautions", 4)):
-    PROPERTIES[key] = {
-        "type": "array", "maxItems": limit, "items": {"type": "string", "minLength": 1},
-    }
-PROPOSAL_SCHEMA = {
-    "type": "object", "properties": PROPERTIES,
-    "required": list(PROPERTIES), "additionalProperties": False,
-}
+from ..analysis.config import reason_first
+from ..analysis.sts2 import FINISHES
 
 
 def request_format(messages):
-    """Limit references to non-null fields in this confirmed observation."""
-    schema = copy.deepcopy(PROPOSAL_SCHEMA)
+    """Constrain structure and identity only. A prior play can change a later cost."""
     user = next(msg for msg in reversed(messages) if msg["role"] == "user")
     content = json.loads(user["content"])
     payload = content["visual_observation"]
     rules = content.get("public_target_rules", [])
+    slots = [r["card_index"] for r in rules if not r.get("unplayable")
+             and r.get("card_source_id") and r.get("requires_enemy_target") is not None]
+    targets = [i for i, enemy in enumerate(payload.get("enemies") or []) if enemy.get("hp")]
+    upgrade = [i for i, card in enumerate(payload.get("hand") or []) if card.get("upgraded") is False]
+    move = {"card_index": {"enum": slots} if slots else {"type": "integer"},
+            "target_index": {"enum": [*targets, None]},
+            "upgrade_index": {"enum": [*upgrade, None]} if any(
+                r.get("单张升级") for r in rules) else {"type": "null"}}
     tactics = content.get("tactics", {})
-    if tactics.get("分段决策"):
-        timing = {"type": "string", "enum": list(SETTLEMENTS)}
-        step = {"card_index": {"type": "integer", "minimum": 0}, "target_index": INDEX, "settlement": timing}
-        schema["properties"].update(settlement=timing, continuation={
-            "type": "array", "maxItems": min(9, max(0, len(rules)-1)),
-            "items": {"type": "object", "properties": step, "required": list(step), "additionalProperties": False},
-        })
-        schema["required"].extend(["settlement", "continuation"])
-    slots = [r["card_index"] for r in rules if r["allowed_target_indices"]]
-    limits = tactics.get("allowed_actions")
-    if limits:
-        schema["properties"]["action"]["enum"] = limits
-        for key in ("card_index", "target_index"):
-            schema["properties"][key] = {"type": "null"}
-    elif slots and len(slots) != len(rules):
-        schema["properties"]["card_index"] = {"enum": [*slots, None]}
-    if slots and all(i in tactics.get("随机目标牌位", ()) for i in slots):
-        schema["properties"]["target_index"] = {"type": "null"}
-    if tactics.get("可单击解围的牌位"):
-        schema["properties"]["card_index"] = {"enum": [*tactics["可单击解围的牌位"], None]}
-        schema["properties"]["target_index"] = {"enum": [0, None]}
-    if slots and (tactics.get("费用不明的牌位") or tactics.get("可单击解围的牌位")):
-        schema["properties"]["action"]["enum"] = ["play_card", "abstain"]
-    refs = [item["id"] for item in content.get("knowledge", [])]
-    if refs:
-        schema["properties"]["citations"]["items"] = {"type": "string", "enum": refs}
-        if any(len(h["citations"]) > 3 for r in rules for h in r.get("single_hits", [])):
-            schema["properties"]["citations"]["maxItems"] = 4
-    paths = []
-
-    def collect(value, path):
-        if isinstance(value, dict):
-            for name, child in value.items():
-                collect(child, f"{path}.{name}")
-        elif isinstance(value, list):
-            for index, child in enumerate(value):
-                collect(child, f"{path}[{index}]")
-        elif value is not None and known_path(payload, path):
-            paths.append(path)
-
-    for name in ("player", "hand", "enemies"):
-        if name in payload:
-            collect(payload[name], f"payload.{name}")
-    paths = list(dict.fromkeys(paths))
-    # Prefer relevant intent fields in long lists, without changing
-    # the allowed set or filling in any evidence on the model's behalf.
-    intent_paths = content.get("tactics", {}).get("攻击意图依据", [])
-    if intent_paths:
-        paths.sort(key=lambda path: path not in intent_paths)
-    if paths:
-        schema["properties"]["evidence"]["items"] = {"type": "string", "enum": paths}
-        content["allowed_evidence_paths"] = paths
-        user["content"] = json.dumps(content, ensure_ascii=False)
-        messages[0]["content"] += (
-            "\n依据字段只能逐字选用 allowed_evidence_paths 中的路径，"
-            "只选与该动作真正相关的 1 到 4 个字段，不自行拼路径或列举所有字段。"
-        )
-    return schema
+    limit = min(tactics.get("本回合出牌上限", len(slots)),
+                tactics.get("按当前费用最多可打张数", len(slots)))
+    steps = {"type": "array", "maxItems": min(len(slots), limit),
+             "items": {"type": "object", "properties": move, "required": list(move),
+                       "additionalProperties": False}}
+    finishes = list(FINISHES)
+    if content.get("tactics", {}).get("allowed_actions"):
+        finishes = content["tactics"]["allowed_actions"]
+        steps = {"enum": [[]]}
+    fields = {"steps": steps, "finish": {"type": "string", "enum": finishes},
+              "reason": {"type": "string", "minLength": 1}}
+    if reason_first(tactics, correction="重新决策" in content):
+        fields = {name: fields[name] for name in ("reason", "steps", "finish")}
+    return {"type": "object", "properties": fields, "required": list(fields), "additionalProperties": False}
 
 
 LOCAL_MODEL = os.environ.get("GUANYI_LOCAL_MODEL") or "qwen3.5-4b"
@@ -176,7 +122,7 @@ class LlamaCppTextClient:
     def __init__(self, model=LOCAL_MODEL):
         self.model = model
 
-    max_tokens = 384
+    max_tokens = 576
 
     def chat(self, messages, **options):
         text_messages = []
@@ -186,8 +132,7 @@ class LlamaCppTextClient:
                 content = "\n".join(p["text"] for p in content if p["type"] == "text")
             text_messages.append({"role": item["role"], "content": content})
         schema = request_format(text_messages)
-        # The local formatter appends an evidence instruction and constrains
-        # JSON output. Archive the actual post-format prompt, not a reconstruction.
+        # Archive the exact prompt and schema used for this request.
         if (trace := options.get("decision_trace")) is not None:
             trace.update(system=text_messages[0]["content"], schema=schema)
         return _local_chat({

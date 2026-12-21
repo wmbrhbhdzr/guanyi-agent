@@ -39,9 +39,15 @@ class FirstActionTests(unittest.TestCase):
         self.player.update(energy=3)
         self.enemy.update(intent_damage=11)
         ctx = self.context()
-        before = deepcopy(ctx)
-        prompt, compact = first_action_options(ctx)
-        self.assertEqual(ctx, before)
+        power = ctx["tactics"]["持续能力比较"][0]
+        self.assertEqual((power["不部署先补防仍需承受"], power["先部署再补防仍需承受"]), (1, 6))
+        self.assertIn("立即抽牌0张", ctx["public_target_rules"][3]["结算"])
+        # v19 compared openers separately. Keep that offline check on its original input format.
+        legacy = deepcopy(ctx)
+        del legacy["tactics"]["分段决策"]
+        before = deepcopy(legacy)
+        prompt, compact = first_action_options(legacy)
+        self.assertEqual(legacy, before)
         self.assertNotIn("settlement", prompt)
         self.assertEqual([r["补防后未覆盖来袭"] for r in compact["本帧各首步试算"]], [1, 1, 1, 6])
         self.assertNotIn("随机牌位", ctx["tactics"])

@@ -278,5 +278,40 @@
     "target": "None",
     "unplayable": false,
     "source": "https://spire-codex.com/api/cards?lang=zhs#SLIMED"
+  },
+  {
+    "id": "INFECTION",
+    "name": "感染",
+    "target": "None",
+    "unplayable": true,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#INFECTION"
+  },
+  {
+    "id": "BURN",
+    "name": "灼伤",
+    "target": "None",
+    "unplayable": true,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#BURN"
+  },
+  {
+    "id": "WITHER",
+    "name": "凋萎",
+    "target": "None",
+    "unplayable": true,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#WITHER"
+  },
+  {
+    "id": "DECAY",
+    "name": "腐朽",
+    "target": "None",
+    "unplayable": true,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#DECAY"
+  },
+  {
+    "id": "TOXIC",
+    "name": "毒素",
+    "target": "None",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#TOXIC"
   }
 ]

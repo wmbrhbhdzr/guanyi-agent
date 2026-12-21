@@ -8,10 +8,11 @@ from ..knowledge.sts2_cards import CARD_SECTION, card_rule, lookup
 from ..vision.sts2_intents import intent_label, intent_parts
 from .sts2_damage import assess_hit, calculation, check_hit_reason, check_untargeted_reason, estimate_hit
 from .sts2_tactics import (attacking, card_effects, check_loss, check_payment, check_pressure,
-                           loss_context, loss_notes, payment_context)
+                           held_damage_context, loss_context, loss_notes, payment_context)
 
 ROOT = Path(__file__).resolve().parents[2]
 STATUS_SECTION = "机制 · 关键词与状态"
+FINISHES = ("end_turn", "wait", "abstain")
 SETTLEMENTS = ("fixed", "random", "draw", "choice", "unknown")
 
 
@@ -67,6 +68,17 @@ def parse_proposal(text):
             out[key]=value
         return out
     value = json.loads(text, object_pairs_hook=unique)
+    if isinstance(value, dict) and "steps" in value:
+        if (set(value) != {"steps", "finish", "reason"} or value["finish"] not in FINISHES
+                or not isinstance(value["steps"], list) or len(value["steps"]) > 30
+                or not isinstance(value["reason"], str) or len(value["reason"]) > 1800):
+            raise ValueError("出牌步骤、收尾方式或理由格式不正确")
+        if value["finish"] == "abstain" and value["steps"]:
+            raise ValueError("暂缓不能同时指定出牌")
+        if value["finish"] == "wait" and not value["steps"]:
+            raise ValueError("没有可等待结算的动作，未授权结束回合")
+        return value
+    # Read earlier response formats without inferring any unreported actions.
     keys = {"action", "card_index", "target_index", "reason", "evidence", "citations", "cautions"}
     if not isinstance(value, dict) or set(value) not in (keys, keys | {"settlement", "continuation"}):
         raise ValueError("建议字段不完整")
@@ -90,6 +102,20 @@ def parse_proposal(text):
         if not isinstance(value[key], list) or len(value[key]) > 20 or any(not isinstance(x,str) or not 1<=len(x)<=500 for x in value[key]):
             raise ValueError("依据/引用/提醒格式错误")
     return value
+
+
+def model_sequence(reply):
+    if "steps" in reply:
+        return reply
+    # Older clients can still send an opener. Missing continuation grants no pass.
+    if reply["action"] != "play_card":
+        if (reply["card_index"] is not None or reply["target_index"] is not None
+                or reply.get("continuation")):
+            raise ValueError("结束或暂缓不能同时指定出牌")
+        return dict(steps=[], finish=reply["action"], reason=reply["reason"])
+    moves = [dict(card_index=r["card_index"], target_index=r["target_index"])
+             for r in [reply, *reply.get("continuation", [])]]
+    return dict(steps=moves, finish="wait", reason=reply["reason"])
 
 
 def known_path(payload, path):
@@ -248,6 +274,7 @@ class Sts2AnalysisAdapter:
                     incomplete = True
         player = payload["player"]
         focus = payment_context(payload, rules)
+        focus.update(held_damage_context(payload, rules, sources))
         unclear = [r["card_index"] for card, r in zip(payload["hand"] or [], rules)
                    if not r["unplayable"] and card.get("cost") is None]
         if unclear:
@@ -257,22 +284,25 @@ class Sts2AnalysisAdapter:
             # Missing rules or an unread cost are not proof that a turn is over.
             exhausted = _no_payable_cards(payload, rules)
             focus["allowed_actions"] = ["end_turn", "abstain"] if exhausted else ["abstain"]
-            focus["手牌限制"] = ("若结束回合，reason只写：当前没有能在现有能量内打出的手牌。不要添加后续效果。" if exhausted
+            focus["手牌限制"] = ("当前没有能在现有能量内打出的手牌。" if exhausted
                                  else "没有依据充分的可选牌，仅暂缓建议，不能据此断定需要结束回合。")
         total = sum(attacks.values())
         effects = list(card_effects(payload, sources, rules))
-        focus.update(loss_context(player, effects, total))
+        potential = total + focus.get("全部留手时已知伤害", 0)
+        focus.update(loss_context(player, effects, potential))
         if attack_paths:
             focus["攻击意图依据"] = attack_paths
         focus["当前意图"] = labels
         if incomplete:
             focus["部分意图或攻击数字未知"] = True
-        if not attacks:
+        if not attacks and not potential:
             return focus
-        focus.update({"已知攻击意图合计": total, "当前格挡": player.get("block")})
+        focus["当前格挡"] = player.get("block")
+        if attacks:
+            focus["已知攻击意图合计"] = total
         if len(enemies) > 1:
             focus["按敌人索引的攻击小计"] = [attacks.get(i) for i in range(len(enemies))]
-        if player.get("block") is None or player["block"] >= total:
+        if player.get("block") is None or player["block"] >= potential:
             return focus
         # An affordable, fully checked single hit can remove the only threat.
         # Do not apply this to unsupported triggers, multiple enemies or a
@@ -386,7 +416,7 @@ class Sts2AnalysisAdapter:
         return dict(action="play_card", card_index=slot, target_index=target, reason=reason,
                     cautions=[], evidence=evidence, citations=citations)
 
-    def check(self, proposal, payload, sources, *, tactics=None):
+    def check(self, proposal, payload, sources, *, tactics=None, multi_step=False):
         action_errors, warnings = self._check_action(proposal, payload)
         if tactics is None and not action_errors and proposal["action"] != "abstain":
             from .sts2_turn import turn_options
@@ -399,13 +429,6 @@ class Sts2AnalysisAdapter:
                 tactics.update(turn_options(dict(visual_observation=payload, knowledge=knowledge,
                                                  public_target_rules=rules, tactics=tactics)))
         limits = (tactics or {}).get("allowed_actions")
-        if (proposal["action"] == "play_card"
-                and proposal["card_index"] in (tactics or {}).get("此前未消耗，首步不能回能的牌位", ())):
-            action_errors.append("此前未消耗过牌，打出时不能靠自身消耗回能")
-        finishers = (tactics or {}).get("可单击解围的牌位")
-        if finishers and (proposal["action"] == "end_turn" or
-                          (proposal["action"] == "play_card" and proposal["card_index"] not in finishers)):
-            action_errors.append("可见攻击已达到生命与格挡之和，有可支付的单击解围选项，请核对首步")
         if proposal["action"] == "play_card" and limits and "play_card" not in limits:
             action_errors.append("当前不具备推荐出牌的条件")
         if proposal["action"] == "end_turn" and ((limits and "end_turn" not in limits)
@@ -433,10 +456,14 @@ class Sts2AnalysisAdapter:
         if not action_errors and proposal["action"] == "play_card":
             index = proposal["card_index"]
             rule = self.rule_for(payload["hand"][index]["name"])
-            check_payment(proposal, payload, tactics, reason_errors, warnings)
+            if not multi_step:
+                check_payment(proposal, payload, tactics, reason_errors, warnings)
             check_loss(proposal, tactics, reason_errors)
             ref = _card_source_id(rule, sources)
-            if proposal["target_index"] is not None:
+            if multi_step:
+                # Whole-segment claims are checked against the adopted projection.
+                status = "segment"
+            elif proposal["target_index"] is not None:
                 target = proposal["target_index"]
                 hit, gap = assess_hit(payload, index, target, rule, sources) if ref else (None, "缺少这张牌的效果资料")
                 errors, checked_reason = check_hit_reason(
@@ -458,7 +485,7 @@ class Sts2AnalysisAdapter:
             else:
                 reason_errors.extend(check_untargeted_reason(proposal))
                 if index in (tactics or {}).get("抽牌时触发的能力牌位", ()):
-                    checked_reason = "根据牌面，这项能力在之后抽到名称含“打击”的牌时自动打出该牌。"
+                    checked_reason = "地狱狂徒只在之后抽到名称含“打击”的牌时触发，目标随机。"
                     status = "on_draw_power"
             # A calculated hit already checks the full list, including the card.
             if not ref:
@@ -497,6 +524,9 @@ def tactical_summary(payload, tactics, sources, hit=None, *, selected=None):
         lines.append(f"{pressure}{partial}。意图不等于最终扣血。")
         if hit and hit["hp_after"] > 0:
             lines.append("按上述估算，目标仍有生命，不能据此排除本轮攻击。")
+    if uncertain := tactics.get("回合末伤害待核对牌位"):
+        positions = "、".join(str(i+1) for i in uncertain)
+        lines.append(f"原第 {positions} 张手牌的回合末伤害待核对，未计入合计。")
     lines.extend(loss_notes(payload, tactics, selected))
     # Show matching trigger text verbatim, not a name-based interpretation of
     # the counter. Only actual owners qualify, never cards still in hand.

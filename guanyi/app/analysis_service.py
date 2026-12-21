@@ -15,12 +15,12 @@ from ..agent.runtime import wait_call
 from ..capture import CaptureError
 from ..ai.llm_client import LlmClient
 from ..ai.llamacpp import LlamaCppTextClient
-from ..analysis import config
+from ..analysis import config, sts2_experience
 from ..analysis.sts2 import (CARD_SECTION, STATUS_SECTION, Sts2AnalysisAdapter, hit_summary,
-                             parse_proposal, proposal_summary, tactical_summary)
-from ..analysis.sts2_turn import build_turn, decision_rules, remaining_turn, turn_lines, turn_options, wait_reason
+                             model_sequence, parse_proposal, proposal_summary, tactical_summary)
+from ..analysis.sts2_turn import decision_rules, remaining_turn, turn_lines, turn_options, wait_reason
 from ..analysis.sts2_growth import hand_hypothesis, hand_note
-from ..analysis.sts2_options import checked_block_reason, first_action_note, first_action_options
+from ..analysis.sts2_decision import check_sequence, end_damage_note, replan_feedback, segment_summary
 from ..core.errors import ValidationError, StorageError
 from ..knowledge.sts2_cards import REVISION, card_block, lookup
 from ..vision.images import prepare_image
@@ -30,6 +30,34 @@ from .observation_service import timestamp
 
 MAX_SOURCES = 16
 MAX_SOURCE_CHARS = 3000
+
+
+def _response(llm):
+    return dict(usage=llm.usage, cost=llm.cost, model=llm.model, finish_reason=llm.finish_reason,
+                attempts=llm.attempts, latency_ms=round(llm.latency_ms, 1),
+                raw_response=re.sub(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{6,}", "sk-***", llm.text))
+
+
+def _combined(first, second):
+    """Keep separate requests in the trace and total the billing counters on the job."""
+    result = dict(first)
+    for k, v in second.items():
+        old = first.get(k)
+        if isinstance(v, dict) and isinstance(old, dict):
+            result[k] = _combined(old, v)
+        elif type(v) in (int, float) and type(old) in (int, float):
+            result[k] = round(old + v, 8)
+        else:
+            result[k] = v
+    return result
+
+
+def _evaluate(llm, adapter, context, record):
+    sequence = model_sequence(parse_proposal(llm.text))
+    record["model_sequence"] = sequence
+    candidate, proposal, check, plan, extra = check_sequence(adapter, context, sequence)
+    record.update(extra)
+    return candidate, proposal, check, plan
 
 
 class AnalysisService:
@@ -69,6 +97,8 @@ class AnalysisService:
                  "cloud_image_enabled":backend == "cloud" and self.attach_image,
                  "timeout_s":self.timeout_s},"sources":[],"proposal":None,
                  "candidate":None,"summary":"","check":None,"error":None,"usage":{},"cost":{},"elapsed_ms":0}
+            if backend == "local" and confirmed["game"] == "sts2":
+                job["settings"]["experience_version"] = sts2_experience.VERSION
             if automatic:
                 job.update(automatic=True, prompt_version=config.AUTOMATIC_VERSION)
             self._jobs[job["analysis_id"]]=job
@@ -91,11 +121,15 @@ class AnalysisService:
             if analysis_id not in self._jobs: raise ValidationError("未找到该分析任务")
             job=self._jobs[analysis_id]
             if job["state"] in ("succeeded","abstained") and not self._current(job):
-                job.update(state="stale",proposal=None,turn_plan=None,summary="局面已重新编辑，旧建议已失效，请确认新局面后重试。")
+                job.update(state="stale",proposal=None,turn_plan=None,summary="局面或本地经验版本已变化，旧建议已失效，请重新分析。")
                 self._persist(job)
             return copy.deepcopy(job)
 
     def _current(self, job):
+        # Restored history stays readable. Only a live suggestion can authorize play.
+        if (not job.get("restored") and job.get("backend") == "local" and job.get("game") == "sts2"
+                and job["settings"].get("experience_version") != sts2_experience.VERSION):
+            return False
         try:
             if ("hand_evidence" in job["input"] and job["state"] in ("queued", "running")
                     and self.observations.hand_evidence(job["observation_id"]) != job["input"]["hand_evidence"]):
@@ -256,6 +290,7 @@ class AnalysisService:
 
         if (not last.get("automatic") or last.get("restored") or last["state"] != "succeeded"
                 or not last.get("turn_plan") or last["backend"] != job["backend"]
+                or last["settings"].get("experience_version") != job["settings"].get("experience_version")
                 or window_source(last) != window_source(job)
                 or last["run_id"] != job["run_id"] or last["settings"]["model"] != job["settings"]["model"]):
             return None
@@ -264,8 +299,11 @@ class AnalysisService:
                     "public_target_rules": adapter.context(previous, last["sources"])}
         return remaining_turn(original, last["turn_plan"], context)
 
-    def _publish(self, analysis_id, started, current_check, *, proposal=None, candidate=None, check=None, plan, summary, **metadata):
-        candidate = candidate or proposal
+    def _check_frame(self, analysis_id, started, current_check, *, candidate, check, **metadata):
+        if self._cancels[analysis_id].is_set():
+            return self.snapshot(analysis_id)
+        if not self._current(self._jobs[analysis_id]):
+            return self._finish(analysis_id, "stale", started, candidate=candidate, check=check, **metadata)
         if current_check is not None and not self._cancels[analysis_id].is_set():
             try:
                 current = current_check()
@@ -276,6 +314,13 @@ class AnalysisService:
             if not current:
                 return self._finish(analysis_id, "stale", started, candidate=candidate, check=check,
                                     hand_changed=True, summary="手牌、能量或血条已变化，未采用此前的建议。", **metadata)
+        return None
+
+    def _publish(self, analysis_id, started, current_check, *, proposal=None, candidate=None, check=None, plan, summary, **metadata):
+        candidate = candidate or proposal
+        stop = self._check_frame(analysis_id, started, current_check, candidate=candidate, check=check, **metadata)
+        if stop:
+            return stop
         state = "abstained" if proposal and proposal["action"] == "abstain" else "succeeded"
         return self._finish(analysis_id, state, started, proposal=proposal, candidate=candidate, check=check,
                             turn_plan=plan, summary=summary, **metadata)
@@ -297,29 +342,13 @@ class AnalysisService:
             if missing:
                 return self._finish(analysis_id,"insufficient",started,summary="暂不分析，请补充："+"、".join(missing),missing=missing)
             automatic = bool(job.get("automatic"))
-            if automatic and adapter.no_payable_cards(payload):
-                # No tactical choice remains. Still recheck the current frame and
-                # publish a version-bound decision just like a model suggestion.
-                empty = not payload["hand"]
-                proposal = dict(action="end_turn", card_index=None, target_index=None,
-                                reason="画面中手牌已空。" if empty else "当前能量下没有可打出的手牌。",
-                                evidence=["payload.hand"] if empty else ["payload.hand", "payload.player.energy"],
-                                citations=[], cautions=[])
-                return self._publish(analysis_id, started, current_check, proposal=proposal, plan=None,
-                                     check={"ok": True, "scope": "empty_hand" if empty else "no_payable_cards"},
-                                     attempts=0, model=None,
-                                     summary=proposal_summary(proposal, payload))
             context, gaps = self._decision_context(confirmed, adapter, automatic=automatic)
             payload, sources = context["visual_observation"], context["knowledge"]
-            if not sources or (payload["hand"] and not any(r["card_source_id"] for r in context["public_target_rules"])):
+            if not adapter.no_payable_cards(payload) and not any(r["card_source_id"] for r in context["public_target_rules"]):
                 return self._finish(analysis_id,"insufficient",started,source_gaps=gaps,
                                     summary="资料库没有命中当前手牌，不能据此编造效果。可修改局面或转人工处理。")
-            # Preserve the full checker and replay inputs. Only change what
-            # the tested local model sees for eligible automatic decisions.
-            options = (first_action_options(context) if automatic and local
-                       and job["settings"]["model"] == "qwen3.5-4b" else None)
-            prompt, request_context = options or (config.system_prompt(context["tactics"], automatic=automatic), context)
-            content=[{"type":"text","text":json.dumps(request_context,ensure_ascii=False)}]
+            prompt = config.system_prompt(context["tactics"], automatic=automatic)
+            content = []
             source=confirmed["source"]; path=source.get("image_path")
             image_status="confirmed_text_only" if local else "manual_or_unavailable"
             if automatic:
@@ -333,10 +362,6 @@ class AnalysisService:
                     return self._finish(analysis_id,"failed",started,error={"code":"image_changed","message":"原始图片已被替换，请重新采集核对"},summary="来源图片哈希不一致，未请求分析。")
                 content.append({"type":"image_url","image_url":{"url":frame.data_uri}})
                 image_status="attached"
-            # 纯文本云端服务可能只接受字符串，不能发送多模态的内容数组。
-            text_only = not local and not job["settings"]["cloud_image_enabled"]
-            messages = [{"role": "system", "content": prompt},
-                        {"role": "user", "content": content[0]["text"] if text_only else content}]
             with self._lock:
                 job=self._jobs[analysis_id]
                 if job["state"]=="cancelled": return copy.deepcopy(job)
@@ -352,47 +377,38 @@ class AnalysisService:
                                + turn_lines(plan, payload, details=True))
                     if plan["boundary"]:
                         summary += "\n" + wait_reason(plan, payload) + "。等结算后再看本回合剩余操作。"
+                    if end_note := end_damage_note(context["tactics"], plan):
+                        summary += "\n" + end_note
+                    rebound = plan.pop("rebound_sequence", None)
                     return self._publish(analysis_id, started, current_check, plan=plan, summary=summary,
-                                         continued_from=pending_plan, attempts=0, model=None,
+                                         continued_from=pending_plan, attempts=0, model=None, model_sequence=rebound,
                                          check={"ok": True, "scope": "verified_remaining_steps"})
-            trace = dict(system=messages[0]["content"], rules=request_context["public_target_rules"])
-            if options:
-                trace.update(tactics=request_context["tactics"], options=request_context["本帧各首步试算"])
-            trace_option = {"decision_trace": trace} if local and isinstance(client, LlamaCppTextClient) else {}
-            def request(items):
+            trace = dict(system=prompt, rules=context["public_target_rules"], references="program")
+            request_context = context
+            if local:
+                request_context, trace["experience"] = sts2_experience.for_request(context)
+            text = json.dumps(request_context, ensure_ascii=False, separators=(",", ":"))
+            content.insert(0, {"type": "text", "text": text})
+            text_only = not local and not job["settings"]["cloud_image_enabled"]
+            messages = [{"role": "system", "content": prompt},
+                        {"role": "user", "content": text if text_only else content}]
+            def request(items, retry_trace=None):
+                options = {}
+                if local and isinstance(client, LlamaCppTextClient):
+                    options["decision_trace"] = trace if retry_trace is None else retry_trace
+                if retry_trace is not None and isinstance(client, LlmClient):
+                    options["retries"] = 0
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError
                 return wait_call(lambda:client.chat(items, temperature=0, thinking={"type":"disabled"},
                     max_tokens=job["settings"]["max_tokens"], timeout=remaining, deadline=deadline,
-                    cancel=self._cancels[analysis_id], **trace_option), remaining)
+                    cancel=self._cancels[analysis_id], **options), remaining)
 
             llm = request(messages)
-            first_attempts = 0
-            if (local and automatic and not options and llm.ok and llm.finish_reason == "stop"
-                    and not self._cancels[analysis_id].is_set() and not context["tactics"].get("分段决策")
-                    and not context["tactics"].get("allowed_actions")):
-                try:
-                    reply = parse_proposal(llm.text)
-                except (ValueError, TypeError, AttributeError):
-                    reply = None  # The normal parser below reports malformed responses.
-                if (reply and reply["action"] == "abstain" and not reply["cautions"]
-                        and reply["card_index"] is None and reply["target_index"] is None
-                        and not any(c.isalnum() for c in reply["reason"])):
-                    slots = trace.get("schema", {}).get("properties", {}).get("card_index", {}).get("enum")
-                    choices = "、".join(f'{r["card_index"]}{r["name"]}' for r in trace["rules"]
-                                       if r["allowed_target_indices"] and (slots is None or r["card_index"] in slots))
-                    if choices and not self._cancels[analysis_id].is_set():
-                        first_attempts = llm.attempts
-                        trace["empty_abstention"] = dict(reason=reply["reason"], system=trace["system"], usage=llm.usage)
-                        trace["system"] = prompt + f"\n当前可选的出牌索引与名称为 {choices}。比较能量与收益，只给首步。不能打出的牌不用考虑。"
-                        llm = request([dict(messages[0], content=trace["system"]), *messages[1:]])
             # Do not mutate terminal/cancelled jobs even if a request eventually returns.
             if self.snapshot(analysis_id)["state"]=="cancelled": return self.snapshot(analysis_id)
-            metadata={"decision_trace":trace,"usage":llm.usage,"cost":llm.cost,"model":llm.model,"finish_reason":llm.finish_reason,
-                      "attempts":first_attempts+llm.attempts,"raw_response":re.sub(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{6,}","sk-***",llm.text)}
-            if options:
-                metadata["prompt_version"] = config.OPTIONS_VERSION
+            metadata = dict(_response(llm), decision_trace=trace)
             if llm.finish_reason=="content_filter":
                 return self._finish(analysis_id,"failed",started,error={"code":"model_refusal","message":"模型未提供此次分析，可转人工记录。"},
                                     summary="模型未提供建议；原局面保留，可手工记录实际操作。",**metadata)
@@ -407,130 +423,139 @@ class AnalysisService:
                     error["action"] = "查看本地 llama-server 的状态和日志。"
                 return self._finish(analysis_id,"timeout" if error["code"]=="timeout" else "failed",started,
                                     error=error,summary=error["message"],**metadata)
-            try: proposal=parse_proposal(llm.text)
-            except (ValueError,TypeError,AttributeError) as exc:
+            if llm.finish_reason != "stop":
+                return self._finish(analysis_id, "failed", started, summary="未确认模型输出完整，未采用建议。",
+                                    error={"code": "incomplete_decision", "message": "模型未正常收尾"}, **metadata)
+            try:
+                candidate, proposal, check, plan = _evaluate(llm, adapter, context, metadata)
+            except (ValueError, TypeError, AttributeError) as exc:
                 return self._finish(analysis_id,"failed",started,error={"code":"invalid_proposal","message":str(exc)},
                                     summary="分析返回格式不符合要求，未采用建议。",**metadata)
-            check=adapter.check(proposal,payload,sources,tactics=context["tactics"])
-            candidate = proposal
-            guard = None
-            if not check["ok"] and check["basic_ok"]:
-                hit = check["reason_check"]["estimate"]
-                if hit:
-                    # The action has its own verified damage calculation. Replace
-                    # only the prose, then check the original evidence and IDs again.
-                    effect = "并施加易伤" if hit.get("applies_vulnerable") and hit["hp_after"] else ""
-                    guard = dict(candidate, reason=f"造成{hit['damage']}点伤害{effect}。")
-                elif options:
-                    guard = checked_block_reason(context, candidate, check)
-            if guard:
-                verified = adapter.check(guard, payload, sources, tactics=context["tactics"])
-                if verified["ok"]:
-                    metadata.update(candidate_check=check, program_reason=True)
-                    proposal, check = guard, verified
-            plan = build_turn(context, proposal) if check["ok"] else None
-            if plan and plan.get("order_check") and any(
-                    plan["steps"][0][k] != proposal[k] for k in ("card_index", "target_index")):
-                # A new opener needs its own references and check. Never show
-                # the original hit calculation or rationale for a different card.
-                metadata.setdefault("candidate_check", check)
-                proposal = adapter.reordered_opener(plan, sources, context["public_target_rules"])
-                check = adapter.check(proposal, payload, sources, tactics=context["tactics"])
-            notes = hit_summary(check) + hand_note(context["tactics"].get("同场推测"))
-            if check["basic_ok"]:
-                notes += tactical_summary(payload, context["tactics"], sources, check["reason_check"]["estimate"],
-                                          selected=proposal["card_index"])
-            if not check["ok"]:
-                prefix = "动作通过基础检查，但理由未通过核对：" if check["basic_ok"] else "建议未通过程序检查："
+            if rejection := check.get("replan"):
+                # The model has not authorized an executable full segment. Recheck
+                # this exact frame before and after one independent replacement.
+                stop = self._check_frame(analysis_id, started, current_check if automatic else None,
+                                         candidate=candidate, check=check, **metadata)
+                if stop:
+                    return stop
+                feedback = replan_feedback(context, metadata["model_sequence"], rejection)
+                first = {k: v for k, v in metadata.items() if k != "decision_trace"}
+                correction = dict(feedback=feedback, issue=rejection, original=first,
+                                  original_check=check, original_plan=plan, selected="none")
+                trace["correction"] = correction
+                if self._cancels[analysis_id].is_set():
+                    return self.snapshot(analysis_id)
+                if not self._current(job):
+                    return self._finish(analysis_id, "stale", started, **metadata)
+                retry_text = json.dumps({**request_context, "重新决策": feedback},
+                                        ensure_ascii=False, separators=(",", ":"))
+                # Never upload the screenshot a second time. The reviewed
+                # observation and the same rule text are authoritative.
+                correction["system"] = config.correction_prompt(prompt, context["tactics"])
+                retry_messages = [{"role": "system", "content": correction["system"]},
+                                  {"role": "user", "content": retry_text}]
+                # Keep the first decision for audit even if the user cancels
+                # while the correction is pending. Never expose an interim plan.
+                with self._lock:
+                    if job["state"] == "cancelled":
+                        return copy.deepcopy(job)
+                    job["decision_trace"] = copy.deepcopy(trace)
+                    self._persist(job)
+                retry_trace = {}
+                try:
+                    retry = request(retry_messages, retry_trace)
+                except TimeoutError:
+                    correction.update(error="timeout")
+                    metadata["attempts"] += 1
+                    return self._finish(analysis_id, "timeout", started, summary="纠错等待超时，未采用建议。",
+                                        error={"code":"timeout","message":"纠错请求超过本次分析的等待时间"}, **metadata)
+                if self._cancels[analysis_id].is_set():
+                    return self.snapshot(analysis_id)
+                second = _response(retry)
+                correction["reply"] = second
+                if retry_trace.get("schema"):
+                    correction["schema"] = retry_trace["schema"]
+                revised = None
+                if retry.model and llm.model and retry.model != llm.model:
+                    correction["error"] = "model_changed"
+                elif retry.ok and retry.finish_reason == "stop":
+                    try:
+                        revised = _evaluate(retry, adapter, context, second)
+                    except (ValueError, TypeError, AttributeError):
+                        correction["error"] = "invalid_proposal"
+                else:
+                    correction["error"] = (retry.error or {}).get("code") or retry.finish_reason or "incomplete"
+                if revised:
+                    correction["reply_check"] = revised[2]
+                    correction["reply_plan"] = revised[3]
+                # Use the second response as a unit. A new abstention or safety
+                # refusal must never revive the original proposal.
+                if revised and (revised[2].get("replan") or {}).get("code") == "card_counts":
+                    # An ambiguous answer has no identifiable safe prefix. Do not
+                    # resurrect the original if a move error led to this retry.
+                    candidate, proposal, check, plan = revised
+                    metadata = dict(second, decision_trace=trace)
+                elif revised and not (revised[1] is None and revised[2].get("replan") and plan):
+                    candidate, proposal, check, plan = revised
+                    correction["selected"] = "reply"
+                    metadata = dict(second, decision_trace=trace)
+                elif plan and (revised or correction.get("error") in ("invalid_proposal", "length")):
+                    correction["selected"] = "original_prefix"
+                else:
+                    proposal = plan = None
+                for key in ("usage", "cost"):
+                    metadata[key] = _combined(first[key], second[key])
+                metadata["attempts"] = first["attempts"] + second["attempts"]
+                if correction.get("error") in ("model_changed", "model_mismatch"):
+                    return self._finish(analysis_id, "stale", started, summary="决策模型已变化，请重新分析。",
+                                        **metadata)
+                if correction.get("error") == "timeout":
+                    return self._finish(analysis_id, "timeout", started, summary="纠错等待超时，未采用建议。",
+                                        error={"code":"timeout","message":"纠错等待超时"}, **metadata)
+                if correction["selected"] == "none" and not revised:
+                    return self._finish(analysis_id, "failed", started, candidate=candidate, check=check,
+                                        error={"code": correction.get("error") or "invalid_correction",
+                                               "message": "纠错未获得可核对的回答"},
+                                        summary="纠错未获得可核对的回答，未采用建议。", **metadata)
+            if proposal is None:
+                label = "重答的理由和动作仍有矛盾，未采用。" if (check.get("replan") or {}).get("code") == "card_counts" else "建议未通过程序检查："
                 return self._finish(analysis_id,"blocked",started,candidate=candidate,check=check,proposal=None,
-                    summary=prefix+"；".join(check["errors"])+notes,**metadata)
-            if "settlement" in candidate:
-                # Keep the unverified continuation in the audit record only.
-                # All views and decision records consume the checked plan.
-                metadata["model_sequence"] = {"settlement": candidate.pop("settlement"),
-                                              "continuation": candidate.pop("continuation")}
-                # A replacement reason can make proposal a separate copy.
-                proposal.pop("settlement", None)
-                proposal.pop("continuation", None)
-            if checked_reason := check["reason_check"]["checked_reason"]:
-                # Publish the conditional estimate, not unrelated prose around the number.
-                proposal = dict(proposal, reason=checked_reason)
-            waiting = plan and plan["steps"][-1].get("wait_for")
-            # Free-form prose can promise a follow-up despite the structured
-            # stop. Retain it in the original proposal, outside the live plan.
-            summary = notes if waiting else proposal_summary(proposal, payload) + notes
+                    turn_plan=None, summary=label+"；".join(check["errors"]),**metadata)
+            notes = hit_summary(check) + hand_note(context["tactics"].get("同场推测"))
+            notes += tactical_summary(payload, context["tactics"], sources, check["reason_check"]["estimate"],
+                                      selected=proposal["card_index"])
+            summary = proposal_summary(proposal, payload)
             if plan:
-                sequence = turn_lines(plan, payload, details=True)
-                if plan.get("play_limit"):
-                    sequence += "\n昏眩，本回合只能打出一张牌。"
-                    if plan.get("block_gain"):
-                        sequence += f"预计获得 {plan['block_gain']} 点格挡。"
-                    if plan.get("lethal_risk"):
-                        sequence += "仍有致命风险。"
-                    if plan["boundary"]:
-                        sequence += plan["boundary"] + "。"
-                elif waiting:
-                    sequence += "\n" + wait_reason(plan, payload) + "。等结算后再看本回合剩余操作。"
-                elif plan.get("manual_reason"):
-                    sequence += "\n" + plan["manual_reason"] + "。"
-                elif plan["boundary"]:
-                    prefix = "主方案" if plan.get("upgrade_alternative") else ""
-                    sequence += "\n" + prefix + plan["boundary"] + "。请看结算后的画面再决定。"
-                elif plan.get("note"):
-                    sequence += "\n" + plan["note"]
-                if plan.get("lethal_risk") and not plan.get("play_limit"):
-                    sequence += "\n按可见攻击和格挡估算，仍有致命风险。"
-                count = plan.get("model_steps", 0)
-                method = (f"采用模型提出的前 {count} 步，程序逐步校验并按规则补全可确定的操作。" if count
-                          else "首步由模型选择，后续按可见费用和规则推算。")
-                order = plan.get("order_check") or {}
-                if order.get("survival"):
-                    method = (f"原顺序预计承受 {order['damage']} 点伤害，生命仅 {order['hp']}。"
-                              f"程序复核后改用防守，预计总格挡 {order['block_after']}，剩余生命 {order['remaining']}。")
-                elif order.get("better_hit"):
-                    method = ("程序核对到后一次攻击单独就能解决目标，已把多余的一击转给另一名敌人。"
-                              if order["redirect"] else "程序保留原有防守，用剩余能量换成更强的攻击。")
-                    method += f"预计有效伤害从 {order['before']} 提高到 {order['after']} 点（含格挡）。"
-                elif order.get("single_play"):
-                    method = "程序按单张牌能减少的可见攻击压力重新选择，并复核费用、目标和引用。"
-                elif plan.get("play_limit"):
-                    method = "按昏眩限制，只保留模型首步。"
-                elif order.get("direct_clear"):
-                    method = "程序按当前费用单独试算了原计划的末张群攻牌，省去前面的操作。"
-                elif order.get("upgrade"):
-                    method = "程序先试算升级后的费用和效果，再把升级手牌提前。"
-                elif order.get("discount"):
-                    method = ("程序把攻击牌排在群攻前，利用降费保持总费用不变。"
-                              f"预计有效伤害从 {order['before']} 到 {order['after']} 点（含格挡）。")
-                    if "block_after" in order:
-                        method += f"预计格挡从 {order['block_before']} 到 {order['block_after']} 点。"
-                elif order:
-                    method = (f"程序调整了出牌顺序。按可见状态估算，确定步骤的有效伤害从 {order['before']} 点"
-                              f"提高到 {order['after']} 点（含格挡，超出剩余生命的部分不计）。")
-                    if "block_after" in order:
-                        damage = (f"有效伤害仍为 {order['after']}" if order["before"] == order["after"]
-                                  else f"有效伤害从 {order['before']} 到 {order['after']}")
-                        method = f"程序把增益提前，预计格挡从 {order['block_before']} 到 {order['block_after']}，{damage}。"
-                guide = ("升级后按牌名出牌" if any(s.get("play_by_name") for s in plan["steps"])
-                         else "每步从当时手牌左侧重新数")
-                if any("upgrade_index" in step for step in plan["steps"]):
-                    method += "升级目标由程序按当前手牌推算，需要手动选牌。"
-                if options and not order:
-                    timing = metadata.get("model_sequence", {}).get("settlement")
-                    method += first_action_note(trace["options"], plan["steps"][0], timing)
-                if metadata.get("program_reason"):
-                    method += "模型原理由未采用，说明由程序根据当前局面和牌效核对。"
-                raw_first = ""
-                if order and candidate.get("card_index") != plan["steps"][0].get("card_index"):
-                    original = candidate.get("card_index")
-                    if type(original) is int and 0 <= original < len(payload["hand"]):
-                        raw_first = f"模型原选第{original+1}张，复核后首步调整为第{plan['steps'][0]['card_index']+1}张。"
-                summary = (f"本回合建议 · {guide}，敌人按原图编号\n" + sequence
-                           + "\n" + raw_first + method
-                           + ("" if waiting else "\n\n首步") + summary)
-            warnings = check["warnings"] + ([] if waiting else proposal["cautions"])
-            if warnings:
-                summary += "\n\n提醒：" + "；".join(note.rstrip("。") for note in warnings) + "。"
+                summary = "模型建议 · 每步从左重新数牌，敌人按原图编号\n" + turn_lines(plan, payload, details=True)
+                if plan["boundary"]:
+                    summary += "\n" + plan["boundary"] + "。"
+                if plan.get("note"):
+                    summary += "\n" + plan["note"]
+                if plan.get("lethal_risk"):
+                    summary += "\n按可见伤害与格挡估算，仍有致命风险。"
+                if check.get("segment"):
+                    summary += "\n" + segment_summary(check["segment"])
+                if plan.get("continuation_check"):
+                    summary += "\n只采用已核对的前段，结算后重新决策。"
+                elif metadata.get("program_reason"):
+                    if not check.get("segment") and not check.get("trigger_note"):
+                        summary += "\n程序说明：" + proposal["reason"]
+                    summary += "\n模型原理由见决策核对。"
+                else:
+                    summary += "\n模型理由：" + proposal["reason"]
+            if trigger := check.get("trigger_note"):
+                summary += "\n触发说明：" + trigger
+            if end_note := end_damage_note(context["tactics"], plan):
+                summary += "\n" + end_note
+            if correction := trace.get("correction"):
+                pos = correction["issue"].get("first_unused")
+                issue = f"原答第 {pos} 步未通过" if pos else "原答理由与动作中的出牌张数不一致"
+                label = ("重答未能替代原建议，仅保留原答通过检查的前段。" if correction["selected"] == "original_prefix"
+                         else "模型已从原局面重新决策一次。")
+                summary = f"{issue}，{label}\n" + summary
+            summary += notes
+            if check["warnings"]:
+                summary += "\n\n提醒：" + "；".join(note.rstrip("。") for note in check["warnings"]) + "。"
             return self._publish(analysis_id, started, current_check if automatic else None,
                                  proposal=proposal, candidate=candidate, check=check, plan=plan, summary=summary, **metadata)
         except TimeoutError:

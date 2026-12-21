@@ -4,8 +4,9 @@ from copy import copy
 from dataclasses import dataclass, replace
 import re
 
+from ..knowledge.sts2_cards import HELLRAISER_EFFECT
 from .sts2_damage import PILE_HIT, slow_damage, valid_slow
-from .sts2_tactics import effect_text
+from .sts2_tactics import effect_text, held_damage
 
 # Only project through known modifiers and passive effects. Unknown triggers
 # end the projection instead of assuming a value.
@@ -60,12 +61,15 @@ def _effect(card, rule, text):
         return Effect(boundary="随机选择攻击目标", random=True)
     if type(card["cost"]) is not int:
         return Effect(boundary="费用会变化或未读清")
+    if held_damage(line) is not None:
+        # A playable card with this sole effect no longer triggers after use.
+        return Effect()
     if line == "打出抽牌堆顶部的牌并将其消耗。":
         return Effect(boundary="打出并消耗未知的牌堆顶牌", unresolved=True)
     # This power only arms a future draw. Neither playing the power nor
     # playing a Strike already in hand draws a card or chooses a random target.
     if ("类型 能力" in text and rule.get("target") == "Self"
-            and line == "每当你抽到名字中有“打击”的牌时，对一名随机敌人打出这张牌。"):
+            and line == HELLRAISER_EFFECT):
         return Effect(on_draw_attack=True)
     # An end-of-turn power does not play a random card when deployed.
     if "类型 能力" in text and (match := re.fullmatch(
@@ -192,24 +196,6 @@ def _limits(context, effects):
     random_slots = [r["card_index"] for r, effect in zip(rules, effects)
                     if r["allowed_target_indices"] and effect.random]
     if not random_slots:
-        if any(e.energy_only for e in effects) and _Turn(context, effects).spare_energy_only():
-            return {"allowed_actions": ["end_turn", "abstain"],
-                    "结束依据": "剩余手牌用不上额外能量，无需消耗回能牌。"}
-        # A hand with only surplus plain block should not get a fabricated
-        # defensive rationale. Don't infer this for draw, damage or triggers.
-        payload = context["visual_observation"]
-        player = payload["player"]
-        focus = context["tactics"]
-        payable = [i for i, (r, card) in enumerate(zip(rules, payload["hand"] or []))
-                   if not r["unplayable"] and (type(card["cost"]) is not int
-                                               or player.get("energy") is None or card["cost"] <= player["energy"])]
-        if (payable and not focus.get("部分意图或攻击数字未知") and player.get("block") is not None
-                and player["block"] >= focus.get("已知攻击意图合计", 0)
-                and player.get("statuses") is not None and not set(_statuses(player)) - _PLAYER
-                and all(rules[i]["allowed_target_indices"] and rules[i]["target"] == "Self"
-                        and effects[i].plain_block for i in payable)):
-            return {"allowed_actions": ["end_turn", "abstain"],
-                    "手牌限制": "现有格挡已覆盖可见攻击，可支付的手牌只增加格挡。建议结束回合或暂缓。"}
         return {}
     result = {"随机牌位": random_slots,
               "随机限制": "这些牌可以打出，作为本段最后一步。结算前不安排下一步，也不预判随机结果。"}
@@ -234,6 +220,7 @@ class _Turn:
         self.rules = context["public_target_rules"]
         self.effects = _effects(context) if effects is None else effects
         self.texts = {s["id"]: s["text"] for s in context["knowledge"]}
+        self.simulation = context.get("offline_simulation", False)
         self.hand_reordered = False
         self.tactics = context["tactics"]
         self.growth = self.tactics.get("同场推测", {}).get("痛殴")
@@ -266,7 +253,7 @@ class _Turn:
 
     def cost(self, slot):
         current = self.cards[slot]["cost"]
-        return max(0, current - self.attacks) if self.effects[slot].discount else current
+        return max(0, current - self.attacks) if type(current) is int and self.effects[slot].discount else current
 
     def damage(self, effect, target, *, upper=False):
         if not effect.damage:
@@ -303,7 +290,7 @@ class _Turn:
                      (type(states["横冲直撞"]) is int and 0 < states["横冲直撞"] < (enemy.get("hp") or 0)))
                 and not ("难以杀灭" in states and not states["难以杀灭"]))
 
-    def advance(self, slot, target):
+    def advance(self, slot, target, *, upgrade_index=None):
         effect, rule = self.effects[slot], self.rules[slot]
         cost = self.cost(slot)
         # 'slot' stays bound to the original hand. Also record the current
@@ -333,9 +320,10 @@ class _Turn:
                 trial = self._branch()
                 trial.left.remove(slot)
                 trial.energy -= cost
-                trial._upgrade_hand(step, effect.upgrade)
+                trial._upgrade_hand(step, effect.upgrade, upgrade_index)
             return effect.boundary
         if effect.boundary:
+            step["wait_for"] = "choice" if effect.needs_choice else "effect"
             return effect.boundary
         if effect.requires_exhaust and not self.exhausted_in_segment:
             # A nonempty pile may be from earlier turns. This card's own
@@ -420,11 +408,11 @@ class _Turn:
         if not any(self.health):
             return "目标可能已清空"
         if effect.upgrade:
-            return self._upgrade_hand(step, effect.upgrade)
+            return self._upgrade_hand(step, effect.upgrade, upgrade_index)
         return ""
 
-    def _upgrade_hand(self, step, mode):
-        """Choose using the remaining energy. Change only this branch's copies."""
+    def _upgrade_hand(self, step, mode, upgrade_index):
+        """Apply an explicit choice to this projection only."""
         candidates = {}
         uncertain = False
         for i in self.left:
@@ -458,7 +446,11 @@ class _Turn:
         if not candidates:
             return ""
         if mode == "one":
-            index = self._upgrade_target(candidates)
+            index = upgrade_index
+            if index is None and self.simulation:
+                index = self._upgrade_target(candidates)
+            if index not in candidates:
+                return "需手动选择升级目标"
             step["upgrade_index"] = index
             step["upgrade_source_id"] = self.rules[index]["card_source_id"]
             candidates = {index: candidates[index]}
@@ -641,8 +633,14 @@ class _Turn:
         choices.sort(key=lambda entry: entry[0], reverse=True)
         return choices, draws, boundaries
 
+    def held_risks(self):
+        return [row for row in self.tactics.get("回合末留手伤害", ()) if row["card_index"] in self.left]
+
     def _pressure(self, health, block_gain=0):
+        if not any(health):
+            return 0
         pressure = sum(n or 0 for hp, n in zip(health, self.incoming) if hp)
+        pressure += sum(row["damage"] for row in self.held_risks())
         return max(0, pressure - self.block - block_gain)
 
     def _score(self, *, health=None, block_gain=0):
@@ -811,54 +809,6 @@ def _survival_check(context, turn, plan):
     return defense
 
 
-def _one_card_options(context, effects):
-    """Compare one payment only. Random exhaust does not undo printed block."""
-    turn = _Turn(context, effects)
-    focus = turn.tactics
-    source = next((s["id"] for s in context["knowledge"] if s["title"] == "【昏眩】RINGING"), None)
-    options = {"本回合出牌上限": 1}
-    if source:
-        options["出牌上限依据"] = source
-    if focus.get("可单击解围的牌位"):
-        return options
-    if (not source or focus.get("allowed_actions") or focus.get("部分意图或攻击数字未知")
-            or not turn.hp or turn.block is None or turn.energy is None
-            or set(turn.statuses) - (_PLAYER & turn.known_statuses)):
-        return options
-    pressure = focus.get("已知攻击意图合计", 0) - turn.block
-    if pressure < turn.hp:
-        return options
-    best = None
-    for i, (rule, effect) in enumerate(zip(turn.rules, effects)):
-        if effect.loss or effect.max_damage or effect.max_per_exhaust:
-            continue
-        for target in rule["allowed_target_indices"]:
-            gain = turn._block_gain(effect)
-            if gain is None:
-                continue
-            if gain and target is None and rule["target"] == "Self":
-                # The hand may change after the block. Never simulate the draw/exhaust.
-                saved = min(gain, pressure)
-            elif effect.damage and not effect.boundary:
-                trial = turn._branch()
-                trial.advance(i, target)
-                if i in trial.left:
-                    continue
-                saved = pressure - trial._pressure(trial.health)
-            else:
-                continue
-            if saved <= 0:
-                continue
-            rank = (saved, bool(effect.damage), not effect.random, -turn.cost(i), -i)
-            if best is None or rank > best:
-                best = rank
-                options["单牌应对"] = dict(card_index=i, target_index=target, block=gain,
-                                         card_source_id=rule["card_source_id"])
-    if best and focus.get("攻击意图依据"):
-        options["防守依据"] = {"提及攻击压力时请把此路径放在evidence首项": focus["攻击意图依据"][0]}
-    return options
-
-
 def _draw_power_choices(context, effects):
     """Show the current price of a future draw trigger without forecasting the next draw."""
     turn = _Turn(context, effects)
@@ -880,56 +830,77 @@ def _draw_power_choices(context, effects):
                 row[label+"仍需承受"] = guard._pressure(guard.health)
         else:
             row["当前无需补防"] = True
+        for j, upgrade in enumerate(effects):
+            if upgrade.upgrade != "all":
+                continue
+            setup = project_moves(turn, (j, None))
+            if (not setup or not setup.effects[i].on_draw_attack or setup.cost(i) == turn.cost(i)
+                    or not setup.cards[i].get("upgraded")):
+                continue
+            row["群体升级后"] = {"升级牌位": j, "能力费用": setup.cost(i), "剩余能量": setup.energy,
+                                 "触发条件不变": True}
+            break
         rows.append(row)
     return {"持续能力比较": rows} if rows else {}
 
 
+def _payment_limit(turn):
+    """A conservative count bound, never a preference for a particular card."""
+    if not turn._known_triggers() or type(turn.energy) is not int:
+        return None
+    slots = [i for i in turn.left if not turn.rules[i]["unplayable"]]
+    states = [turn]
+    upgrades = [i for i in slots if turn.effects[i].upgrade]
+    if upgrades:
+        # Allow an optimistic cost bound only after verifying every edition.
+        # Include the original hand too, since the model may skip the upgrade.
+        if len(upgrades) != 1 or turn.effects[upgrades[0]].upgrade != "all":
+            return None
+        upgraded = project_moves(turn, (upgrades[0], None))
+        if not upgraded or not any(upgraded.cost(i) != turn.cost(i) for i in slots):
+            return None
+        states.append(upgraded)
+    costs = []
+    for i in slots:
+        for state in states:
+            effect = state.effects[i]
+            if (type(state.cost(i)) is not int or state.cost(i) < 0 or state.cards[i].get("cost_marked") is False
+                    or type(state.cards[i].get("upgraded")) is not bool or not state.rules[i].get("card_source_id")
+                    or effect.energy or effect.discount or effect.boundary or effect.needs_choice):
+                return None
+        costs.append(min(state.cost(i) for state in states))
+    remaining = turn.energy
+    for count, cost in enumerate(sorted(costs)):
+        if cost > remaining:
+            return count
+        remaining -= cost
+    return None
+
+
 def turn_options(context):
-    """Request a model sequence where effect timing needs a decision."""
+    """Facts shared by both decision backends. No opener ranking or payoff filter."""
     effects = _effects(context)
     options = _limits(context, effects)
+    if limit := _payment_limit(_Turn(context, effects)):
+        options["按当前费用最多可打张数"] = limit
+    options["分段决策"] = {"可确定效果的牌位": [i for i, e in enumerate(effects)
+                                        if not e.boundary and not e.requires_exhaust and e.upgrade != "one"
+                                        and context["public_target_rules"][i]["allowed_target_indices"]],
+                           "需要核对的牌位": [i for i, e in enumerate(effects)
+                                       if (e.boundary and not e.random or e.upgrade == "one" or e.requires_exhaust)
+                                       and context["public_target_rules"][i]["allowed_target_indices"]]}
     p = context["visual_observation"]
     focus = context["tactics"]
-    if any(e.requires_exhaust for e in effects):
-        turn = _Turn(context, effects)
-        inactive = [i for i, rule in enumerate(turn.rules) if rule["allowed_target_indices"]
-                    and turn.empty_refund(i)]
-        if inactive:
-            options["此前未消耗，首步不能回能的牌位"] = inactive
-            if (not options.get("allowed_actions") and not focus.get("费用不明的牌位")
-                    and not focus.get("部分意图或攻击数字未知") and turn.block is not None
-                    and all(r["unplayable"] or i in inactive or
-                            type(turn.cost(i)) is int and turn.cost(i) > turn.energy
-                            and turn.cards[i].get("cost_marked") is not False
-                            for i, r in enumerate(turn.rules))):
-                options.update(allowed_actions=["end_turn", "abstain"],
-                               结束依据="消耗堆为空，仪式不能靠自身消耗回能，其他手牌当前无法支付。")
+    if "昏眩" in _statuses(p["player"]):
+        options["本回合出牌上限"] = 1
     if any(e.on_draw_attack for e in effects):
         options["抽牌时触发的能力牌位"] = [i for i, e in enumerate(effects) if e.on_draw_attack]
         options.update(_draw_power_choices(context, effects))
-    if "昏眩" in _statuses(p["player"]):
-        options.update(_one_card_options(context, effects))
-        return options
-    if focus.get("可单击解围的牌位"):
-        # No continuation after the only enemy leaves. Avoid proposing a
-        # different setup card or asking the model to spend the energy twice.
-        return options
-    # For ordinary hands retain the short first-action protocol. For
-    # conditional or unresolved effects ask for timing and order in one call.
-    playable = [(r["card_index"], e) for r, e in zip(context["public_target_rules"], effects)
-                if r["allowed_target_indices"] and r["card_index"] not in options.get("此前未消耗，首步不能回能的牌位", ())]
-    top = [i for i, e in playable if e.unresolved and context["public_target_rules"][i].get("id") == "HAVOC"]
-    if top:
-        options["可支付的未知顶牌效果"] = top
-    if not options.get("allowed_actions") and not focus.get("allowed_actions") and any(
-            e.per_exhaust or e.unresolved or e.random_exhaust or e.dexterity or e.exhausted_bonus
-            or context["public_target_rules"][i]["target"] == "RandomEnemy"
-            for i, e in playable):
-        options["分段决策"] = {"可确定效果的牌位": [i for i, e in playable if not e.boundary],
-                               "需要核对的牌位": [i for i, e in playable if e.boundary and not e.random]}
-        if any(e.per_exhaust for _, e in playable):
-            options["按消耗牌堆计伤"] = {"只读取张数的牌位": [i for i, e in playable if e.per_exhaust],
-                                        "当前张数": p["player"].get("exhaust_count")}
+    if p["player"].get("exhaust_count") == 0 and any(e.requires_exhaust for e in effects):
+        options["此前未消耗，首步不能回能的牌位"] = [i for i, e in enumerate(effects) if e.requires_exhaust]
+    if any(e.per_exhaust for e in effects):
+        options["按消耗牌堆计伤"] = {"只读取张数的牌位": [i for i, e in enumerate(effects) if e.per_exhaust],
+                                    "当前张数": p["player"].get("exhaust_count")}
     if (focus.get("当前意图") and not focus.get("部分意图或攻击数字未知")
             and not focus.get("攻击意图依据") and any(focus["当前意图"])):
         options["当前没有攻击意图"] = True
@@ -937,17 +908,28 @@ def turn_options(context):
 
 
 def decision_rules(context):
-    """Describe each payable card in hand order, without ranking or picking a target."""
-    rules = context["public_target_rules"]
+    """Explain each card's effect boundary, without hiding low-payoff legal plays."""
     effects = _effects(context)
-    # This applies to the opener only. The same slot can become useful
-    # after a deterministic exhaust in the projected continuation.
-    inactive = context["tactics"].get("此前未消耗，首步不能回能的牌位", ())
-    if inactive:
-        rules = [dict(r, allowed_target_indices=[]) if i in inactive else r for i, r in enumerate(rules)]
-    if not any(e.dexterity or e.exhausted_bonus or e.discount or e.upgrade for e in effects):
-        return rules
     turn = _Turn(context, effects)
+    rules = []
+    for rule, effect in zip(context["public_target_rules"], effects):
+        reason = effect.boundary
+        if rule["unplayable"]:
+            reason = "不能打出"
+        elif effect.on_draw_attack:
+            reason = "仅部署能力，立即抽牌0张、自动打出0张、伤害0，可继续"
+        elif effect.upgrade == "one":
+            reason = "需手动选择一张升级目标"
+        elif effect.requires_exhaust:
+            reason = "本回合此前有确定消耗才回能，否则需核对能量"
+        elif not rule.get("card_source_id") or rule.get("unplayable"):
+            reason = "缺少规则或不可出牌"
+        row = dict(rule, 当前费用=turn.cost(rule["card_index"]), 结算=reason or "确定，可继续")
+        if effect.upgrade == "one":
+            row["单张升级"] = True
+        if effect.discount:
+            row["每打出一张攻击降费"] = 1
+        rules.append(row)
     if turn.unread_player or set(turn.statuses) - (_PLAYER & turn.known_statuses):
         return rules
     # Dynamic enemy modifiers can change before this card resolves. Keep
@@ -1509,8 +1491,158 @@ def _check_order(context, turn, plan):
     plan.pop("model_steps", None)
 
 
-def build_turn(context, proposal):
-    """Only called after validating the model's first action and citations."""
+def _move_failure(turn, move):
+    """Only check the nominated move, in the state reached by its actual prefix."""
+    if (not isinstance(move, dict) or not {"card_index", "target_index"} <= move.keys()
+            or move.keys() - {"card_index", "target_index", "upgrade_index"}):
+        return "format", "动作缺少牌位、目标或包含未知字段"
+    i, target, upgrade = move["card_index"], move["target_index"], move.get("upgrade_index")
+    if type(i) is not int or i not in turn.left:
+        return "slot", "原手牌没有这个牌位，或这张牌已经使用"
+    if turn.steps and turn.tactics.get("本回合出牌上限") == 1:
+        return "limit", "昏眩限制本回合只能打出一张牌"
+    card, rule, effect = turn.cards[i], turn.rules[i], turn.effects[i]
+    if rule["unplayable"] or card.get("cost_marked") is False:
+        return "unplayable", "该牌不能打出或没有费用标记"
+    if not rule.get("card_source_id") or rule.get("requires_enemy_target") is None:
+        return "missing_rule", "缺少该牌的效果或目标规则"
+    if rule["requires_enemy_target"]:
+        if type(target) is not int or not 0 <= target < len(turn.health) or not turn.health[target]:
+            return "target", "敌人目标缺失、血量未知或预计已离场"
+    elif target is not None:
+        return "target", "该牌不应指定敌人"
+    cost = turn.cost(i)
+    if type(cost) is not int or cost < 0:
+        return "unknown_cost", "无法核实这一步的当前费用"
+    if not card.get("name") or (card.get("upgraded") is False and card["name"].endswith(("+", "＋"))):
+        return "identity", "牌名和升级标记不一致"
+    if cost > turn.energy:
+        return "energy", f"需要 {cost} 能量，预计只剩 {turn.energy}"
+    if upgrade is not None:
+        if (effect.upgrade != "one" or type(upgrade) is not int or upgrade == i
+                or upgrade not in turn.left or turn.cards[upgrade].get("upgraded") is not False
+                or not turn.rules[upgrade].get("card_source_id") or turn.rules[upgrade]["unplayable"]):
+            return "upgrade", "升级目标不是可核对的剩余未升级手牌"
+    risk = next((r for r in turn.tactics.get("自损牌", []) if r["card_index"] == i), {})
+    if max(effect.loss, risk.get("自损", 0)) >= turn.hp:
+        return "danger", "自损将耗尽当前生命"
+    return None
+
+
+def move_issue(turn, move):
+    failure = _move_failure(turn, move)
+    return failure[1] if failure else ""
+
+
+def project_moves(turn, *moves):
+    """Reject incomplete projections, including draws, death triggers and optional choices."""
+    trial = turn._branch()
+    for pos, (i, target) in enumerate(moves):
+        if (move_issue(trial, dict(card_index=i, target_index=target))
+                or type(trial.cards[i].get("upgraded")) is not bool
+                or trial.effects[i].needs_choice or trial.effects[i].upgrade == "one"):
+            return None
+        boundary = trial.advance(i, target)
+        if any(turn.health[k] and not hp and "幻象" in _statuses(trial.enemies[k])
+               for k, hp in enumerate(trial.health)):
+            return None
+        if boundary and not (boundary == "目标可能已清空" and pos == len(moves)-1):
+            return None
+    return trial
+
+
+def projected_hp(turn):
+    # _Turn.health includes the current shield, which is not HP lost.
+    return [min(h, enemy["hp"]) for h, enemy in zip(turn.health, turn.enemies)]
+
+
+def projection_facts(start, end):
+    hp = projected_hp(end)
+    return dict(cards=[s["card_index"] for s in end.steps],
+                targets=[s["target_index"] for s in end.steps],
+                sources=[s["source_id"] for s in end.steps],
+                costs=[s["cost"] for s in end.steps], energy_left=end.energy,
+                hp_loss=[a-b for a, b in zip(projected_hp(start), hp)], hp_after=hp,
+                block_gain=end.block-start.block, uncovered=end._pressure(end.health),
+                boundary="确定" if any(end.health) else "目标可能已清空")
+
+
+def end_issue(turn):
+    """An explicit pass may leave playable cards and energy."""
+    if not any(turn.health) or turn.hp <= 0:
+        return "战斗可能已结束"
+    for i in turn.left:
+        if not turn.rules[i]["unplayable"] and (type(turn.cost(i)) is not int or turn.cost(i) < 0
+                                               or turn.cards[i].get("cost_marked") is False):
+            return f"原第 {i+1} 张手牌费用不明，不能确认结束回合"
+    return ""
+
+
+def build_turn(context, sequence):
+    """Apply a prefix of the model response verbatim. Never fill in a missing action."""
+    if "steps" not in sequence:
+        from .sts2 import model_sequence
+        sequence = model_sequence(sequence)
+    if sequence["finish"] == "abstain":
+        return None
+    if sequence["finish"] not in ("end_turn", "wait") or not sequence["steps"] and sequence["finish"] != "end_turn":
+        raise ValueError("缺少明确收尾或出牌动作")
+    turn = _Turn(context)
+    moves = sequence["steps"]
+    plan = dict(steps=turn.steps, model_steps=0, boundary="", finish="wait", source="model")
+    if turn.tactics.get("本回合出牌上限") == 1:
+        plan["play_limit"] = 1
+
+    def reject(number, reason, code="end_unverified"):
+        plan["continuation_check"] = dict(first_unused=number, reason=reason, code=code,
+                                          energy_before=turn.energy)
+        plan["boundary"] = f"第 {number} 步未采用，{reason}"
+        return plan
+
+    for number, move in enumerate(moves, 1):
+        if failure := _move_failure(turn, move):
+            code, issue = failure
+            return reject(number, issue, code)
+        i, target, upgrade = move["card_index"], move["target_index"], move.get("upgrade_index")
+        before = turn.effects[i]
+        boundary = turn.advance(i, target, upgrade_index=upgrade)
+        step = turn.steps[-1]
+        if before.upgrade == "one" or before.needs_choice:
+            if upgrade is not None:
+                step.update(upgrade_index=upgrade, upgrade_source_id=turn.rules[upgrade]["card_source_id"])
+            step["wait_for"] = "choice"
+            boundary = "需手动选择升级目标" if before.upgrade == "one" else before.boundary
+        plan["model_steps"] = number
+        if boundary:
+            step.setdefault("wait_for", "effect")
+            plan["boundary"] = boundary
+            if number < len(moves) or sequence["finish"] == "end_turn":
+                plan["continuation_check"] = dict(first_unused=number + 1, reason=boundary)
+            return plan
+    if sequence["finish"] == "end_turn":
+        if issue := end_issue(turn):
+            return reject(len(moves) + 1, issue)
+        turn.steps.append(dict(action="end_turn"))
+        plan["finish"] = "end_turn"
+        if turn.tactics.get("回合末留手伤害"):
+            rows = turn.held_risks()
+            damage = sum(row["damage"] for row in rows)
+            incoming = sum(n or 0 for hp, n in zip(turn.health, turn.incoming) if hp)
+            plan["end_damage"] = dict(cards=rows, damage=damage, block=turn.block, incoming=incoming,
+                                      uncovered=max(0, damage-turn.block) if turn.block is not None else None,
+                                      total_uncovered=turn._pressure(turn.health) if turn.block is not None else None)
+        if turn.energy:
+            plan["note"] = f"模型选择保留 {turn.energy} 能量结束回合。"
+        if turn.block is not None and turn._pressure(turn.health) >= turn.hp:
+            plan["lethal_risk"] = True
+    else:
+        plan["boundary"] = "模型选择结算后再看"
+    return plan
+
+
+def simulate_turn(context, proposal):
+    """Offline comparator for the former program policy. Never publish or dispatch it."""
+    context = dict(context, offline_simulation=True)
     if proposal["action"] == "abstain":
         return None
     if context["tactics"].get("本回合出牌上限") == 1:
@@ -1597,7 +1729,30 @@ def build_turn(context, proposal):
     return plan
 
 
-def _after_upgrade(previous, steps, current):
+def _rebind(current, plan, used, slots, targets):
+    """Recheck only the adopted model suffix. The indices now refer to the fresh frame."""
+    moves = []
+    for step in plan["steps"][used:]:
+        if step["action"] == "end_turn":
+            break
+        if step.get("needs_choice"):
+            return None
+        slot, target = step["card_index"], step["target_index"]
+        if slot not in slots or target is not None and target not in targets:
+            return None
+        moves.append(dict(card_index=slots[slot], target_index=targets.get(target), upgrade_index=None))
+    sequence = dict(steps=moves, finish=plan["finish"])
+    checked = build_turn(current, sequence)
+    if checked.get("continuation_check") or checked["finish"] != plan["finish"]:
+        return None
+    for old, fresh in zip(plan["steps"][used:], checked["steps"], strict=True):
+        if any(old.get(k) != fresh.get(k) for k in ("cost", "energy_after", "energy_after_payment", "wait_for")):
+            return None
+    checked["rebound_sequence"] = sequence
+    return checked
+
+
+def _after_upgrade(previous, steps, current, plan):
     """Rebind a fully deterministic suffix only on an exact whole-hand match."""
     if (len(steps) < 3 or steps[-1]["action"] != "end_turn"
             or not steps[0].get("upgrade_all") or steps[0].get("target_index") is not None):
@@ -1625,6 +1780,8 @@ def _after_upgrade(previous, steps, current):
         available.remove(found)
     if available:
         return None
+    if plan.get("source") == "model":
+        return _rebind(current, plan, 1, mapping, {i: i for i in range(len(now["enemies"]))})
     for step in steps[1:-1]:
         slot = mapping.get(step.get("card_index"))
         target = step.get("target_index")
@@ -1659,7 +1816,7 @@ def remaining_turn(previous, plan, current):
             or before["turn"] != now["turn"] or before["scene"] != now["scene"]):
         return None
     if used == 1 and steps[0].get("upgrade_all") and not plan["boundary"]:
-        return _after_upgrade(previous, steps, current)
+        return _after_upgrade(previous, steps, current, plan)
     if not steps[-1].get("wait_for"):
         return None
     turn = _Turn(previous)
@@ -1690,6 +1847,9 @@ def remaining_turn(previous, plan, current):
     if enemies != now["enemies"]:
         return None
 
+    if plan.get("source") == "model":
+        return _rebind(current, plan, used, {i: k for k, i in enumerate(turn.left)},
+                       {i: k for k, i in enumerate(alive)})
     fresh = _Turn(current)
     for step in steps[used:]:
         i, target = step["card_index"], step["target_index"]
@@ -1716,6 +1876,8 @@ def remaining_turn(previous, plan, current):
 
 
 def wait_reason(plan, payload):
+    if plan.get("source") == "model":
+        return plan["boundary"]
     if plan.get("alternative"):
         card = payload["hand"][plan["steps"][-1]["card_index"]]
         return f'选「{card["name"]}」会{plan["boundary"]}'

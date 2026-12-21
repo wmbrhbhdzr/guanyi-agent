@@ -2,7 +2,9 @@
 
 from dataclasses import dataclass
 
+from ..analysis import sts2_experience
 from ..analysis.sts2 import Sts2AnalysisAdapter, proposal_summary
+from ..analysis.sts2_decision import end_damage_note
 from ..analysis.sts2_turn import turn_lines
 from ..core.errors import UnreadFrame, ValidationError
 from ..observation.contracts import adapter_for, extract_payload
@@ -117,6 +119,8 @@ def job_tip(job, *, continuous=False):
                 detail = plan["boundary"] + ("，结算后自动续算。" if continuous else "，请重新采集。")
             elif plan.get("note") or plan.get("order_check"):
                 detail += plan.get("note") or (proposal or {}).get("reason", "")
+        if unused := (plan or {}).get("continuation_check"):
+            detail = f"第 {unused['first_unused']} 步起未采用，{unused['reason']}。结算后重新决策。"
         info = (job.get("tactics") or {}).get("同场推测", {})
         if "未知原因" in info:
             detail += f'\n{info["未知原因"]}，痛殴伤害待核对。'
@@ -146,6 +150,8 @@ def job_tip(job, *, continuous=False):
                 pass
             except ValueError as exc:
                 hold, detail = "需要手动核对", str(exc)
+        if not hold and (end_note := end_damage_note(job.get("tactics") or {}, plan, compact=True)):
+            detail += "\n" + end_note
         if not hold and (plan or {}).get("exhaust_preview"):
             detail += "\n" + plan["exhaust_preview"]
         if not hold and (plan or {}).get("power_preview"):
@@ -219,6 +225,9 @@ class WindowAdvice:
         self.limited_turn = None
         self.observations.end_automatic()
 
+    def version_matches(self, backend):
+        return backend != "local" or not self.key or self.key[-2] == sts2_experience.VERSION
+
     def reading_hold(self, result, payload, *, allow_empty):
         """Only gaps that block this decision matter, not every recognition warning."""
         hold = self.adapter.automatic_hold(payload, allow_empty=allow_empty)
@@ -264,10 +273,10 @@ class WindowAdvice:
         key = (window["hwnd"], window["pid"], window["process"], context.get("run_id"),
                result.get("backend"), result.get("model"), backend,
                (result.get("battle_memory") or {}).get("battle_id"),
-               _position(payload, self.adapter))
+               sts2_experience.VERSION if backend == "local" else None, _position(payload, self.adapter))
         # A recommendation does not spend the allowance. Only a fresh hand
         # change with a visible cost or effect can indicate a play this turn.
-        scope = key[:-1] + (payload["turn"],)
+        scope = key[:-2] + (payload["turn"],)
         if continuous and self.limited_turn == scope:
             return "skip", Tip("等待下一回合", "昏眩限一张，手牌已变化。", position_label(payload))
         pending = None

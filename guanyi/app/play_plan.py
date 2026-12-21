@@ -1,7 +1,7 @@
 """Select a safe prefix of a checked STS2 decision, without acting on the game."""
 
 from ..analysis.sts2 import Sts2AnalysisAdapter
-from ..analysis.sts2_turn import _Turn
+from ..analysis.sts2_turn import _Turn, build_turn, end_issue
 from ..core.errors import UnreadFrame
 
 
@@ -22,34 +22,6 @@ def _choice_slots(job):
     return slots
 
 
-def _can_end(turn, explicit):
-    """Never treat a missing rule, an unknown price or a free card as depleted energy."""
-    if not any(turn.health) or turn.hp <= 0:
-        return False
-    if turn.steps and "昏眩" in turn.statuses and turn.tactics.get("本回合出牌上限") == 1:
-        return True
-    if explicit and turn.spare_energy_only():
-        return True
-    pressure = turn._pressure(turn.health)
-    for i in turn.left:
-        if turn.rules[i]["unplayable"]:
-            continue
-        cost = turn.cost(i)
-        if type(cost) is not int or cost < 0 or turn.cards[i].get("cost_marked") is False:
-            return False
-        if cost > turn.energy:
-            continue
-        if explicit and not turn.tactics.get("部分意图或攻击数字未知") and turn.empty_refund(i):
-            continue
-        # An approved sequence may deliberately avoid a needless random exhaust.
-        # A standalone end proposal cannot skip an unresolved or random play.
-        if (not explicit or not turn.surplus_block(i, pressure)
-                or (not turn.steps and not turn.effects[i].plain_block)
-                or turn.tactics.get("部分意图或攻击数字未知") or turn.unread_player):
-            return False
-    return True
-
-
 def manual_choice(job):
     """Explain an interactive step before consuming the only live frame."""
     steps = (job.get("turn_plan") or {}).get("steps") or [job.get("proposal") or {}]
@@ -64,23 +36,23 @@ def manual_choice(job):
             name = hand[i]["name"]
             upgrade = step.get("upgrade_index")
             if type(upgrade) is int and 0 <= upgrade < len(hand):
-                return pos, f'请手动出「{name}」并升级「{hand[upgrade]["name"]}」'
+                label = hand[upgrade]["name"]
+                original = f"（原第 {upgrade+1} 张）" if sum(c["name"] == label for c in hand) > 1 else ""
+                return pos, f'请手动出「{name}」并升级「{label}」{original}'
             return pos, f'请手动出「{name}」并完成选牌'
         if step.get("wait_for"):
             break
     return None
 
 
-def _play(turn, step, choices):
+def _play(turn, step, choices, *, verified=False):
     i, target = step.get("card_index"), step.get("target_index")
     if (type(i) is not int or i not in turn.left or "target_index" not in step
             or target is not None and type(target) is not int):
         raise ValueError("牌位或敌人序号不正确。")
     card, rule, effect = turn.cards[i], turn.rules[i], turn.effects[i]
-    if turn.empty_refund(i):
-        raise ValueError("本回合此前未消耗过牌，不能靠这张牌自身的消耗回能。")
     if (i in choices or step.get("needs_choice") or "upgrade_index" in step
-            or step.get("play_by_name") or step.get("wait_for") == "choice"
+            or (step.get("play_by_name") and not verified) or step.get("wait_for") == "choice"
             or effect.needs_choice or effect.upgrade == "one"):
         raise ValueError(f'「{card["name"]}」需要手动选牌。')
     loss = next((r["自损"] for r in turn.tactics.get("自损牌", []) if r["card_index"] == i), 0)
@@ -108,7 +80,9 @@ def _play(turn, step, choices):
     for key in ("cost", "hand_position", "energy_after", "energy_after_payment", "source_id"):
         if key in step and (type(step[key]) is not type(play.get(key)) or step[key] != play.get(key)):
             raise ValueError("建议的牌位、费用或结算与当前计划不符。")
-    if boundary or step.get("wait_for") or play.get("upgrade_all"):
+    if turn.hand_reordered and verified:
+        play["expected_card"] = {"name": card["name"], "upgraded": card["upgraded"]}
+    if boundary or step.get("wait_for") or (play.get("upgrade_all") and not verified):
         play.setdefault("wait_for", "effect")
     return play
 
@@ -144,7 +118,7 @@ def automatic_actions(job):
                 or not adapter.no_payable_cards(payload)):
             raise ValueError("无法确认已无可用手牌，请核对局面。")
         return [{"action": "end_turn", "require_unplayable": True}] if hand else [{"action": "end_turn"}]
-    if player.get("block") is None:
+    if player.get("block") is None and not adapter.no_payable_cards(payload):
         raise ValueError("玩家格挡未读清，请核对局面。")
     steps = plan.get("steps") if plan else [proposal]
     if not steps or not isinstance(steps, list) or not isinstance(steps[0], dict):
@@ -160,8 +134,13 @@ def automatic_actions(job):
     tactics = job.get("tactics") or adapter.tactics(payload, sources, rules)
     if tactics.get("allowed_actions") and steps[0].get("action") not in tactics["allowed_actions"]:
         raise ValueError("当前建议不符合行动限制。")
-    turn = _Turn(dict(visual_observation=payload, knowledge=sources, tactics=tactics,
-                      public_target_rules=rules))
+    context = dict(visual_observation=payload, knowledge=sources, tactics=tactics, public_target_rules=rules)
+    sequence = job.get("model_sequence") or {}
+    verified = plan.get("source") == "model" or "finish" in sequence
+    if verified:
+        if "finish" not in sequence or "steps" not in sequence or build_turn(context, sequence) != plan:
+            raise ValueError("采用的步骤或收尾与模型原序列不符，请重新分析。")
+    turn = _Turn(context)
     choices = _choice_slots(job)
     limited = plan.get("play_limit") == 1 or tactics.get("本回合出牌上限") == 1 or "昏眩" in turn.statuses
     actions = []
@@ -177,13 +156,18 @@ def automatic_actions(job):
     for pos, step in enumerate(steps):
         if isinstance(step, dict) and step.get("action") == "end_turn":
             if (pos == len(steps) - 1 and not plan.get("boundary") and step.get("card_index") is None
-                    and step.get("target_index") is None and _can_end(turn, explicit=True)):
-                append({"action": "end_turn"})
+                    and step.get("target_index") is None and not end_issue(turn)):
+                end = {"action": "end_turn"}
+                if not pos and hand and adapter.no_payable_cards(payload):
+                    end["require_unplayable"] = True
+                elif turn.hand_reordered or any(turn.cost(i) != hand[i]["cost"] for i in turn.left):
+                    end["expected_hand"] = [dict(c, cost=turn.cost(i)) for i, c in enumerate(turn.cards)]
+                append(end)
             break
         if not isinstance(step, dict) or step.get("action") != "play_card" or limited and actions:
             break
         try:
-            play = _play(turn, step, choices)
+            play = _play(turn, step, choices, verified=verified)
         except ValueError:
             if not actions:
                 raise
@@ -192,13 +176,8 @@ def automatic_actions(job):
         if play.get("wait_for"):
             break
         expected_alive = [hp > 0 for hp in turn.health]
-    else:
-        # Only after consuming the entire approved line. A rejected suffix or
-        # uncertain settlement must never become an implicit pass.
-        if not plan.get("boundary") and _can_end(turn, explicit=False):
-            append({"action": "end_turn"})
     if not actions:
         if steps[0].get("action") == "end_turn":
-            raise ValueError("仍有可用手牌或费用不明，无法自动结束回合。请手动判断。")
+            raise ValueError("未核实结束指令、费用或战斗状态，无法自动结束回合。")
         raise ValueError("当前没有可安全执行的操作，请核对局面。")
     return actions

@@ -33,7 +33,7 @@ API = "https://spire-codex.com/api"
 if __name__ == "__main__":
     sys.path.insert(0, ROOT)
 from guanyi.knowledge.sts2_cards import (CARD_FILE, CARD_SECTION, REVISION as PINNED_REVISION,
-                                        card_block, clean_text, verified_cards)
+                                        card_block, clean_text, trigger_notes, verified_cards)
 LANG = "zhs"
 UA = {"User-Agent": "GuanYi/0.1 (https://github.com/wmbrhbhdzr/guanyi-agent)",
       "Accept": "application/json"}
@@ -396,6 +396,7 @@ def power_block(power):
         "## 【%s】%s" % (name, rule_id),
         "",
         "- 效果：%s" % effect,
+        *trigger_notes(rule_id, effect),
         "- 来源：spire-codex `/api/powers?lang=%s`（id=%s）" % (LANG, power.get("id")),
         "",
     ])
