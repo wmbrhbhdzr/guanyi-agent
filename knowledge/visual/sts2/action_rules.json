@@ -320,5 +320,26 @@
     "target": "AllEnemies",
     "unplayable": false,
     "source": "https://spire-codex.com/api/cards?lang=zhs#HOWL_FROM_BEYOND"
+  },
+  {
+    "id": "TAUNT",
+    "name": "挑衅",
+    "target": "AnyEnemy",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#TAUNT"
+  },
+  {
+    "id": "FEEL_NO_PAIN",
+    "name": "无惧疼痛",
+    "target": "Self",
+    "unplayable": false,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#FEEL_NO_PAIN"
+  },
+  {
+    "id": "SPOILS_MAP",
+    "name": "藏宝图",
+    "target": "Self",
+    "unplayable": true,
+    "source": "https://spire-codex.com/api/cards?lang=zhs#SPOILS_MAP"
   }
 ]

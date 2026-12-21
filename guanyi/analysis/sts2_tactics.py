@@ -21,7 +21,10 @@ def _claims(proposal, pattern):
     """Catch explicit positive claims, not e.g. '无法继续出牌'."""
     for text in [proposal["reason"], *proposal["cautions"]]:
         for match in pattern.finditer(text):
-            if not _NEGATION.search(text[:match.start()]):
+            prefix = text[:match.start()]
+            if pattern is _PRESSURE and re.search(r"(?:无|没有|未见)可见的?$|(?:无需|不必)为$", prefix):
+                continue
+            if not _NEGATION.search(prefix):
                 return True
     return False
 
@@ -61,7 +64,8 @@ def payment_context(payload, rules):
             "费用提醒": "余量为零时不要假设还能支付其他牌。"}
 
 
-_RESERVE = re.compile(r"(?:保留|留出|剩余|还剩|仍有|还有)(?:了|着|足够的?|部分|一些|可用的?|多余的?|[1-9]\d*点?)?能量")
+_RESERVE = re.compile(r"(?:保留|留出|剩余(?!能量不足以?(?:再|继续|支付|打出|出牌))|还剩|仍有|还有)"
+                      r"(?:了|着|足够的?|部分|一些|可用的?|多余的?|[1-9]\d*点?)?能量")
 _FOLLOW_UP = re.compile(r"(?:为|给)后续(?:出牌|操作|打牌)?(?:保留|留下|留出|腾出)(?:选择|空间|余地)|"
                         r"(?:还可|还能|仍可|仍能|可以继续|可继续|继续)(?:以)?(?:出牌|打牌|打出|使用其他牌)")
 

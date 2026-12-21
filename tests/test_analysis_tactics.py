@@ -44,6 +44,8 @@ class TacticsTests(unittest.TestCase):
         result = self.check(reason="用尽当前能量，无法继续出牌。")
         self.assertTrue(result["ok"])
         self.assertIn("当前能量用尽", str(result["warnings"]))
+        self.assertTrue(self.check(reason="剩余能量不足再出牌。")["ok"])
+        self.assertFalse(self.check(reason="剩余能量不足再出牌，但仍有能量。")["ok"])
         self.p["hand"][0]["cost"] = 1  # confirmed discount, not the printed base cost
         self.assertTrue(self.check(reason="为后续出牌保留选择。")["ok"])
 

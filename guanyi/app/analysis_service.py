@@ -548,7 +548,7 @@ class AnalysisService:
                 elif metadata.get("program_reason"):
                     if not check.get("segment") and not check.get("trigger_note"):
                         summary += "\n程序说明：" + proposal["reason"]
-                    summary += "\n模型原理由见决策核对。"
+                    summary += "\n模型动作已完整采用，原理由及核对结果见「决策核对」。"
                 else:
                     summary += "\n模型理由：" + proposal["reason"]
             if trigger := check.get("trigger_note"):

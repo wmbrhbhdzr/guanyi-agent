@@ -11,7 +11,7 @@ from .sts2_tactics import effect_text, held_damage
 # Only project through known modifiers and passive effects. Unknown triggers
 # end the projection instead of assuming a value.
 _PLAYER = {"力量", "荆棘", "薪火之源", "敏捷", "易伤", "虚弱", "势不可当",
-           "好勇斗狠", "乱战", "临时力量", "缩小", "脆弱", "昏眩", "惊逃", "地狱狂徒"}
+           "好勇斗狠", "乱战", "临时力量", "缩小", "脆弱", "昏眩", "惊逃", "地狱狂徒", "无惧疼痛"}
 _TARGET = {"力量", "虚弱", "易伤", "难以杀灭", "领地意识", "人工制品", "覆甲", "失衡", "幻象",
            "爪牙", "逃脱大师", "顺走", "振翅", "寄生物", "缓慢", "横冲直撞"}
 
@@ -28,6 +28,7 @@ class Effect:
     exhausted_bonus: int = 0
     upgrade: str = ""
     plain_block: bool = False
+    retaliate: int = 0
     strength: int = 0
     dexterity: int = 0
     vulnerable: int = 0
@@ -47,6 +48,7 @@ class Effect:
     copy_gain: int = 0
     end_turn_attacks: int = 0
     on_draw_attack: bool = False
+    block_on_exhaust: int = 0
 
 
 def _effect(card, rule, text):
@@ -74,6 +76,9 @@ def _effect(card, rule, text):
     if ("类型 能力" in text and rule.get("target") == "Self"
             and line == HELLRAISER_EFFECT):
         return Effect(on_draw_attack=True)
+    if ("类型 能力" in text and rule.get("target") == "Self"
+            and (match := re.fullmatch(r"每当有一张牌被消耗时，获得(\d+)点格挡。", line))):
+        return Effect(block_on_exhaust=int(match[1]))
     # An end-of-turn power does not play a random card when deployed.
     if "类型 能力" in text and (match := re.fullmatch(
             r"在你的回合结束时，随机打出你手牌中的(\d+)张攻击牌攻击随机敌人。", line)):
@@ -113,6 +118,9 @@ def _effect(card, rule, text):
         return Effect(damage=int(match[1]), per_exhaust=int(match[2]))
     if rule.get("target") == "Self" and (match := re.fullmatch(r"获得(\d+)点格挡。升级你手牌中的(一张|所有)牌。", line)):
         return Effect(block=int(match[1]), upgrade="all" if match[2] == "所有" else "one")
+    if rule.get("target") == "Self" and (match := re.fullmatch(
+            r"获得(\d+)点格挡。你在这个回合每受到一次攻击，都会对攻击者造成(\d+)点伤害。", line)):
+        return Effect(block=int(match[1]), retaliate=int(match[2]))
     if rule.get("target") == "Self" and (match := re.fullmatch(
             r"获得(\d+)点格挡。如果你在本回合消耗过卡牌，则额外获得(\d+)点格挡。", line)):
         return Effect(block=int(match[1]), exhausted_bonus=int(match[2]), plain_block=True)
@@ -233,6 +241,9 @@ class _Turn:
         self.block = player.get("block")
         self.unread_player = player.get("statuses") is None
         self.statuses = _statuses(player)
+        self.block_on_exhaust = self.statuses.get("无惧疼痛", 0)
+        if "无惧疼痛" in self.statuses and (type(self.block_on_exhaust) is not int or self.block_on_exhaust <= 0):
+            self.block_on_exhaust = None
         self.random_block = "势不可当" in self.statuses
         self.known_statuses = {s["title"].removeprefix("【").split("】", 1)[0]
                                for s in context["knowledge"] if s["section"] == "机制 · 关键词与状态"}
@@ -350,7 +361,9 @@ class _Turn:
         if self.hp <= 0:
             return "自损后需核对生命"
         if self.player_needs_check():
-            return "玩家状态需核对"
+            return self.player_check_reason()
+        if effect.block_on_exhaust and self.block_on_exhaust is not None:
+            self.block_on_exhaust += effect.block_on_exhaust
         if effect.block:
             gain = self._block_gain(effect)
             if gain is None:
@@ -402,6 +415,13 @@ class _Turn:
             self.exhausted_in_segment = True
             if self.exhaust_count is not None:
                 self.exhaust_count += 1
+            if self.block_on_exhaust is None:
+                return "消耗触发无惧疼痛，需核对实际格挡"
+            if self.block_on_exhaust:
+                self.block += self.block_on_exhaust
+                if self.random_block:
+                    step["wait_for"] = "random"
+                    return "消耗获得格挡，触发随机攻击"
         if threshold := step.get("stun_threshold"):
             # Finish paying for the hit, but keep the live plan at this boundary.
             # Only a private projection can use the conditional interruption.
@@ -506,6 +526,12 @@ class _Turn:
 
     def player_needs_check(self):
         return self.unread_player or bool(set(self.statuses) - (_PLAYER & self.known_statuses))
+
+    def player_check_reason(self):
+        names = [name for name in self.statuses if name and (name not in _PLAYER or name not in self.known_statuses)]
+        if names:
+            return f"程序暂不能核对玩家状态「{'、'.join(names)}」的结算"
+        return "玩家状态需核对"
 
     def _known_triggers(self):
         if self.player_needs_check():
@@ -894,11 +920,13 @@ def turn_options(context):
     fixed, review = [], []
     for rule, effect in zip(turn.rules, effects):
         if rule["allowed_target_indices"] and not effect.random:
-            needs_check = uncertain or effect.boundary or effect.requires_exhaust or effect.upgrade == "one"
+            needs_check = (uncertain or effect.boundary or effect.requires_exhaust or effect.upgrade == "one"
+                           or effect.exhaust_self and (turn.block_on_exhaust is None or
+                                                       turn.block_on_exhaust and turn.random_block))
             (review if needs_check else fixed).append(rule["card_index"])
     options["分段决策"] = {"可确定效果的牌位": fixed, "需要核对的牌位": review}
     if uncertain:
-        options["分段决策"]["结算提示"] = "玩家状态未读全，出牌后需要新画面，finish 用 wait。"
+        options["分段决策"]["结算提示"] = turn.player_check_reason() + "，出牌后需要新画面，finish 用 wait。"
     p = context["visual_observation"]
     focus = context["tactics"]
     if "昏眩" in _statuses(p["player"]):
@@ -936,7 +964,13 @@ def decision_rules(context):
         elif effect.requires_exhaust:
             reason = "本回合此前有确定消耗才回能，否则出牌后需核对能量，finish 用 wait"
         elif uncertain and not reason:
-            reason = "玩家状态需核对"
+            reason = turn.player_check_reason()
+        elif effect.block_on_exhaust:
+            reason = f"部署能力可继续，本次不加格挡。此后每消耗一张牌加{effect.block_on_exhaust}格挡，付费和弃牌不触发"
+        elif not reason and effect.exhaust_self and turn.block_on_exhaust is None:
+            reason = "消耗触发无惧疼痛，格挡数值待核对，finish 用 wait"
+        elif not reason and effect.exhaust_self and turn.block_on_exhaust and turn.random_block:
+            reason = "消耗获得格挡后触发随机攻击，finish 用 wait"
         elif not reason and effect.damage and rule.get("target") == "AllEnemies":
             reason = "立即群攻。若预计所有可见敌人离场，需等新画面，finish 用 wait"
         elif effect.on_draw_attack:
@@ -948,6 +982,10 @@ def decision_rules(context):
         row = dict(rule, 当前费用=turn.cost(rule["card_index"]), 结算=reason or "确定，可继续")
         if effect.upgrade == "one":
             row["单张升级"] = True
+            row["首步可升级的原索引"] = [
+                j for j in turn.left if j != rule["card_index"] and turn.cards[j].get("upgraded") is False
+                and not turn.rules[j]["unplayable"] and turn.rules[j].get("card_source_id")
+                and turn.cards[j].get("cost_marked") is not False]
         if effect.discount:
             row["每打出一张攻击降费"] = 1
         rules.append(row)
@@ -1653,7 +1691,7 @@ def build_turn(context, sequence):
                                       uncovered=max(0, damage-turn.block) if turn.block is not None else None,
                                       total_uncovered=turn._pressure(turn.health) if turn.block is not None else None)
         if turn.energy:
-            plan["note"] = f"模型选择保留 {turn.energy} 能量结束回合。"
+            plan["note"] = f"模型选择结束回合，尚有 {turn.energy} 能量未用。"
         if turn.block is not None and turn._pressure(turn.health) >= turn.hp:
             plan["lethal_risk"] = True
     else:

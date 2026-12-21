@@ -9,24 +9,35 @@ import json
 from itertools import combinations
 from time import perf_counter
 
-from .sts2_turn import (_Turn, _statuses, projected_hp as _hp, project_moves as _trial,
-                        projection_facts as _facts)
+from .sts2_turn import (_Turn, _statuses, guard_line, move_issue, projected_hp as _hp,
+                        project_moves as _trial, projection_facts as _facts)
 
 
-# One principle per family. Bump the revision when matching or arithmetic changes.
+# Keep specific comparisons in the trace, but share the preference across
+# equivalent decisions. Only the selected principle can reach the model.
 PRINCIPLES = {
-    "易伤与有效伤害": "施加易伤后，后续打向同一目标的攻击才能获得增伤。比较相同费用下的实际扣血。",
-    "目标和过量伤害": "一张牌足以解决目标时，比较另一张牌打其他敌人或留出费用的收益。",
-    "回合末留手伤害": "比较同等失血下的输出。按收益和总费用选牌，手牌索引只标位置。",
-    "存活和防守": "比较整段结束时还会损失多少生命。击杀可减少来袭，随机收益不能算成确定减伤。",
-    "攻击降费": "从当前费用比较攻击降费前后的总支出，以及余下能量能否兼顾防守。",
-    "同费格挡和条件收益": "比较同费牌能挡住多少来袭。额外格挡要看本回合是否已有确定消耗。",
-    "持续增益和升级": "比较部署前后的当回合收益和持续收益，同时核对是否耽误击杀或防守。",
-    "能量与消耗": "付费不等于消耗卡牌。比较当下收益和保留资源的价值，可以留能量结束。",
-    "随机消耗与后续收益": "比较缩小随机范围的收益和失去关键牌的风险，结算前不能保证某张牌留在手里。",
-    "回合末随机攻击": "保留攻击牌是一个备选，随机出牌不能计入确定击杀或防守。",
+    "易伤与有效伤害": "若都打同一目标，比较先施加易伤能多扣多少血。",
+    "目标和过量伤害": "比较集火和转火后的剩余来袭，伤害够击倒时再看余费能否补防或打其他目标。",
+    "存活和防守": "比较击倒或格挡后还会失多少血，玩家倾向少失血并兼顾输出。",
+    "同费格挡和条件收益": "同费时先比较实际减伤，减伤相同再看额外收益。",
+    "持续增益和升级": "不耽误击杀和防守时，玩家倾向尽早部署持续增益，哪怕本回合不触发。",
+    "攻击降费": "从当前费用算总支出，比较降费后的输出和失血。",
+    "能量与消耗": "没有额外收益时，玩家倾向少操作，可以剩能量结束。",
+    "随机消耗与后续收益": "权衡缩小随机范围的收益和失去关键牌的风险。",
+    "回合末随机攻击": "可把攻击牌留到本回合末供随机触发，不能据此保证击杀或减伤。",
 }
-VERSION = "sts2-exp-7-" + sha256(json.dumps(PRINCIPLES, sort_keys=True).encode()).hexdigest()[:10]
+RULE_FAMILIES = {
+    "易伤与防守取舍": "存活和防守",
+    "回合末留手伤害": "存活和防守",
+    "无来袭时的格挡": "能量与消耗",
+    "单张升级与格挡": "同费格挡和条件收益",
+    "升级另一张武装": "同费格挡和条件收益",
+    "消耗触发格挡": "同费格挡和条件收益",
+    "余费与持续能力": "持续增益和升级",
+    "易伤与集中攻击": "目标和过量伤害",
+}
+# Bump the revision when matching or arithmetic changes.
+VERSION = "sts2-exp-12-" + sha256(json.dumps([PRINCIPLES, RULE_FAMILIES], sort_keys=True).encode()).hexdigest()[:10]
 
 
 def _label(turn, i):
@@ -40,17 +51,252 @@ def _available(turn, i):
 
 
 def _hit(rule, text, *, facts_only=False, **basis):
+    family = RULE_FAMILIES.get(rule, rule)
     message = {"本局联动": text}
     if not facts_only:
-        message["经验参考"] = PRINCIPLES[rule]
-    return dict(rule=rule, message=message, basis=basis)
+        message["经验参考"] = PRINCIPLES[family]
+    return dict(rule=rule, family=family, message=message, basis=basis)
+
+
+def _free_hit_and_area(t, slots):
+    live = [k for k, hp in enumerate(t.health) if hp]
+    if len(live) != 1:
+        return
+    k = live[0]
+    hits = [i for i in slots if t.effects[i].damage and not t.effects[i].loss and not t.effects[i].boundary]
+    for i in hits:
+        if t.cost(i) or not t.rules[i]["requires_enemy_target"]:
+            continue
+        for j in hits:
+            if t.rules[j]["target"] != "AllEnemies" or t.cost(j) != t.energy:
+                continue
+            line = _trial(t, (i, k), (j, None))
+            if not line or not line.health[k]:
+                continue
+            for other in hits:
+                if not t.cost(other) or not t.rules[other]["requires_enemy_target"]:
+                    continue
+                basic = _trial(t, (i, k), (other, k))
+                if basic and _hp(basic)[k] > _hp(line)[k]:
+                    return _facts(t, line), _facts(t, basic)
+
+
+def _idle_block(t, slots):
+    """Only ordinary block and retaliation, with no visible source of damage or payoff."""
+    if (not t.tactics.get("当前没有攻击意图") or t.tactics.get("回合末伤害待核对牌位")
+            or t.held_risks() or t.random_block or any("缓慢" in _statuses(e) for e in t.enemies)
+            or any(e.grants_random_block or e.upgrade or (e.boundary and not rule["unplayable"])
+                   for e, rule in zip(t.effects, t.rules))):
+        return
+    guards = [i for i in slots if (t.effects[i].plain_block or t.effects[i].retaliate)
+              and not t.effects[i].exhaust_self and _trial(t, (i, None))]
+    if not guards:
+        return
+    labels = "、".join(_label(t, i) for i in guards)
+    text = f"敌人不攻击，也无已知留手伤害。{labels}本回合可减少的失血为0。"
+    basis = dict(slots=guards, saved_hp=0, sources=[t.rules[i]["card_source_id"] for i in guards])
+    if any("减益" in (label or "") or "添加状态牌" in (label or "") for label in t.tactics.get("当前意图", [])):
+        text += "格挡不能阻止减益或塞牌。"
+        if comparison := _free_hit_and_area(t, slots):
+            area, basic = comparison
+            free, group = area["cards"]
+            text += (f"若用零费{_label(t, free)}，配{_label(t, group)}合计{sum(area['costs'])}费，"
+                     f"扣敌{sum(area['hp_loss'])}血，配{_label(t, basic['cards'][1])}则扣{sum(basic['hp_loss'])}血。")
+            basis.update(area=area, basic=basic)
+    if any(t.effects[i].retaliate for i in guards):
+        text += "没有受击就不触发反伤。"
+    return _hit("无来袭时的格挡", text, **basis)
+
+
+def _upgrade_preview(t, slot, target):
+    """Conditional on a manual selection. Never authorize a suffix across the choice."""
+    if (not _available(t, slot) or t.effects[slot].upgrade != "one" or t.effects[slot].boundary
+            or move_issue(t, dict(card_index=slot, target_index=None, upgrade_index=target))):
+        return
+    choice = t._branch()
+    if not choice.advance(slot, None, upgrade_index=target) and choice.cards[target].get("upgraded"):
+        return choice
+
+
+def _upgrade_another(t, slots):
+    upgrades = [i for i in slots if t.effects[i].upgrade == "one" and not t.effects[i].boundary]
+    barriers = [i for i in slots if t.effects[i].retaliate and not t.effects[i].boundary]
+    if len(upgrades) < 2 or not barriers or t.tactics.get("回合末伤害待核对牌位"):
+        return
+    hits = _incoming_hits(t)
+    if not hits:
+        return
+    for i, j in combinations(upgrades, 2):
+        future = _upgrade_preview(t, i, j)
+        if not future or future.effects[j].upgrade != "all":
+            continue
+        for b in barriers:
+            now = _upgrade_preview(t, i, b)
+            if not now or not now.effects[b].retaliate:
+                continue
+            later = _trial(future, (b, None))
+            direct = _trial(now, (b, None))
+            if (not later or not direct or later.energy != direct.energy or later.cost(j) <= later.energy
+                    or later._pressure(later.health) or direct._pressure(direct.health)):
+                continue
+            low, high = future.effects[b].retaliate * hits, now.effects[b].retaliate * hits
+            if any(hp and damage and hp <= now.effects[b].retaliate * (enemy.get("intent_hits") or 0)
+                   for enemy, hp, damage in zip(t.enemies, t.health, t.incoming)):
+                continue  # A death can interrupt the remaining hits.
+            text = (f"来袭{sum(n or 0 for n in t.incoming)}，共{hits}击。若先用{_label(t, i)}，"
+                    f"选另一张{_label(t, j)}升级（upgrade_index={j}），余{future.energy}费足够重看后打"
+                    f"{_label(t, b)}，合计{later.block}格挡、反伤{low}。改升屏障再用则{direct.block}挡、反伤{high}。"
+                    "两者都挡满。另一张武装若升级，本场再抽到可升级全手牌。已出牌不能再升级，手选后wait。")
+            return _hit("升级另一张武装", text, slot=i, other=j, barrier=b, hits=hits,
+                        conditional_other=dict(block=later.block, retaliation=low),
+                        conditional_barrier=dict(block=direct.block, retaliation=high))
+
+
+def _incoming_hits(t):
+    return sum(enemy.get("intent_hits") or 0 for enemy, damage in zip(t.enemies, t.incoming) if damage)
+
+
+def _single_upgrade(t, slots, attack, *prefix):
+    """Compare an explicit hypothetical choice only. A live plan must stop at selection."""
+    i, k = attack
+    if (not any(t.effects[u].upgrade == "one" for u in slots) or t.tactics.get("回合末伤害待核对牌位")
+            or t.cards[i].get("upgraded") is not False or not t.effects[i].damage
+            or t.effects[i].boundary or t.effects[i].loss or t.effects[i].block
+            or "缓慢" in _statuses(t.enemies[k])):
+        return
+    before = _trial(t, *prefix)
+    if not before or not before._pressure(before.health):
+        return
+    for u in before.left:
+        if before.effects[u].upgrade != "one":
+            continue
+        guard = next((g for g in slots if g in before.left and before.effects[g].plain_block
+                      and not before.effects[g].boundary and before.cost(g) == before.cost(u)), None)
+        if guard is None:
+            continue
+        defended = _trial(before, (guard, None), attack)
+        if not defended or not defended.health[k]:
+            continue
+        choice = _upgrade_preview(before, u, i)
+        if not choice:
+            continue
+        result = _trial(choice, attack)
+        if (not result or result.energy != defended.energy or choice.cost(i) != before.cost(i)
+                or choice.block != defended.block
+                or result.block != defended.block or choice._pressure(choice.health)
+                or result.hp != defended.hp or _hp(result)[k] >= _hp(defended)[k]):
+            continue
+        base, upgraded = _facts(t, defended), _facts(t, result)
+        lead = "若先用" + "、".join(_label(t, j) for j, _ in prefix) + "，" if prefix else ""
+        text = (f"来袭{t.incoming[k]}。{lead}{_label(t, u)}与{_label(t, guard)}都花{before.cost(u)}费，"
+                f"任选一张格挡就到{choice.block}，余{choice.energy}费。"
+                f"{_label(t, i)}打出需{choice.cost(i)}费，普通扣敌{base['hp_loss'][k]}血，"
+                f"若用{_label(t, u)}手动升级后再打，可扣{upgraded['hp_loss'][k]}血。"
+                f"若选升级，本段停在升级牌，upgrade_index={i}，finish用wait，重看后再决定攻击。")
+        upgraded["boundary"] = "假设手动升级完成后再攻击，需重新核对"
+        return _hit("单张升级与格挡", text, defended=base, upgrade_slot=u, upgrade_target=i,
+                    energy_at_choice=choice.energy, conditional_after_choice=upgraded)
+
+
+def _guard_tradeoff(t, line, k, basis):
+    """Compare only the last payment in a verified vulnerability example."""
+    last = line.steps[-1]
+    attack = basis.get("combined", basis["with_bonus"])
+    if (line.energy or not last["cost"] or not line.health[k] or not attack["uncovered"]
+            or t.tactics.get("回合末伤害待核对牌位")):
+        return
+    prefix = [(s["card_index"], s["target_index"]) for s in line.steps[:-1]]
+    for guard in line.left:
+        effect = t.effects[guard]
+        if not effect.plain_block or effect.boundary or t.cost(guard) != last["cost"]:
+            continue
+        defended = _trial(t, *prefix, (guard, None))
+        if not defended or defended.energy != line.energy:
+            continue
+        defense = _facts(t, defended)
+        saved = attack["uncovered"] - defense["uncovered"]
+        if saved <= 0 or not defense["hp_loss"][k]:
+            continue
+        common = "再用".join(_label(t, i) for i, _ in prefix)
+        extra = _label(t, last["card_index"])
+        text = (f"来袭{t.incoming[k]}，现有格挡{t.block}。若用{common}，余{last['cost']}费。"
+                f"易伤下追加{extra}，敌余{attack['hp_after'][k]}血，格挡{line.block}，预计失血{attack['uncovered']}。"
+                f"同费改用{_label(t, guard)}，敌余{defense['hp_after'][k]}血，格挡{defended.block}，"
+                f"预计失血{defense['uncovered']}。")
+        return _hit("易伤与防守取舍", text, **basis, defended=defense, saved_hp=saved,
+                    damage_given_up=attack["hp_loss"][k] - defense["hp_loss"][k])
+
+
+def _focus_attacker(t, slots, attacking):
+    """Compare concentrating two hits with splitting them across active attackers."""
+    if t.tactics.get("回合末伤害待核对牌位") or not t._pressure(t.health):
+        return
+    sources = [i for i in slots if t.effects[i].vulnerable and not t.effects[i].damage
+               and not t.effects[i].loss and not t.effects[i].boundary and t.rules[i]["requires_enemy_target"]]
+    hits = [i for i in slots if t.effects[i].damage and not t.effects[i].vulnerable
+            and not t.effects[i].loss and not t.effects[i].boundary and t.rules[i]["requires_enemy_target"]]
+    if not sources or len(hits) < 2:
+        return
+    for k in sorted(attacking, key=lambda k: -t.incoming[k]):
+        if t.vulnerable[k] or set(_statuses(t.enemies[k])) & {"人工制品", "振翅", "缓慢"}:
+            continue
+        for s in sources:
+            setup = _trial(t, (s, k))
+            if not setup or not setup.vulnerable[k]:
+                continue
+            for a, b in combinations(hits, 2):
+                if setup.cost(b) < setup.cost(a):
+                    a, b = b, a
+                focus = _trial(setup, (a, k), (b, k))
+                if not focus or focus.health[k] or not any(focus.health):
+                    continue
+                for other in attacking:
+                    if other == k:
+                        continue
+                    split = _trial(setup, (a, k), (b, other))
+                    if (not split or not split.health[other] or split.block != focus.block
+                            or split.energy != focus.energy
+                            or split._pressure(split.health) <= focus._pressure(focus.health)):
+                        continue
+                    result = _facts(t, focus)
+                    evidence = dict(target=k, focus=result, split=_facts(t, split))
+                    text = (f"敌人索引{k}有{t.health[k]}生命加格挡。{_label(t, s)}给它易伤后，"
+                            f"{_label(t, a)}打它仍剩{_hp(split)[k]}血，若{_label(t, b)}也打它可击倒。"
+                            f"三张合计{sum(result['costs'])}费，余{focus.energy}费，未挡{result['uncovered']}。"
+                            f"末击转打索引{other}则未挡{evidence['split']['uncovered']}。")
+                    if result["uncovered"]:
+                        text += _remaining_upgrade(t, focus, evidence)
+                    if evidence.get("conditional_upgrade", result)["uncovered"] < focus.hp:
+                        return _hit("易伤与集中攻击", text, **evidence)
+
+
+def _remaining_upgrade(t, focus, evidence):
+    """An upgrade in the remaining hand ends the segment, even with a unique target."""
+    for u in focus.left:
+        if focus.effects[u].upgrade != "one":
+            continue
+        targets = [j for j in focus.left if j != u and focus.cards[j].get("upgraded") is not True
+                   and not focus.rules[j]["unplayable"]]
+        if len(targets) != 1:
+            continue
+        j = targets[0]
+        choice = _upgrade_preview(focus, u, j)
+        if choice and choice.block > focus.block:
+            facts = _facts(t, choice)
+            facts.update(upgrade_target=j, boundary="需手动选择升级目标")
+            evidence["conditional_upgrade"] = facts
+            return (f"若余费用{_label(t, u)}，总格挡{choice.block}，未挡{facts['uncovered']}。"
+                    f"此时仅可升级{_label(t, j)}，upgrade_index={j}，手选后wait。")
+    return ""
 
 
 def _vulnerable(t, slots, alive, pressure):
     # Compare the same two objects against the same enemy. Ambiguous target
     # priorities and mixed modifiers make a generic ordering claim misleading.
     attacking = [k for k in alive if t.incoming[k]]
-    if len(alive) > 1 and len(attacking) != 1:
+    if len(attacking) > 1:
+        return _focus_attacker(t, slots, attacking)
+    if len(alive) > 1 and not attacking:
         return
     k = (attacking or alive)[0]
     if t.vulnerable[k] or set(_statuses(t.enemies[k])) & {"人工制品", "振翅", "缓慢"}:
@@ -105,7 +351,14 @@ def _vulnerable(t, slots, alive, pressure):
             continue
         three = _trial(t, (i, k), (j, k), (other, k))
         reverse = _trial(t, (i, k), (other, k), (j, k))
-        if not three or not reverse or not three.health[k] or three._pressure(three.health) >= three.hp:
+        if not three or not reverse or three._pressure(three.health) >= three.hp:
+            continue
+        if not three.health[k]:
+            if pressure and len(alive) == 1 and not reverse.health[k]:
+                paid = sum(step["cost"] for step in three.steps)
+                text += (f"若再用{_label(t, j)}和{_label(t, other)}，三张合计{paid}费，"
+                         f"预计扣敌{_hp(t)[k]}血，来袭目标离场，用 wait 等结算。")
+                return _hit("易伤与有效伤害", text, facts_only=True, **basis, combined=_facts(t, three))
             continue
         if (three.health != reverse.health or three.energy != reverse.energy or three.block != reverse.block
                 or after.health[k] - three.health[k] != boosted):
@@ -114,11 +367,18 @@ def _vulnerable(t, slots, alive, pressure):
         label += f"和{_label(t, other)}均"
         basis["combined"] = _facts(t, line)
         break
+    if pressure and len(alive) == 1 and all(result.health[k] for *_, result in candidates):
+        if comparison := _single_upgrade(t, slots, (j, k), (i, k)):
+            return comparison
+        if tradeoff := _guard_tradeoff(t, line, k, basis):
+            return tradeoff
     count = "三" if line is not after else "两"
     cost = sum(s["cost"] for s in line.steps)
     text += (f"同一目标有易伤时，{label}从{normal}伤变{boosted}伤。"
              f"这{count}张若都出，合计{cost}费，余{line.energy}费，"
              f"目标扣血{_hp(t)[k]-_hp(line)[k]}，剩{_hp(line)[k]}血。")
+    if not any(line.health):
+        return _hit("易伤与有效伤害", text + "若采用则用 wait 等结算。", facts_only=True, **basis)
     if line is not after:
         text += "三张均确定结算，无需等新画面。"
     if pressure:
@@ -171,6 +431,7 @@ def _overkill(t, slots, alive, pressure):
                     basis = dict(single=_facts(t, single), split=_facts(t, split))
                     if not any(split.health):
                         text += "若按此结算，可见目标可能全部离场，finish 用 wait。"
+                        return _hit("目标和过量伤害", text, facts_only=True, **basis)
                     elif single._pressure(single.health):
                         text += f"两张后余{split.energy}费，未覆盖来袭{split._pressure(split.health)}。"
                         # Compare spending the same energy on block when it actually reduces loss.
@@ -186,66 +447,172 @@ def _overkill(t, slots, alive, pressure):
                     return _hit("目标和过量伤害", text, **basis)
 
 
-def _held_damage(t, slots, pressure):
+def _damage_summary(t):
     rows = t.held_risks()
-    damage = sum(r["damage"] for r in rows)
-    labels = "、".join(dict.fromkeys(r["name"] for r in rows))
-    incoming = t.tactics.get("已知攻击意图合计", 0)
-    text = f"{labels}若留手，回合末受到{damage}点伤害。敌人攻击合计{incoming}，现有格挡{t.block}。"
-    basis = dict(held=rows, incoming=incoming, block=t.block, uncovered=pressure)
-    if pressure >= t.hp:
-        text += f"若局面不变，至少还需减免{pressure-t.hp+1}点才能存活。"
-    if t._known_triggers() and not t.tactics.get("回合末伤害待核对牌位"):
-        guards = [i for i in slots if t.effects[i].plain_block and not t.effects[i].boundary]
-        if guards:
-            first = _trial(t, (guards[0], None))
-            if first:
-                extra = first._pressure(first.health)
-                text += f"一张{t.cards[guards[0]]['name']}加至少{first.block-t.block}格挡，未覆盖伤害降至{extra}。"
-                basis["guard"] = _facts(t, first)
-                if not extra and len(guards) > 1:
-                    text += "再叠普通格挡不能进一步减少已知失血。"
-        attacks = [i for i in slots if t.effects[i].damage and not t.effects[i].loss
-                   and not t.effects[i].boundary and t.rules[i]["requires_enemy_target"]]
-        if len(t.enemies) == 1 and len(attacks) >= 2:
-            a, b = attacks[:2]
-            pair = _trial(t, (a, 0), (b, 0))
-            if pair:
-                text += (f"{_label(t, a)}与{_label(t, b)}合计扣血{_hp(t)[0]-_hp(pair)[0]}，"
-                         f"余{pair.energy}费。")
-                basis["attacks"] = _facts(t, pair)
-                if guards and any(pair.health):
-                    combined = _trial(t, (a, 0), (b, 0), (guards[0], None))
-                    if combined and not combined._pressure(combined.health):
-                        basis["combined"] = _facts(t, combined)
-                        text += (f"这两张攻击和一张{t.cards[guards[0]]['name']}合计"
-                                 f"{sum(step['cost'] for step in combined.steps)}费，预计不失血。")
-    return _hit("回合末留手伤害", text, **basis)
+    incoming = sum(n or 0 for n in t.incoming)
+    if rows:
+        labels = "、".join(dict.fromkeys(r["name"] for r in rows))
+        damage = sum(r["damage"] for r in rows)
+        return f"{labels}留手时回合末共造成{damage}点伤害，敌人攻击{incoming}，现有格挡{t.block}。"
+    return f"可见来袭{incoming}，现有格挡{t.block}，生命{t.hp}。"
 
 
-def _defense(t, slots, pressure, *, urgent=False):
-    if not pressure:
+def _exhaust_defense(t, slots):
+    """Isolate the extra block by swapping deployment and a certain self-exhaust."""
+    powers = [i for i in slots if t.effects[i].block_on_exhaust]
+    if not powers or t.tactics.get("回合末伤害待核对牌位"):
         return
+    guards = [i for i in slots if t.effects[i].plain_block and not t.effects[i].boundary
+              and not t.effects[i].exhaust_self]
+    for x in slots:
+        e = t.effects[x]
+        if not e.exhaust_self or e.boundary or e.loss or e.requires_exhaust or e.damage:
+            continue
+        for p in powers:
+            for target in t.rules[x]["allowed_target_indices"]:
+                before = _trial(t, (x, target), (p, None))
+                after = _trial(t, (p, None), (x, target))
+                if (not before or not after or before.energy != after.energy or before.health != after.health
+                        or after.block - before.block != t.effects[p].block_on_exhaust):
+                    continue
+                # The target is just a witness. Do not suggest a target based on hand/enemy order.
+                base, line = before, after
+                for g in guards:
+                    direct = _trial(before, (g, None))
+                    combined = _trial(after, (g, None))
+                    if (direct and combined and direct.energy == combined.energy
+                            and combined._pressure(combined.health) < line._pressure(line.health)):
+                        base, line = direct, combined
+                gain = base._pressure(base.health) - line._pressure(line.health)
+                if gain <= 0 or line._pressure(line.health) >= line.hp:
+                    continue
+                facts = _facts(t, line)
+                text = (_damage_summary(t) + f"若先部署{_label(t, p)}，"
+                        f"{_label(t, x)}消耗自身时多得{after.block-before.block}格挡。")
+                if line is not after:
+                    text += f"再配{_label(t, line.steps[-1]['card_index'])}，"
+                text += (f"合计{sum(facts['costs'])}费，格挡{line.block}，预计失血{facts['uncovered']}，"
+                         f"比先消耗后部署少掉{gain}血。")
+                basis = dict(activated=facts, late=_facts(t, base), saved_hp=gain)
+                if t.held_risks():
+                    basis["held"] = t.held_risks()
+                attacks = [i for i in slots if t.rules[i]["requires_enemy_target"] and t.effects[i].damage
+                           and not t.effects[i].boundary and not t.effects[i].loss]
+                if len(attacks) == 2:
+                    k = min((k for k, hp in enumerate(t.health) if hp), key=t.health.__getitem__)
+                    a, b = attacks
+                    pair = _trial(t, (a, k), (b, k))
+                    if pair and pair.health[k]:
+                        basis["pair"] = _facts(t, pair)
+                        text += (f"{_label(t, a)}和{_label(t, b)}单独合击"
+                                 f"敌人索引{k}后仍剩{_hp(pair)[k]}血。")
+                return _hit("消耗触发格挡", text, **basis)
+
+
+def _spare_power(t, slots, base):
+    """Compare deploying a known ability without spending the defensive budget."""
+    powers = [i for i in slots if "类型 能力" in t.texts.get(t.rules[i].get("card_source_id"), "")]
+    if not powers or t.tactics.get("费用不明的牌位") or t.tactics.get("回合末伤害待核对牌位"):
+        return
+    if base._pressure(base.health) >= base.hp:
+        return
+    # An unverified upgrade or missing rule can exclude a payable card from
+    # the comparison. That does not prove the energy is spare.
+    if any(j not in slots and not base.rules[j]["unplayable"]
+           and (type(base.cost(j)) is not int or base.cost(j) <= base.energy) for j in base.left):
+        return
+    for i in powers:
+        effect = base.effects[i]
+        if effect.boundary or effect.loss or effect.end_turn_attacks:
+            continue
+        both = _trial(base, (i, None))
+        if (not both or both.block != base.block or both.hp != base.hp
+                or both._pressure(both.health) != base._pressure(base.health)):
+            continue
+        # Extra defense or an immediate attack may compete for this energy.
+        alternatives = [j for j in slots if j in base.left and j != i and base.cost(j) <= base.energy]
+        if any(base.effects[j].boundary or base.effects[j].upgrade or base.effects[j].needs_choice
+               for j in alternatives):
+            continue
+        if sum(base.cost(j) for j in alternatives if base.effects[j].damage or
+               (base.effects[j].block and base._pressure(base.health))) > both.energy:
+            continue
+        label = _label(base, i)
+        text = f"{label}花{base.cost(i)}费，部署本身不加格挡。"
+        if effect.block_on_exhaust:
+            text += f"本场此后每消耗一张牌获得{effect.block_on_exhaust}格挡。"
+        if base.steps:
+            text = f"此时余{base.energy}费，" + text
+        elif not alternatives:
+            loss = both._pressure(both.health)
+            result = f"都还差{loss}点格挡，预计失血{loss}" if loss else "都预计不失血"
+            text += f"这是唯一可打的牌，部署和直接结束{result}。"
+        return text, _facts(t, both)
+
+
+def _held_attacks(t, slots, guard, basis):
+    """One optional damage comparison, with the same block as the example."""
+    if len(t.enemies) != 1:
+        return ""
+    attacks = [i for i in slots if t.effects[i].damage and not t.effects[i].loss
+               and not t.effects[i].boundary and t.rules[i]["requires_enemy_target"]]
+    if len(attacks) < 2:
+        return ""
+    a, b = attacks[:2]
+    pair = _trial(t, (a, 0), (b, 0))
+    if not pair:
+        return ""
+    basis["attacks"] = _facts(t, pair)
+    text = f"{_label(t, a)}与{_label(t, b)}合计扣血{_hp(t)[0]-_hp(pair)[0]}，余{pair.energy}费。"
+    if guard.steps and any(pair.health):
+        combined = _trial(pair, *((s["card_index"], None) for s in guard.steps))
+        if combined and not combined._pressure(combined.health):
+            basis["combined"] = _facts(t, combined)
+            text += f"配上述格挡共{t.energy-combined.energy}费，预计不失血。"
+    return text
+
+
+def _defense(t, slots, pressure):
+    """Compare the same block budget against attacks and end-of-turn damage."""
+    held = t.held_risks()
+    urgent = pressure >= t.hp
     guards = [i for i in slots if t.effects[i].block and not t.effects[i].loss]
-    if not urgent and (not guards or len(slots) < 2):
-        return
-    text = f"可见来袭{sum(x or 0 for x in t.incoming)}，现有格挡{t.block}，生命{t.hp}。"
-    if urgent:
-        text += f"若来袭不变，至少还需减免{pressure-t.hp+1}点才能存活。"
+    text = _damage_summary(t)
     evidence = dict(hp=t.hp, incoming=t.incoming, block=t.block, uncovered=pressure)
+    if held:
+        evidence.update(held=held, incoming=sum(n or 0 for n in t.incoming))
+    if urgent:
+        text += f"若局面不变，至少还需减免{pressure-t.hp+1}点才能存活。"
     if t.player_needs_check():
-        text += "玩家状态未读全，本段若出牌只能列一步，等新画面再决定后续。"
-    if t._known_triggers() and t.dexterity is not None:
-        known = [i for i in guards if t.effects[i].plain_block]
-        if known:
-            pair = [(i, None) for i in known[:2]]
-            line = _trial(t, *pair) or _trial(t, pair[0])
-            if line:
-                evidence["example"] = _facts(t, line)
-                labels = "、".join(_label(t, s["card_index"]) for s in line.steps)
-                text += f"{labels}可增加至少{line.block-t.block}格挡，按下限仍有{line._pressure(line.health)}点未覆盖。"
+        text += t.player_check_reason() + "，本段若出牌只能列一步，等新画面再决定后续。"
+    if (t._known_triggers() and t.dexterity is not None and t.tactics.get("本回合出牌上限") != 1
+            and not t.tactics.get("回合末伤害待核对牌位")):
+        # Stop as soon as known damage is covered. Reuse this projection so
+        # that a point of energy cannot be promised to both a guard and a power.
+        line = guard_line(t, depth=2)
+        if line.steps:
+            evidence["guard" if held else "example"] = _facts(t, line)
+            labels = "、".join(_label(t, s["card_index"]) for s in line.steps)
+            text += f"{labels}可增加至少{line.block-t.block}格挡，"
+            remaining = line._pressure(line.health)
+            if remaining:
+                text += f"按下限还差{remaining}点。"
+            else:
+                text += "已挡满。"
+                if any(i in slots and line.effects[i].plain_block and not line.effects[i].boundary
+                       and line.cost(i) <= line.energy for i in line.left):
+                    text += "再叠普通格挡可减少的失血为0。"
+        elif held and not pressure:
+            text += "现有格挡已足够。"
+        if not urgent and (power := _spare_power(t, slots, line)):
+            note, evidence["with_power"] = power
+            return _hit("余费与持续能力", text + note, **evidence)
+        if held and not urgent:
+            text += _held_attacks(t, slots, line, evidence)
     elif guards:
         text += "无法确认最终格挡。"
+    if not held and not urgent and (not pressure or not guards or len(slots) < 2):
+        return
     if urgent and guards:
         printed = [i for i in guards if not t.effects[i].boundary and not t.effects[i].needs_choice]
         full = next((i for i in slots if t.effects[i].damage and not t.effects[i].block
@@ -257,12 +624,14 @@ def _defense(t, slots, pressure, *, urgent=False):
             evidence["payment"] = dict(slot=full, cost=t.cost(full), energy_after_payment=0)
         if printed:
             guard = max(printed, key=lambda i: (bool(t.effects[i].upgrade), t.effects[i].block))
-            e = t.effects[guard]
-            label = "并升级全手牌" if e.upgrade == "all" else ""
-            text += f"{_label(t, guard)}花{t.cost(guard)}费，牌面加{e.block}格挡{label}。"
-            evidence["printed_guard"] = dict(slot=guard, cost=t.cost(guard), printed=e.block,
-                                               source=t.rules[guard]["card_source_id"])
-    return _hit("存活和防守", text, **evidence)
+            example = evidence.get("guard") or evidence.get("example")
+            if not example or guard not in example["cards"]:
+                e = t.effects[guard]
+                label = "并升级全手牌" if e.upgrade == "all" else ""
+                text += f"{_label(t, guard)}花{t.cost(guard)}费，牌面加{e.block}格挡{label}。"
+                evidence["printed_guard"] = dict(slot=guard, cost=t.cost(guard), printed=e.block,
+                                                   source=t.rules[guard]["card_source_id"])
+    return _hit("回合末留手伤害" if held else "存活和防守", text, **evidence)
 
 
 def _block(t, slots, pressure):
@@ -290,10 +659,19 @@ def _block(t, slots, pressure):
                     text += f"若{_label(t, n)}先消耗自身，{_label(t, bonus)}可挡{follow.block-setup.block}。"
                     basis["after_exhaust"] = _facts(t, follow)
                     break
+            if "after_exhaust" not in basis:
+                risk = next((n for n in slots if t.effects[n].random_exhaust
+                             and t.cost(n)+t.cost(bonus) <= t.energy), None)
+                if risk is not None:
+                    text += f"{_label(t, risk)}会随机消耗手牌，不能保证随后还能打出{_label(t, bonus)}。"
+                    basis["random_slot"] = risk
         return _hit("同费格挡和条件收益", text, **basis)
 
 
 def _discount(t, slots, alive, pressure):
+    held = t.held_risks()
+    if held and (not pressure or t.tactics.get("回合末伤害待核对牌位")):
+        return
     for i, effect in enumerate(t.effects):
         if (not effect.discount or type(t.cost(i)) is not int or not t.cost(i)
                 or t.rules[i]["target"] != "AllEnemies" or t.cards[i].get("upgraded") is None):
@@ -317,6 +695,20 @@ def _discount(t, slots, alive, pressure):
             while moves:
                 combined = _trial(t, *moves, (i, None))
                 if combined:
+                    if held:
+                        # Displace the held-damage hint only when the discount also
+                        # removes an attack, without borrowing energy from defense.
+                        if (not direct or combined.energy < direct.energy or not t.incoming[k]
+                                or not direct.health[k] or combined.health[k]
+                                or combined._pressure(combined.health) >= direct._pressure(direct.health)):
+                            break
+                        first = "、".join(_label(t, j) for j, _ in moves)
+                        text = (_damage_summary(t) + f"单用{_label(t, i)}花{prices[0]}费，"
+                                f"预计失血{direct._pressure(direct.health)}。若先用{first}打敌人索引{k}，"
+                                f"{_label(t, i)}降至{prices[-1]}费，合计{t.energy-combined.energy}费，"
+                                f"可击倒该攻击者，预计失血{combined._pressure(combined.health)}。")
+                        return _hit("攻击降费", text, prices=prices, held=held, example=_facts(t, combined),
+                                    direct=_facts(t, direct))
                     paid = sum(step["cost"] for step in combined.steps[:-1])
                     text = (f"{_label(t, i)}当前{prices[0]}费。若先支付{paid}费打出{len(moves)}张攻击，"
                             f"费用降至{prices[-1]}，合计{paid+prices[-1]}费，余{combined.energy}费。")
@@ -326,6 +718,37 @@ def _discount(t, slots, alive, pressure):
                                 direct=_facts(t, direct) if direct else None)
                 moves.pop()
                 prices.pop()
+
+
+def _upgraded_block_and_hits(t, setup, i):
+    """Describe a payable mix of block and damage after a mass upgrade, without choosing a target."""
+    attackers = [k for k, n in enumerate(t.incoming) if n and t.health[k]]
+    if len(attackers) < 2 or any(_statuses(t.enemies[k]) for k in attackers):
+        return
+    hits = [j for j in setup.left if setup.rules[j]["requires_enemy_target"]
+            and setup.effects[j].damage and not setup.effects[j].boundary and not setup.effects[j].loss
+            and not setup.effects[j].discount and not setup.effects[j].vulnerable]
+    for g in setup.left:
+        e = setup.effects[g]
+        if (not e.vulnerable or not e.block or e.damage or e.boundary or e.loss or not setup.cards[g].get("upgraded")
+                or not setup.rules[g]["requires_enemy_target"]):
+            continue
+        for a, b in combinations(hits, 2):
+            if setup.cost(a) and setup.cost(b):
+                continue
+            rows = []
+            for k in attackers:
+                together = _trial(setup, (g, k), (a, k), (b, k))
+                if not together or together._pressure(together.health) or together.health[k]:
+                    break
+                rows.append(_facts(t, together))
+            if len(rows) != len(attackers):
+                continue
+            text = (f"若用{_label(t, i)}，余{setup.energy}费。升级后的{_label(setup, g)}给易伤，"
+                    f"总格挡{rows[0]['block_gain']+t.block}。{_label(setup, a)}和{_label(setup, b)}分别"
+                    f"{setup.cost(a)}费和{setup.cost(b)}费。四张合计{sum(rows[0]['costs'])}费。"
+                    f"易伤和两击集中在同一名攻击者可击倒它，目标原索引{attackers}任选其一。")
+            return _hit("持续增益和升级", text, facts_only=True, targets=attackers, examples=rows)
 
 
 def _power_kill(t, slots, i):
@@ -341,6 +764,8 @@ def _power_kill(t, slots, i):
                 continue
             with_power = _trial(t, (i, None), *strikes)
             if with_power and not with_power.health[k]:
+                if not t.incoming[k] and with_power._pressure(with_power.health):
+                    continue
                 text = (f"{_label(t, a)}和{_label(t, b)}打敌人索引{k}后仍有{_hp(without)[k]}生命。"
                         f"若先用{_label(t, i)}，这两击可击倒该目标，余{with_power.energy}费。")
                 return _hit("持续增益和升级", text, direct=_facts(t, without), setup=_facts(t, with_power))
@@ -386,9 +811,9 @@ def _upgrade_tradeoff(t, slots, pressure):
                         continue
                     text = (f"已知来袭合计{sum(x or 0 for x in t.incoming)}。若{_label(t, i)}升级手牌再用"
                             f"{_label(setup, j)}，格挡至少{defended.block}，余{defended.energy}费。"
-                            f"同费的{_label(defended, k)}只提供后续抽牌时的能力，本次不抽牌、不攻击；"
+                            f"同费的{_label(defended, k)}仅在后续抽到相应攻击时触发，本次不抽牌、不攻击。"
                             f"{_label(defended, a)}本次扣血{loss}。")
-                    return _hit("持续增益和升级", text, after_block=_facts(t, defended),
+                    return _hit("持续增益和升级", text, facts_only=True, after_block=_facts(t, defended),
                                 future_trigger=_facts(t, power), direct_hit=_facts(t, attack))
 
 
@@ -402,6 +827,9 @@ def _power(t, slots, pressure):
         setup = _trial(t, (i, None))
         if not setup or setup._pressure(setup.health) >= setup.hp:
             continue
+        if effect.upgrade == "all" and pressure:
+            if comparison := _upgraded_block_and_hits(t, setup, i):
+                return comparison
         if effect.strength or effect.upgrade == "all":
             if kill := _power_kill(t, slots, i):
                 return kill
@@ -422,6 +850,18 @@ def _power(t, slots, pressure):
             if not direct or not line or not any(direct.health):
                 continue
             if pressure:
+                for b in slots if effect.upgrade == "all" else ():
+                    if not t.effects[b].retaliate or t.effects[b].boundary:
+                        continue
+                    barrier = _trial(t, (b, None))
+                    if (barrier and barrier.energy == line.energy and not barrier._pressure(barrier.health)
+                            and not line._pressure(line.health) and (hits := _incoming_hits(t))):
+                        reflected = hits * t.effects[b].retaliate
+                        text = (f"来袭{sum(x or 0 for x in t.incoming)}。{_label(t, i)}配{_label(setup, j)}"
+                                f"共{line.block}格挡。单用{_label(t, b)}也有{barrier.block}格挡，"
+                                f"同样挡满，若受击{hits}次还可反伤{reflected}。")
+                        return _hit("同费格挡和条件收益", text, facts_only=True, setup=_facts(t, line),
+                                    barrier=_facts(t, barrier), retaliation=reflected)
                 low, high = direct.block-t.block, line.block-setup.block
                 label = "格挡下限"
             else:
@@ -487,6 +927,10 @@ def _random(t, slots, pressure):
                 continue
             other = t.effects[j]
             if (other.exhausted_bonus and pressure) or other.per_exhaust:
+                if len(t.left) == 2:
+                    return _hit("随机消耗与后续收益",
+                                f"{_label(t, i)}随机消耗时手中只剩{_label(t, j)}，不能预先计入后者收益。",
+                                facts_only=True, random_slot=i, payoff_slot=j, boundary=e.boundary)
                 return _hit("随机消耗与后续收益",
                             f"{_label(t, i)}会随机消耗手牌。{_label(t, j)}可能因消耗获益，也可能被消耗，结算后再核对。",
                             random_slot=i, payoff_slot=j, boundary=e.boundary)
@@ -518,40 +962,52 @@ def _match(t):
     if clear := _area_clear(t, slots, alive):
         return clear
     pressure = t._pressure(t.health)
-    if t.held_risks():
-        return _held_damage(t, slots, pressure)
     if pressure >= t.hp:
         # Unknown status values still allow a comparison of visible intent and HP.
-        return _defense(t, slots, pressure, urgent=True)
+        return _defense(t, slots, pressure)
     if not t._known_triggers() or t.tactics.get("本回合出牌上限") == 1:
-        return
+        return _defense(t, slots, pressure) if t.held_risks() else None
     # Rank topics, never actions. Avoid using an order comparison for a target
     # that a single attack could remove, or suggesting an unverified random line.
-    if single := _random_hit(t, slots, alive):
-        return single
-    if single := _overkill(t, slots, alive, pressure):
-        return single
+    if not t.held_risks():
+        if single := _random_hit(t, slots, alive) or _overkill(t, slots, alive, pressure):
+            return single
+    if pressure and (combo := _exhaust_defense(t, slots)):
+        return combo
+    if t.held_risks():
+        return _discount(t, slots, alive, pressure) or _defense(t, slots, pressure)
     if end_power := _end_power(t, slots, pressure):
         return end_power
     if pressure:
+        if upgrade := _upgrade_another(t, slots):
+            return upgrade
         if block := _block(t, slots, pressure):
             return block
         if power := _upgrade_tradeoff(t, slots, pressure) or _power(t, slots, pressure):
             return power
     if bonus := _vulnerable(t, slots, alive, pressure):
         return bonus
+    if pressure and len(alive) == 1 and any(t.effects[i].upgrade == "one" for i in slots):
+        k = alive[0]
+        hits = [i for i in slots if t.rules[i]["requires_enemy_target"] and t.effects[i].damage
+                and not t.effects[i].boundary and not t.effects[i].loss]
+        if hits:
+            i = max(hits, key=lambda n: t.damage(t.effects[n], k))
+            if comparison := _single_upgrade(t, slots, (i, k)):
+                return comparison
     if discount := _discount(t, slots, alive, pressure):
         return discount
     if not pressure and (power := _power(t, slots, pressure)):
         return power
-    return _random(t, slots, pressure) or _resources(t, slots) or _defense(t, slots, pressure)
+    return (_random(t, slots, pressure) or _resources(t, slots) or _defense(t, slots, pressure)
+            or _idle_block(t, slots))
 
 
 def for_request(context):
     """Never modify the evidence, tactics, schema, or the context used for validation."""
     started = perf_counter()
     hit = _match(_Turn(context))
-    trace = dict(version=VERSION, rule=None, message={}, basis={})
+    trace = dict(version=VERSION, rule=None, family=None, message={}, basis={})
     if hit:
         trace.update(hit)
     trace["elapsed_ms"] = round((perf_counter()-started)*1000, 3)

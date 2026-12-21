@@ -197,7 +197,7 @@ def _segment_errors(text, facts, payload):
         if all(facts["hp_after"]):
             return ["本段结算后仍有生命，无法证实击杀"]
         return ["击杀对象和额外结论请以本段逐目标估算为准"]
-    if re.search(r"\d|翻倍|必定|保证|确保|回能|恢复能量|获得能量|保留能量", text):
+    if re.search(r"\d|翻倍|必定|保证|确保|回能|恢复能量|获得能量|保留能量|剩余能量保留", text):
         return ["原话中的数值或结算结论未逐项核实"]
     return []
 
@@ -215,6 +215,12 @@ def replan_feedback(context, sequence, rejection):
     detail = f"手牌索引{slot}" if type(slot) is int else "手牌索引不合法"
     if type(target) is int:
         detail += f"，敌人索引{target}"
+    if rejection["code"] == "upgrade":
+        upgrade = move.get("upgrade_index")
+        detail += f"，升级目标索引{upgrade}" if type(upgrade) is int else "，升级目标无效"
+        used = [s["card_index"] for s in sequence["steps"][:number-1]]
+        if type(upgrade) is int and upgrade in used:
+            detail += f"在上次方案第{used.index(upgrade)+1}步已经打出，离手后不能升级"
     problem = f"上次第{number}步（{detail}）未通过，{rejection['reason']}。"
     budget = f"原局面有{turn.energy}能量。"
     if count := turn.tactics.get("按当前费用最多可打张数"):
@@ -276,6 +282,45 @@ def _false_trigger(text, plan, deployed):
     return False
 
 
+def _claims_block_stops_debuff(text):
+    """A positive block claim about a debuff, not damage in a mixed intent."""
+    for clause in re.split(r"[，,。；;！]", text):
+        if re.search(r"不能|无法|不会|不可|无需|不必|并非|不靠|不应|没有|未能|不防|不挡|若|如果", clause):
+            continue
+        if re.search(r"(?:防御|格挡)(?:牌|值)?(?:来|以|可以|能|可|用于|用来)?"
+                     r"(?:应对|阻止|抵消|防止|抵挡|挡住|防住|避免|免受|抵御|防)"
+                     r"(?:敌人|敌方)?的?(?:(?:卡牌)?减益|添加状态牌|塞牌)(?!后|造成|带来|附带|伤害|的伤害)", clause):
+            return True
+    return False
+
+
+def _unverified_retain(context, plan, text):
+    """Only check a named, unplayed card at an explicit pass, never a mid-turn hold."""
+    if plan["finish"] != "end_turn" or not re.search("保留|留到|留给|留至", text):
+        return
+    payload = context["visual_observation"]
+    sources = {s["id"]: s.get("text", "") for s in context["knowledge"]}
+    played = {s["card_index"] for s in plan["steps"] if s["action"] == "play_card"}
+    rules = context["public_target_rules"]
+    if (payload["player"].get("statuses") is None
+            or any("保留" in s.get("text", "") for s in context["knowledge"]
+                   if s.get("section") == "机制 · 关键词与状态")
+            or any("保留" in sources.get(rules[i].get("card_source_id"), "") for i in played)):
+        return
+    text = re.sub(r"""[\s“”‘’「」【】"']""", "", text)
+    for i, card in enumerate(payload["hand"]):
+        name = card.get("name")
+        source = sources.get(rules[i].get("card_source_id"))
+        if (i in played or not name or not source or "保留" in source
+                or "保留" in (card.get("keywords") or [])):
+            continue
+        label = re.escape(name.rstrip("+＋")) + r"[+＋]?"
+        if re.search(rf"(?:^|[，,。；;])(?:并|同时|再)?(?:保留(?:[一二两三四五1-5]张)?{label}"
+                     rf"(?=$|[，,。；;！]|供后续|以备|待下|到下|用于下|下回合)|(?:把|将)?"
+                     rf"{label}留(?:到|给|至)下回合)", text):
+            return f"没有「{name}」跨回合保留的依据，普通未打手牌在回合末弃掉。"
+
+
 def check_sequence(adapter, context, sequence):
     payload = context["visual_observation"]
     candidate = _opener(sequence, context)
@@ -309,11 +354,18 @@ def check_sequence(adapter, context, sequence):
     extra = {}
     proposal = candidate
     text = candidate["reason"]
+    if plan and (note := _unverified_retain(context, plan, text)):
+        reason["errors"].append(note)
+        check["trigger_note"] = note
+    if plan and _claims_block_stops_debuff(text):
+        note = "格挡能吸收伤害，不能阻止减益或添加状态牌。"
+        reason["errors"].append(note)
+        check["trigger_note"] = check.get("trigger_note", "") + note
     if plan and context["tactics"].get("抽牌时触发的能力牌位"):
         powers = context["tactics"]["抽牌时触发的能力牌位"]
         deployed = any(step.get("card_index") in powers for step in plan["steps"])
         if deployed:
-            check["trigger_note"] = HELLRAISER_NOTE
+            check["trigger_note"] = check.get("trigger_note", "") + HELLRAISER_NOTE
         if _false_trigger(text, plan, deployed):
             reason["errors"].append(HELLRAISER_NOTE)
     if (plan and plan["boundary"] and not facts and not reason["checked_reason"]
@@ -325,8 +377,8 @@ def check_sequence(adapter, context, sequence):
                    for s in plan["steps"] if s["action"] == "play_card"):
             reason["errors"].append("已核对的步骤没有确定的回能效果")
     if plan and context["tactics"].get("回合末留手伤害") and re.search(
-            r"(?:格挡|防止|抵消|防御).{0,12}(?:添加状态牌|塞牌|状态牌伤害)|结束回合.{0,10}(?:避免|免受|跳过|规避|躲避)|未知费用的牌", text):
-        reason["errors"].append("留手伤害在回合末结算，格挡不会阻止添加状态牌")
+            r"结束回合.{0,10}(?:避免|免受|跳过|规避|躲避)|未知费用的牌", text):
+        reason["errors"].append("留手伤害在回合末结算，直接结束不会跳过这次伤害")
     if plan and not facts and "清场" in text and plan["boundary"] != "目标可能已清空":
         reason["errors"].append("本段无法核实清场结论")
     if plan and plan.get("continuation_check"):

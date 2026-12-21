@@ -241,6 +241,17 @@ class ReplanTests(unittest.TestCase):
             self.payload["hand"][0] = extra
             self.assertEqual(limit(), 4, extra)
 
+    def test_already_played_upgrade_target_is_identified_without_choosing_a_replacement(self):
+        self.payload["hand"] = [card("武装"), card("武装"), card("火焰屏障", 2)]
+        bad = sequence(move(2), move(0, upgrade=2), finish="wait")
+        good = sequence(move(0, upgrade=1), finish="wait")
+        job = self.analyze(bad, good)
+        feedback = job["decision_trace"]["correction"]["feedback"]
+        self.assertIn("升级目标索引2", feedback)
+        self.assertIn("第1步已经打出", feedback)
+        self.assertEqual(job["model_sequence"], good)
+        self.assertEqual(job["turn_plan"]["steps"][0]["upgrade_index"], 1)
+
     def test_held_damage_shares_block_without_conflating_enemy_intent(self):
         self.payload["hand"] = [card("防御"), status("感染"), status("感染"), status("灼伤")]
         self.enemy.update(intent="攻击", intent_damage=4, intent_hits=1)

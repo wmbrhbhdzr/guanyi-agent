@@ -73,7 +73,7 @@ def _play(turn, step, choices, *, verified=False):
     # current cost, slot, energy and surviving targets instead of trusting a suffix.
     boundary = turn.advance(i, target)
     play = turn.steps[-1]
-    if (boundary in ("玩家状态需核对", "攻击修正需核对", "目标状态或受击效果需核对")
+    if (boundary in (turn.player_check_reason(), "攻击修正需核对", "目标状态或受击效果需核对")
             and effect.damage and not effect.block and turn.energy == 0 and turn.block is not None
             and turn._pressure(turn.health) >= turn.hp):
         raise UnreadFrame(f"{boundary}，无法确认耗尽能量后能否存活。")
